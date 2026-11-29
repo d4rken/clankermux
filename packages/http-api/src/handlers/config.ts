@@ -396,6 +396,33 @@ export function createConfigHandlers(
 			return new Response(null, { status: 204 });
 		},
 
+		getClaudeCodeCacheTtl: (): Response => {
+			return jsonResponse({ enabled: config.getClaudeCodeCacheTtl1h() });
+		},
+
+		setClaudeCodeCacheTtl: async (req: Request): Promise<Response> => {
+			let body: unknown;
+			try {
+				body = await req.json();
+			} catch {
+				return errorResponse(BadRequest("Invalid JSON body"));
+			}
+			if (
+				typeof body !== "object" ||
+				body === null ||
+				Array.isArray(body) ||
+				typeof (body as { enabled?: unknown }).enabled !== "boolean"
+			) {
+				return errorResponse(
+					BadRequest(
+						"Invalid Claude Code cache TTL payload: expected boolean 'enabled'",
+					),
+				);
+			}
+			config.setClaudeCodeCacheTtl1h((body as { enabled: boolean }).enabled);
+			return jsonResponse({ enabled: config.getClaudeCodeCacheTtl1h() });
+		},
+
 		getProjectRules: (): Response => {
 			const rules = config.getProjectRules();
 			return jsonResponse({
