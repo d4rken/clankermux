@@ -430,6 +430,8 @@ describe("Claude Code 1h prompt-cache TTL", () => {
 
 		sends = [];
 		installUpstream(() => message200());
+		// The replay's own spend row; not what this test is about.
+		Object.assign(ctx.dbOps, { saveInternalDispatchSpend: async () => {} });
 		const scheduler = new CacheKeepaliveScheduler(ctx, config, handleProxy);
 		await (
 			scheduler as unknown as {
