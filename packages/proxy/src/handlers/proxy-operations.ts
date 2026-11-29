@@ -72,6 +72,10 @@ import {
 import { bindAnthropicAccountUuid } from "../anthropic-account-uuid";
 import { cacheBodyStore } from "../cache-body-store";
 import {
+	appendExtendedCacheTtlBeta,
+	bindClaudeCodeCacheTtl1h,
+} from "../claude-code-cache-ttl";
+import {
 	getCodexObservationEpoch,
 	isCodexObservationCurrent,
 } from "../codex-observation-fence";
@@ -1537,6 +1541,13 @@ export async function proxyWithAccount(
 			requestMeta.fallbackCreditIssuer,
 			requestMeta.id,
 		);
+		const cacheTtl1h = bindClaudeCodeCacheTtl1h(effectiveBodyContext, {
+			config: ctx.config,
+			req,
+			path: url.pathname,
+			account,
+			meta: requestMeta,
+		});
 		const effectiveBodyBuffer = effectiveBodyContext.getBuffer();
 
 		// A distinct attempt mode, branched before anything below touches the
@@ -1594,11 +1605,17 @@ export async function proxyWithAccount(
 		// `Buffer.from(body)` copy (~0.5–1.5 MB) — re-staging it on every gentle
 		// re-probe would churn that copy needlessly.
 		if (!isTrustedProbe("any") && !options?.reprobe) {
+			// A replay of a 1h body needs the beta that body was sent with.
+			let stagedHeaders = req.headers;
+			if (cacheTtl1h) {
+				stagedHeaders = new Headers(req.headers);
+				appendExtendedCacheTtlBeta(stagedHeaders);
+			}
 			cacheBodyStore.stageRequest(
 				requestMeta.id,
 				account.id,
 				effectiveBodyBuffer,
-				req.headers,
+				stagedHeaders,
 				url.pathname,
 				requestMeta.affinityKey ?? null,
 				account.provider,
@@ -1652,6 +1669,7 @@ export async function proxyWithAccount(
 			accessToken,
 			account.api_key || undefined,
 		);
+		if (cacheTtl1h) appendExtendedCacheTtlBeta(headers);
 		// Strip client-supplied synthetic-response markers: a client cannot forge
 		// a synthetic count_tokens response by injecting these headers. The provider
 		// is the only code that may legitimately set them (on a trusted internal URL).
