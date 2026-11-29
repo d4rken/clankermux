@@ -1018,6 +1018,23 @@ export const useSetUsageThrottling = () => {
 	});
 };
 
+export const useClaudeCodeCacheTtl = () => {
+	return useQuery({
+		queryKey: ["claude-code-cache-ttl"],
+		queryFn: () => api.getClaudeCodeCacheTtl(),
+	});
+};
+
+export const useSetClaudeCodeCacheTtl = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (enabled: boolean) => api.setClaudeCodeCacheTtl(enabled),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: ["claude-code-cache-ttl"] });
+		},
+	});
+};
+
 /**
  * Path-to-project rules plus the recently-unmatched working directories.
  *
