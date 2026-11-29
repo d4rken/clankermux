@@ -500,6 +500,12 @@ export class APIRouter {
 		this.handlers.set("POST:/api/config/usage-throttling", (req) =>
 			configHandlers.setUsageThrottling(req),
 		);
+		this.handlers.set("GET:/api/config/claude-code-cache-ttl", () =>
+			configHandlers.getClaudeCodeCacheTtl(),
+		);
+		this.handlers.set("POST:/api/config/claude-code-cache-ttl", (req) =>
+			configHandlers.setClaudeCodeCacheTtl(req),
+		);
 		this.handlers.set("GET:/api/config/project-rules", () =>
 			configHandlers.getProjectRules(),
 		);

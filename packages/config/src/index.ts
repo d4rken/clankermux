@@ -79,6 +79,7 @@ export interface ConfigData {
 	usage_poll_interval_ms?: number;
 	cache_warming_enabled?: boolean;
 	cache_warming_mode?: CacheWarmingMode;
+	claude_code_cache_ttl_1h?: boolean;
 	served_model_substitution_mode?: ServedModelSubstitutionMode;
 	/** `sent>served` pairs enforcement skips; see getServedModelSubstitutionExceptions. */
 	served_model_substitution_exceptions?: string[];
@@ -574,6 +575,21 @@ export class Config extends EventEmitter {
 		this.setCacheWarmingMode(value ? "dynamic" : "off");
 	}
 
+	/**
+	 * Whether Claude Code main-conversation turns sent directly to official
+	 * Anthropic OAuth accounts write 1-hour prompt caches. Independent of cache
+	 * warming.
+	 */
+	getClaudeCodeCacheTtl1h(): boolean {
+		const fromFile = this.data.claude_code_cache_ttl_1h;
+		if (typeof fromFile === "boolean") return fromFile;
+		return false;
+	}
+
+	setClaudeCodeCacheTtl1h(value: boolean): void {
+		this.set("claude_code_cache_ttl_1h", value);
+	}
+
 	getServedModelSubstitutionMode(): ServedModelSubstitutionMode {
 		const fromFile = this.data.served_model_substitution_mode;
 		if (fromFile === "off" || fromFile === "observe" || fromFile === "enforce")
@@ -887,6 +903,7 @@ export class Config extends EventEmitter {
 			usage_poll_interval_ms: this.getUsagePollIntervalMs(),
 			cache_warming_enabled: this.getCacheWarmingEnabled(),
 			cache_warming_mode: this.getCacheWarmingMode(),
+			claude_code_cache_ttl_1h: this.getClaudeCodeCacheTtl1h(),
 			served_model_substitution_mode: this.getServedModelSubstitutionMode(),
 			cache_keepalive_snapshot_retention_days:
 				this.getCacheKeepaliveSnapshotRetentionDays(),
