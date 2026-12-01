@@ -81,26 +81,106 @@ function lengthStopReason(context: TransformStreamContext): string | undefined {
 		: undefined;
 }
 
+function emitBlockStop(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	index: number,
+) {
+	const contentBlockStop = { type: "content_block_stop", index };
+	controller.enqueue(encoder.encode(`event: content_block_stop\n`));
+	controller.enqueue(
+		encoder.encode(`data: ${JSON.stringify(contentBlockStop)}\n\n`),
+	);
+}
+
+function closeOpenContentBlock(
+	context: TransformStreamContext,
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+) {
+	if (!context.openContentBlock) return;
+	emitBlockStop(controller, encoder, context.openContentBlock.index);
+	context.openContentBlock = undefined;
+}
+
 /**
- * Emit content_block_stop, message_delta, and message_stop events.
- * Shared between [DONE] handler and flush handler.
+ * The index of an open block of `kind`, opening one at the next index when the
+ * open block is of the other kind or there is none. Reasoning and text can
+ * alternate any number of times, and text can follow a tool call, so a kind
+ * that resumes gets a fresh block rather than its earlier, stopped one:
  *
- * @param toolCallBlockIndices - Maps OpenAI tool_call delta index → Anthropic block index.
- *   Pass null when stopReason is "end_turn" (text-only response).
- * @param endTurnBlockIndex - Anthropic block index to close when stopReason is "end_turn".
- *   May be a text block or a thinking block depending on the stream pattern,
- *   or null for a reply that opened no block.
- * @param reportedStopReason - The message_delta's stop_reason, when it is not
- *   `stopReason` itself.
+ *   reasoning "a", content "b", reasoning "c"  →  0:thinking 1:text 2:thinking
+ */
+function contentBlockFor(
+	kind: "text" | "thinking",
+	context: TransformStreamContext,
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+): number {
+	if (context.openContentBlock?.kind === kind) {
+		return context.openContentBlock.index;
+	}
+	closeOpenContentBlock(context, controller, encoder);
+	const index = context.nextBlockIndex++;
+	const contentBlockStart = {
+		type: "content_block_start",
+		index,
+		content_block:
+			kind === "text"
+				? { type: "text", text: "" }
+				: { type: "thinking", thinking: "" },
+	};
+	controller.enqueue(encoder.encode(`event: content_block_start\n`));
+	controller.enqueue(
+		encoder.encode(`data: ${JSON.stringify(contentBlockStart)}\n\n`),
+	);
+	context.openContentBlock = { index, kind };
+	context.openedContentBlock = true;
+	return index;
+}
+
+/**
+ * Close every open block and end the message. Shared between the [DONE]
+ * handler and the flush handler.
+ *
+ * Tool blocks stay open from their start until here because their arguments
+ * are buffered; their JSON goes out now, after any text or thinking block
+ * that opened later has been stopped.
+ */
+function finishStream(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	context: TransformStreamContext,
+) {
+	closeOpenContentBlock(context, controller, encoder);
+	const toolBlocks = Object.entries(context.toolCallBlockIndices);
+	for (const [openaiIdx, anthropicIdx] of toolBlocks) {
+		const accumulated =
+			context.toolCallAccumulators[Number.parseInt(openaiIdx, 10)] || "";
+		emitToolCallJson(controller, encoder, anthropicIdx, accumulated);
+	}
+	for (const [, anthropicIdx] of toolBlocks) {
+		emitBlockStop(controller, encoder, anthropicIdx);
+	}
+	emitStreamEnd(
+		controller,
+		encoder,
+		toolBlocks.length > 0 ? "tool_use" : "end_turn",
+		context,
+	);
+}
+
+/**
+ * Emit the message_delta and message_stop events.
+ *
+ * @param stopReason - The message_delta's stop_reason unless upstream stopped
+ *   for length, which wins whatever block the reply was cut off in.
  */
 function emitStreamEnd(
 	controller: TransformStreamDefaultController,
 	encoder: TextEncoder,
 	stopReason: "tool_use" | "end_turn",
 	context: TransformStreamContext,
-	toolCallBlockIndices: Record<number, number> | null,
-	endTurnBlockIndex: number | null = 0,
-	reportedStopReason: string = stopReason,
 ) {
 	const {
 		promptTokens,
@@ -110,46 +190,13 @@ function emitStreamEnd(
 		sawCacheRead,
 		sawCacheCreation,
 	} = context;
+	const reportedStopReason = lengthStopReason(context) ?? stopReason;
 
 	// Upstream said nothing about tokens, so the required counts below are this
 	// translator's placeholders. Say so on the side rather than in the stream:
 	// the client needs the fields, and the collector needs to know they are not
 	// measurements.
 	if (!context.sawUsage) markUpstreamReportedNoUsage(context.requestId ?? null);
-	// Send content_block_stop for all blocks
-	if (toolCallBlockIndices) {
-		// Tool call blocks — use Anthropic block indices (not OpenAI tool_call indices)
-		for (const anthropicIdx of Object.values(toolCallBlockIndices)) {
-			const contentBlockStop = {
-				type: "content_block_stop",
-				index: anthropicIdx,
-			};
-			controller.enqueue(
-				encoder.encode(`event: content_block_stop
-`),
-			);
-			controller.enqueue(
-				encoder.encode(`data: ${JSON.stringify(contentBlockStop)}
-
-`),
-			);
-		}
-	} else if (stopReason === "end_turn" && endTurnBlockIndex !== null) {
-		// Text or thinking block — use the assigned Anthropic block index
-		const contentBlockStop = {
-			type: "content_block_stop",
-			index: endTurnBlockIndex,
-		};
-		controller.enqueue(
-			encoder.encode(`event: content_block_stop
-`),
-		);
-		controller.enqueue(
-			encoder.encode(`data: ${JSON.stringify(contentBlockStop)}
-
-`),
-		);
-	}
 
 	// `promptTokens` is the upstream total and the two cache counts are parts of
 	// it, so the additive Anthropic shape needs them subtracted out.
@@ -226,17 +273,11 @@ export function transformStreamingResponse(response: Response): Response {
 						response.headers.get("x-clankermux-resolved-model") ?? "unknown",
 					requestId: response.headers.get("x-clankermux-request-id"),
 					hasSentStart: false,
-					hasSentContentBlockStart: false,
-					hasSentThinkingBlockStart: false,
-					thinkingBlockClosed: false,
-					textBlockClosed: false,
-					thinkingBlockIndex: 0,
-					textBlockIndex: 0,
+					openedContentBlock: false,
 					promptTokens: 0,
 					completionTokens: 0,
 					cacheReadInputTokens: 0,
 					cacheCreationInputTokens: 0,
-					encounteredToolCall: false,
 					toolCallAccumulators: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
@@ -251,10 +292,8 @@ export function transformStreamingResponse(response: Response): Response {
 			) {
 				try {
 					const context = this.context;
-					if (!context) {
-						log.error("TransformStream context not initialized");
-						return;
-					}
+					// start() always sets the context, so it is null only after [DONE].
+					if (!context) return;
 					// Decode the chunk and add to buffer
 					context.buffer += decoder.decode(chunk, { stream: true });
 					const lines = context.buffer.split("\n");
@@ -269,74 +308,15 @@ export function transformStreamingResponse(response: Response): Response {
 
 						// Handle [DONE] marker
 						if (dataStr === "[DONE]") {
-							const lengthStop = lengthStopReason(context);
-							if (context.encounteredToolCall) {
-								// Emit buffered JSON for all tool calls, then stop events.
-								// Use Anthropic block indices (from toolCallBlockIndices), not OpenAI tool_call indices.
-								for (const [openaiIdx, anthropicIdx] of Object.entries(
-									context.toolCallBlockIndices,
-								)) {
-									const numIdx = Number.parseInt(openaiIdx, 10);
-									const accumulated =
-										context.toolCallAccumulators[numIdx] || "";
-									emitToolCallJson(
-										controller,
-										encoder,
-										anthropicIdx,
-										accumulated,
-									);
-								}
-								emitStreamEnd(
-									controller,
-									encoder,
-									"tool_use",
-									context,
-									context.toolCallBlockIndices,
-									undefined,
-									lengthStop,
-								);
-							} else if (context.hasSentContentBlockStart) {
-								// If text block was closed mid-stream (content→thinking transition),
-								// close the thinking block instead
-								const lastBlockIndex = context.textBlockClosed
-									? context.thinkingBlockIndex
-									: context.textBlockIndex;
-								emitStreamEnd(
-									controller,
-									encoder,
-									"end_turn",
-									context,
-									null,
-									lastBlockIndex,
-									lengthStop,
-								);
-							} else if (context.hasSentThinkingBlockStart) {
-								// Reasoning-only stream: emitStreamEnd closes block via end_turn branch
-								emitStreamEnd(
-									controller,
-									encoder,
-									"end_turn",
-									context,
-									null,
-									context.thinkingBlockIndex,
-									lengthStop,
-								);
-							} else if (context.hasSentStart) {
-								// A finished reply with no content still ends.
-								emitStreamEnd(
-									controller,
-									encoder,
-									"end_turn",
-									context,
-									null,
-									null,
-									lengthStop,
-								);
+							// A finished reply with no content still ends. A body of only
+							// [DONE] never started a message, so there is nothing to end.
+							if (context.hasSentStart) {
+								finishStream(controller, encoder, context);
 							}
 
-							// Cleanup entire context after stream completion
+							// The message is over; anything after [DONE] is ignored.
 							this.context = null;
-							continue;
+							return;
 						}
 
 						// Parse OpenAI chunk
@@ -414,10 +394,47 @@ export function transformStreamingResponse(response: Response): Response {
 
 							const delta = data.choices?.[0]?.delta;
 
+							// One delta can carry reasoning, text and the start of a tool
+							// call together. Handle them in that order, the order the
+							// blocks take in a non-streamed reply.
+							const reasoning = readReasoningText(delta);
+							if (reasoning) {
+								const thinkingDelta = {
+									type: "content_block_delta",
+									index: contentBlockFor(
+										"thinking",
+										context,
+										controller,
+										encoder,
+									),
+									delta: { type: "thinking_delta", thinking: reasoning },
+								};
+								controller.enqueue(
+									encoder.encode(`event: content_block_delta\n`),
+								);
+								controller.enqueue(
+									encoder.encode(`data: ${JSON.stringify(thinkingDelta)}\n\n`),
+								);
+							}
+							if (delta?.content) {
+								const contentBlockDelta = {
+									type: "content_block_delta",
+									index: contentBlockFor("text", context, controller, encoder),
+									delta: { type: "text_delta", text: delta.content },
+								};
+								controller.enqueue(
+									encoder.encode(`event: content_block_delta\n`),
+								);
+								controller.enqueue(
+									encoder.encode(
+										`data: ${JSON.stringify(contentBlockDelta)}\n\n`,
+									),
+								);
+							}
+
 							// Handle tool call deltas — always buffer, never emit
 							if (delta?.tool_calls) {
 								for (const toolCall of delta.tool_calls) {
-									context.encounteredToolCall = true;
 									const idx = toolCall.index;
 
 									// Validate tool call index bounds
@@ -443,42 +460,7 @@ export function transformStreamingResponse(response: Response): Response {
 											);
 											continue;
 										}
-										// Close thinking block before first tool block if not already closed
-										if (
-											context.hasSentThinkingBlockStart &&
-											!context.thinkingBlockClosed
-										) {
-											context.thinkingBlockClosed = true;
-											const thinkingStop = {
-												type: "content_block_stop",
-												index: context.thinkingBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(
-													`data: ${JSON.stringify(thinkingStop)}\n\n`,
-												),
-											);
-										}
-										// Close text block before first tool block if not already closed
-										if (
-											context.hasSentContentBlockStart &&
-											!context.textBlockClosed
-										) {
-											context.textBlockClosed = true;
-											const textStop = {
-												type: "content_block_stop",
-												index: context.textBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(`data: ${JSON.stringify(textStop)}\n\n`),
-											);
-										}
+										closeOpenContentBlock(context, controller, encoder);
 										context.toolCallAccumulators[idx] = "";
 										const anthropicBlockIdx = context.nextBlockIndex++;
 										context.toolCallBlockIndices[idx] = anthropicBlockIdx;
@@ -514,131 +496,6 @@ export function transformStreamingResponse(response: Response): Response {
 									context.toolCallAccumulators[idx] =
 										(context.toolCallAccumulators[idx] || "") + newArgs;
 								}
-							} else {
-								// reasoning and content can coexist in one delta — handle both
-								const reasoning = readReasoningText(delta);
-								if (reasoning) {
-									// DeepSeek/reasoning providers emit reasoning_content before text.
-									// Map to Anthropic thinking block using monotonic nextBlockIndex.
-									if (!context.hasSentThinkingBlockStart) {
-										context.hasSentThinkingBlockStart = true;
-										// Close text block first if one was already emitted
-										if (
-											context.hasSentContentBlockStart &&
-											!context.textBlockClosed
-										) {
-											context.textBlockClosed = true;
-											const textStop = {
-												type: "content_block_stop",
-												index: context.textBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(`data: ${JSON.stringify(textStop)}\n\n`),
-											);
-										}
-										context.thinkingBlockIndex = context.nextBlockIndex++;
-										const thinkingBlockStart = {
-											type: "content_block_start",
-											index: context.thinkingBlockIndex,
-											content_block: {
-												type: "thinking",
-												thinking: "",
-											},
-										};
-										controller.enqueue(
-											encoder.encode(`event: content_block_start\n`),
-										);
-										controller.enqueue(
-											encoder.encode(
-												`data: ${JSON.stringify(thinkingBlockStart)}\n\n`,
-											),
-										);
-									}
-
-									const thinkingDelta = {
-										type: "content_block_delta",
-										index: context.thinkingBlockIndex,
-										delta: {
-											type: "thinking_delta",
-											thinking: reasoning,
-										},
-									};
-									controller.enqueue(
-										encoder.encode(`event: content_block_delta\n`),
-									);
-									controller.enqueue(
-										encoder.encode(
-											`data: ${JSON.stringify(thinkingDelta)}\n\n`,
-										),
-									);
-								}
-								if (delta?.content) {
-									// Send content_block_start on first content.
-									// Use the monotonic nextBlockIndex so the text block index
-									// never collides with any tool_use blocks.
-									if (!context.hasSentContentBlockStart) {
-										context.hasSentContentBlockStart = true;
-										context.textBlockIndex = context.nextBlockIndex++;
-
-										// Close thinking block first if one was emitted
-										if (
-											context.hasSentThinkingBlockStart &&
-											!context.thinkingBlockClosed
-										) {
-											context.thinkingBlockClosed = true;
-											const thinkingStop = {
-												type: "content_block_stop",
-												index: context.thinkingBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(
-													`data: ${JSON.stringify(thinkingStop)}\n\n`,
-												),
-											);
-										}
-
-										const contentBlockStart = {
-											type: "content_block_start",
-											index: context.textBlockIndex,
-											content_block: {
-												type: "text",
-												text: "",
-											},
-										};
-										controller.enqueue(
-											encoder.encode(`event: content_block_start\n`),
-										);
-										controller.enqueue(
-											encoder.encode(
-												`data: ${JSON.stringify(contentBlockStart)}\n\n`,
-											),
-										);
-									}
-
-									// Send content delta
-									const contentBlockDelta = {
-										type: "content_block_delta",
-										index: context.textBlockIndex,
-										delta: {
-											type: "text_delta",
-											text: delta.content,
-										},
-									};
-									controller.enqueue(
-										encoder.encode(`event: content_block_delta\n`),
-									);
-									controller.enqueue(
-										encoder.encode(
-											`data: ${JSON.stringify(contentBlockDelta)}\n\n`,
-										),
-									);
-								}
 							}
 						} catch (_parseError) {
 							// Ignore JSON parse errors for malformed chunks
@@ -651,85 +508,18 @@ export function transformStreamingResponse(response: Response): Response {
 			flush(this: { context: TransformStreamContext | null }, controller) {
 				const context = this.context;
 				if (!context) return;
-				const lengthStop = lengthStopReason(context);
-
-				// Stream ended without [DONE] (e.g. timeout/truncation).
-				// Emit buffered JSON + stop events so the client gets a valid response.
+				// Stream ended without [DONE] (e.g. timeout/truncation). A reply
+				// that opened any block is ended so the client gets a valid
+				// response. One that opened none is over only if upstream sent a
+				// finish_reason: a role-only chunk followed by EOF is a dropped
+				// connection and stays unfinished.
 				if (
-					context.encounteredToolCall &&
-					Object.keys(context.toolCallAccumulators).length > 0
+					Object.keys(context.toolCallBlockIndices).length > 0 ||
+					context.openedContentBlock ||
+					(context.hasSentStart && context.finishReason)
 				) {
-					log.warn(
-						"Stream terminated without [DONE] — emitting buffered tool calls + stop events",
-					);
-					for (const [openaiIdx, anthropicIdx] of Object.entries(
-						context.toolCallBlockIndices,
-					)) {
-						const numIdx = Number.parseInt(openaiIdx, 10);
-						const accumulated = context.toolCallAccumulators[numIdx] || "";
-						emitToolCallJson(controller, encoder, anthropicIdx, accumulated);
-					}
-					emitStreamEnd(
-						controller,
-						encoder,
-						"tool_use",
-						context,
-						context.toolCallBlockIndices,
-						undefined,
-						lengthStop,
-					);
-				} else if (
-					context.hasSentContentBlockStart &&
-					!context.encounteredToolCall
-				) {
-					log.warn(
-						"Stream terminated without [DONE] — closing last open block",
-					);
-					const lastBlockIndex = context.textBlockClosed
-						? context.thinkingBlockIndex
-						: context.textBlockIndex;
-					emitStreamEnd(
-						controller,
-						encoder,
-						"end_turn",
-						context,
-						null,
-						lastBlockIndex,
-						lengthStop,
-					);
-				} else if (context.hasSentThinkingBlockStart) {
-					log.warn(
-						"Stream terminated without [DONE] — closing reasoning-only thinking block",
-					);
-					// emitStreamEnd closes the block via end_turn branch — no manual emit needed
-					emitStreamEnd(
-						controller,
-						encoder,
-						"end_turn",
-						context,
-						null,
-						context.thinkingBlockIndex,
-						lengthStop,
-					);
-				} else if (context.hasSentStart && context.finishReason) {
-					// Only a finish_reason says the reply is over. Without one, a
-					// role-only chunk followed by EOF is a dropped connection and
-					// stays unfinished. A text block is still open here only when a
-					// tool call delta lacked its id or name and so opened nothing.
-					log.warn(
-						"Stream terminated without [DONE] — no block left to close, finishing message",
-					);
-					emitStreamEnd(
-						controller,
-						encoder,
-						"end_turn",
-						context,
-						null,
-						context.hasSentContentBlockStart && !context.textBlockClosed
-							? context.textBlockIndex
-							: null,
-						lengthStop,
-					);
+					log.warn("Stream terminated without [DONE] — ending the message");
+					finishStream(controller, encoder, context);
 				}
 
 				this.context = null;

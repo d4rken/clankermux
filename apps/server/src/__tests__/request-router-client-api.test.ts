@@ -73,7 +73,7 @@ class FakeDbOps {
 	async countActiveApiKeys(): Promise<number> {
 		return this.keys.filter((k) => k.isActive).length;
 	}
-	updateApiKeyUsage(id: string): void {
+	async updateApiKeyUsage(id: string): Promise<void> {
 		this.usageWrites.push({ id });
 	}
 	async getApiKeyByHashedKey(hashedKey: string): Promise<ApiKey | null> {

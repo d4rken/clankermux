@@ -67,8 +67,11 @@ class FakeDbOps {
 	async countActiveApiKeys(): Promise<number> {
 		return this.keys.length;
 	}
-	updateApiKeyUsage(id: string, at: number): void {
+	usageWriteError: Error | null = null;
+
+	async updateApiKeyUsage(id: string, at: number): Promise<void> {
 		this.usageWrites.push({ id, at });
+		if (this.usageWriteError) throw this.usageWriteError;
 	}
 	async getApiKeyByHashedKey(hashedKey: string): Promise<ApiKey | null> {
 		return this.keys.find((k) => k.hashedKey === hashedKey) ?? null;
@@ -142,6 +145,34 @@ describe("recordUsage", () => {
 			expect(result.isAuthenticated).toBe(true);
 			expect(result.apiKeyId).toBe(id);
 			expect(db.usageWrites).toEqual([]);
+		});
+	}
+});
+
+describe("a failed usage write", () => {
+	// The write is fire-and-forget so the request never waits on it. A locked
+	// or full database must cost the bookkeeping, not the process: Bun exits on
+	// an unhandled rejection.
+	for (const [what, key, id] of paths) {
+		it(`still authenticates on ${what} and leaves no unhandled rejection`, async () => {
+			db.usageWriteError = new Error("SQLITE_FULL: database or disk is full");
+			const unhandled: unknown[] = [];
+			const onUnhandled = (reason: unknown) => unhandled.push(reason);
+			process.on("unhandledRejection", onUnhandled);
+			try {
+				const result = await svc.authenticateRequest(
+					withKey(key),
+					"/v1/messages",
+					"POST",
+				);
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(result.isAuthenticated).toBe(true);
+				expect(result.apiKeyId).toBe(id);
+				expect(db.usageWrites.map((w) => w.id)).toEqual([id]);
+				expect(unhandled).toEqual([]);
+			} finally {
+				process.off("unhandledRejection", onUnhandled);
+			}
 		});
 	}
 });

@@ -227,7 +227,15 @@ export class AuthService {
 		recordUsage: boolean,
 	): AuthenticationResult {
 		if (recordUsage) {
-			this.dbOps.updateApiKeyUsage(keyRecord.id, Date.now());
+			// Not awaited, so the request never waits on bookkeeping.
+			this.dbOps
+				.updateApiKeyUsage(keyRecord.id, Date.now())
+				.catch((error: unknown) => {
+					logger.warn(
+						`Failed to record usage for API key ${keyRecord.name}`,
+						error,
+					);
+				});
 		}
 		return {
 			isAuthenticated: true,
