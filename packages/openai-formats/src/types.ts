@@ -186,14 +186,13 @@ export interface TransformStreamContext {
 	hasStarted: boolean;
 	extractedModel: string;
 	hasSentStart: boolean;
-	hasSentContentBlockStart: boolean;
-	hasSentThinkingBlockStart: boolean;
-	thinkingBlockClosed: boolean;
-	textBlockClosed: boolean;
-	/** Anthropic block index for the thinking block (assigned by nextBlockIndex). */
-	thinkingBlockIndex: number;
-	/** Index of the text content block in the Anthropic stream (assigned by nextBlockIndex). */
-	textBlockIndex: number;
+	/**
+	 * The text or thinking block currently open, if any. At most one is: a
+	 * block of the other kind, or a tool call, closes it.
+	 */
+	openContentBlock?: { index: number; kind: "text" | "thinking" };
+	/** Whether any text or thinking block was opened during the stream. */
+	openedContentBlock: boolean;
 	promptTokens: number;
 	completionTokens: number;
 	cacheReadInputTokens: number;

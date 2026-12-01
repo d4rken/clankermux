@@ -1830,3 +1830,165 @@ describe("transformStreamingResponse — `reasoning` alias (OpenRouter-shaped ga
 		).toEqual([]);
 	});
 });
+
+// ── transformStreamingResponse — mixed deltas and resumed blocks ─────────────
+
+/**
+ * The Anthropic stream invariants a client relies on: every delta targets a
+ * block that is started and not yet stopped, every started block is stopped
+ * exactly once, and all of it happens before message_delta. Returns the
+ * started blocks as `index:type` in start order.
+ */
+function assertWellFormedBlocks(
+	events: Array<{ event?: string; data?: string }>,
+): string[] {
+	const started: string[] = [];
+	const open = new Set<number>();
+	const stopped = new Set<number>();
+	let ended = false;
+	for (const e of events) {
+		if (e.event === "message_delta") ended = true;
+		if (
+			e.event !== "content_block_start" &&
+			e.event !== "content_block_delta" &&
+			e.event !== "content_block_stop"
+		)
+			continue;
+		expect(ended).toBe(false);
+		const p = parseData(e);
+		if (e.event === "content_block_start") {
+			expect(open.has(p.index) || stopped.has(p.index)).toBe(false);
+			open.add(p.index);
+			started.push(`${p.index}:${p.content_block.type}`);
+		} else if (e.event === "content_block_delta") {
+			expect(open.has(p.index)).toBe(true);
+		} else {
+			expect(open.has(p.index)).toBe(true);
+			open.delete(p.index);
+			stopped.add(p.index);
+		}
+	}
+	expect([...open]).toEqual([]);
+	expect(ended).toBe(true);
+	return started;
+}
+
+function mixedChunk(
+	delta: Record<string, unknown>,
+	finishReason: string | null = null,
+) {
+	return JSON.stringify({
+		id: "c1",
+		model: "glm-5",
+		choices: [{ index: 0, delta, finish_reason: finishReason }],
+	});
+}
+
+const readToolCall = (args: string) => ({
+	tool_calls: [
+		{ index: 0, id: "call_1", function: { name: "Read", arguments: args } },
+	],
+});
+
+/** The text, thinking or tool JSON each block received, keyed by block index. */
+function deltasByBlock(events: Array<{ event?: string; data?: string }>) {
+	const out: Record<number, string> = {};
+	for (const e of events) {
+		if (e.event !== "content_block_delta") continue;
+		const p = parseData(e);
+		out[p.index] =
+			(out[p.index] ?? "") +
+			(p.delta.text ?? p.delta.thinking ?? p.delta.partial_json ?? "");
+	}
+	return out;
+}
+
+async function translate(chunks: string[]) {
+	return parseSSEEvents(
+		await readStream(transformStreamingResponse(makeOpenAIStream(chunks)).body),
+	);
+}
+
+describe("transformStreamingResponse — mixed deltas and resumed blocks", () => {
+	// Every case runs twice: ended by [DONE], and cut at EOF after a
+	// finish_reason, which takes the flush path.
+	for (const ending of ["[DONE]", "EOF"] as const) {
+		const done = ending === "[DONE]" ? ["[DONE]"] : [];
+
+		it(`keeps text that shares a delta with the first tool call (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ content: "Reading it.", ...readToolCall('{"path":"a"}') }),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual(["0:text", "1:tool_use"]);
+			expect(deltasByBlock(events)).toEqual({
+				0: "Reading it.",
+				1: '{"path":"a"}',
+			});
+		});
+
+		it(`keeps reasoning that shares a delta with the first tool call (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ reasoning_content: "Need it.", ...readToolCall("{}") }),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual([
+				"0:thinking",
+				"1:tool_use",
+			]);
+			expect(deltasByBlock(events)[0]).toBe("Need it.");
+		});
+
+		it(`keeps text sent with an empty tool_calls array (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ content: "Hi", tool_calls: [] }),
+				mixedChunk({}, "stop"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual(["0:text"]);
+			expect(deltasByBlock(events)).toEqual({ 0: "Hi" });
+		});
+
+		it(`opens a new block each time reasoning and text alternate (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ reasoning_content: "a" }),
+				mixedChunk({ content: "b" }),
+				mixedChunk({ reasoning_content: "c" }),
+				mixedChunk({ content: "d" }),
+				mixedChunk({}, "stop"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual([
+				"0:thinking",
+				"1:text",
+				"2:thinking",
+				"3:text",
+			]);
+			expect(deltasByBlock(events)).toEqual({ 0: "a", 1: "b", 2: "c", 3: "d" });
+			expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("end_turn");
+		});
+
+		it(`opens a new text block when text follows a tool call (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ content: "First." }),
+				mixedChunk(readToolCall('{"path":"a"}')),
+				mixedChunk({ content: "Then." }),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual([
+				"0:text",
+				"1:tool_use",
+				"2:text",
+			]);
+			expect(deltasByBlock(events)).toEqual({
+				0: "First.",
+				1: '{"path":"a"}',
+				2: "Then.",
+			});
+			expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("tool_use");
+		});
+	}
+});
