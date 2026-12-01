@@ -742,10 +742,16 @@ describe("transformStreamingResponse — tool calls", () => {
 			}),
 			"[DONE]",
 		]);
-		const transformed = transformStreamingResponse(upstream);
-		const raw = await readStream(transformed.body);
-		// Should not throw; stream terminates cleanly
-		expect(raw).toBeDefined();
+		const events = parseSSEEvents(
+			await readStream(transformStreamingResponse(upstream).body),
+		);
+		expect(events.map((e) => e.event)).toEqual([
+			"message_start",
+			"ping",
+			"message_delta",
+			"message_stop",
+		]);
+		expect(parseData(events[2] ?? {}).delta.stop_reason).toBe("end_turn");
 	});
 });
 
@@ -927,6 +933,7 @@ describe("transformStreamingResponse — flush path (no [DONE])", () => {
 			"message_stop",
 		]);
 		expect(parseData(events.at(-3) ?? {}).index).toBe(0);
+		expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("end_turn");
 	});
 
 	for (const finishReason of [null, ""])
@@ -1910,10 +1917,74 @@ async function translate(chunks: string[]) {
 }
 
 describe("transformStreamingResponse — mixed deltas and resumed blocks", () => {
-	// Every case runs twice: ended by [DONE], and cut at EOF after a
+	/** No id or name, so it opens no tool block. */
+	const malformedTool = {
+		tool_calls: [{ index: 0, function: { arguments: "{}" } }],
+	};
+
+	it("ignores everything after [DONE] in the same chunk", async () => {
+		const events = await translate([
+			mixedChunk(readToolCall("{}")),
+			"[DONE]",
+			"[DONE]",
+			mixedChunk({ content: "late" }),
+		]);
+		expect(assertWellFormedBlocks(events)).toEqual(["0:tool_use"]);
+		expect(events.filter((e) => e.event === "message_stop")).toHaveLength(1);
+		expect(deltasByBlock(events)).toEqual({ 0: "{}" });
+	});
+
+	it("ends text followed by a malformed tool call at EOF with no finish_reason", async () => {
+		const events = await translate([
+			mixedChunk({ content: "Hi" }),
+			mixedChunk(malformedTool),
+		]);
+		expect(assertWellFormedBlocks(events)).toEqual(["0:text"]);
+		expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("end_turn");
+	});
+
+	// Every case below runs twice: ended by [DONE], and cut at EOF after a
 	// finish_reason, which takes the flush path.
 	for (const ending of ["[DONE]", "EOF"] as const) {
 		const done = ending === "[DONE]" ? ["[DONE]"] : [];
+
+		it(`ends a reply whose only tool call was malformed with end_turn (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk(malformedTool),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual([]);
+			expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("end_turn");
+		});
+
+		it(`keeps text that shares a delta with a malformed tool call (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ content: "Hi", ...malformedTool }),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual(["0:text"]);
+			expect(deltasByBlock(events)).toEqual({ 0: "Hi" });
+			expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("end_turn");
+		});
+
+		it(`opens a new thinking block when reasoning resumes after a tool call (${ending})`, async () => {
+			const events = await translate([
+				mixedChunk({ reasoning_content: "a" }),
+				mixedChunk(readToolCall("{}")),
+				mixedChunk({ reasoning_content: "c" }),
+				mixedChunk({}, "tool_calls"),
+				...done,
+			]);
+			expect(assertWellFormedBlocks(events)).toEqual([
+				"0:thinking",
+				"1:tool_use",
+				"2:thinking",
+			]);
+			expect(deltasByBlock(events)).toEqual({ 0: "a", 1: "{}", 2: "c" });
+			expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("tool_use");
+		});
 
 		it(`keeps text that shares a delta with the first tool call (${ending})`, async () => {
 			const events = await translate([

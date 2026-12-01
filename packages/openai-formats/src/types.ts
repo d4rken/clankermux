@@ -197,7 +197,6 @@ export interface TransformStreamContext {
 	completionTokens: number;
 	cacheReadInputTokens: number;
 	cacheCreationInputTokens: number;
-	encounteredToolCall: boolean;
 	toolCallAccumulators: Record<number, string>;
 	/**
 	 * Monotonic counter for Anthropic content_block indices.

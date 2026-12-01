@@ -278,7 +278,6 @@ export function transformStreamingResponse(response: Response): Response {
 					completionTokens: 0,
 					cacheReadInputTokens: 0,
 					cacheCreationInputTokens: 0,
-					encounteredToolCall: false,
 					toolCallAccumulators: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
@@ -293,10 +292,8 @@ export function transformStreamingResponse(response: Response): Response {
 			) {
 				try {
 					const context = this.context;
-					if (!context) {
-						log.error("TransformStream context not initialized");
-						return;
-					}
+					// start() always sets the context, so it is null only after [DONE].
+					if (!context) return;
 					// Decode the chunk and add to buffer
 					context.buffer += decoder.decode(chunk, { stream: true });
 					const lines = context.buffer.split("\n");
@@ -317,9 +314,9 @@ export function transformStreamingResponse(response: Response): Response {
 								finishStream(controller, encoder, context);
 							}
 
-							// Cleanup entire context after stream completion
+							// The message is over; anything after [DONE] is ignored.
 							this.context = null;
-							continue;
+							return;
 						}
 
 						// Parse OpenAI chunk
@@ -438,7 +435,6 @@ export function transformStreamingResponse(response: Response): Response {
 							// Handle tool call deltas — always buffer, never emit
 							if (delta?.tool_calls) {
 								for (const toolCall of delta.tool_calls) {
-									context.encounteredToolCall = true;
 									const idx = toolCall.index;
 
 									// Validate tool call index bounds
