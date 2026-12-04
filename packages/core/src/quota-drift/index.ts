@@ -21,7 +21,6 @@ export {
 export {
 	ANTHROPIC_EQ_WEIGHTS,
 	CLAUDE_MODEL_QUOTA_WEIGHTS,
-	EQ_WEIGHTS,
 	type EqTokenProvider,
 	type EqTokenWeights,
 	eqTokenProviderFor,

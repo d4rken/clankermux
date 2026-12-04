@@ -142,11 +142,6 @@ export const OPENAI_MODEL_EQ_WEIGHT_OVERRIDES: Readonly<
 /** Provider axis the weights are selected on. */
 export type EqTokenProvider = "anthropic" | "openai";
 
-export const EQ_WEIGHTS: Readonly<Record<EqTokenProvider, EqTokenWeights>> = {
-	anthropic: ANTHROPIC_EQ_WEIGHTS,
-	openai: OPENAI_EQ_WEIGHTS,
-};
-
 /**
  * Map an account provider string onto the axis to weigh it on. `codex`
  * accounts serve OpenAI models; everything else is weighed on the Anthropic
