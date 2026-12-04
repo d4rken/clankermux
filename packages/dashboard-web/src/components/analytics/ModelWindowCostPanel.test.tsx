@@ -18,6 +18,14 @@ import {
 } from "./__fixtures__/quota-drift";
 import { ModelWindowCostPanel } from "./ModelWindowCostPanel";
 
+/** Static markup with React's attribute-safe escapes turned back into text. */
+function decode(html: string): string {
+	return html
+		.replaceAll("&#x27;", "'")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&amp;", "&");
+}
+
 describe("ModelWindowCostPanel", () => {
 	it("renders a loading state with no table", () => {
 		const html = renderToStaticMarkup(<ModelWindowCostPanel loading />);
@@ -81,10 +89,10 @@ describe("ModelWindowCostPanel", () => {
 		expect(html).toContain("Not enough independent traffic");
 		expect(html).toContain("always runs alongside another model");
 		// The three numeric columns collapse into the reason; nothing numeric may
-		// appear for this model except its share of traffic.
+		// appear for this model except its share of weighted tokens.
 		expect(html).not.toContain("0.00%");
 		expect(html).not.toContain("tokens</td>");
-		// Its share IS known and is shown — it is what makes "too little traffic"
+		// Its share IS known and is shown — it is what makes "too small a share"
 		// checkable rather than an assertion.
 		expect(html).toContain("11.0%");
 	});
@@ -104,7 +112,7 @@ describe("ModelWindowCostPanel", () => {
 
 		expect(html).toContain("claude-opus-4-8");
 		expect(html).toContain("Not in use during this period");
-		expect(html).not.toContain("Too little of this window");
+		expect(html).not.toContain("Too small a share of this window");
 		// Zero exposure is a real, counted share, so it is shown as one rather
 		// than as an em dash that would read as "unknown".
 		expect(html).toContain("0.0%");
@@ -123,10 +131,10 @@ describe("ModelWindowCostPanel", () => {
 		expect(html).toContain("inferred from today&#x27;s account values");
 	});
 
-	it("denominates BOTH numeric columns in price-equivalent tokens", () => {
+	it("denominates BOTH numeric columns in weighted tokens", () => {
 		// The prose above the table is not enough: a reader scanning columns takes
 		// "/ 1M" as raw tokens and "45.0M tokens" as a raw-token budget. Neither
-		// column measures raw tokens — both are list-price-weighted equivalents.
+		// column measures raw tokens — both are weighted equivalents.
 		const html = renderToStaticMarkup(
 			<ModelWindowCostPanel
 				cohort={cohort([windowResult("five_hour", [measuredModel()])])}
@@ -136,7 +144,49 @@ describe("ModelWindowCostPanel", () => {
 		expect(html).toContain("% of window / 1M eq-tokens");
 		expect(html).toContain("45.0M eq-tokens");
 		expect(html).not.toContain("45.0M tokens");
-		expect(html).toContain("price-equivalent tokens");
+		expect(html).toContain("Share of weighted tokens");
+		expect(html).not.toContain("Share of traffic");
+		expect(html).not.toContain("price-equivalent");
+	});
+
+	it("names the Claude quota table as the weighting of a Claude cohort", () => {
+		const html = decode(
+			renderToStaticMarkup(
+				<ModelWindowCostPanel
+					cohort={cohort([windowResult("five_hour", [measuredModel()])])}
+				/>,
+			),
+		);
+
+		expect(html).toContain(
+			`Percentage of the window consumed per 1M weighted tokens (input, output and cache weighted by the Claude subscription quota table, with each Claude model's own weight on top), with a 90% interval. "Implied capacity" is what the whole window would buy at that rate if nothing else ran, in the same weighted unit, not raw tokens.`,
+		);
+	});
+
+	it("names list-price ratios as the weighting of a Codex cohort", () => {
+		const html = decode(
+			renderToStaticMarkup(
+				<ModelWindowCostPanel
+					cohort={cohort([windowResult("five_hour", [measuredModel()])], {
+						key: "codex|pro|unknown",
+						provider: "codex",
+					})}
+				/>,
+			),
+		);
+
+		expect(html).toContain(
+			"per 1M weighted tokens (input, output and cache weighted by the provider's list-price ratios), with a 90% interval.",
+		);
+		expect(html).not.toContain("Claude subscription quota table");
+	});
+
+	it("names both weightings while no cohort is loaded", () => {
+		const html = decode(renderToStaticMarkup(<ModelWindowCostPanel loading />));
+
+		expect(html).toContain(
+			"per 1M weighted tokens (input, output and cache weighted per provider: the Claude subscription quota table for Claude accounts, list-price ratios for Codex), with a 90% interval.",
+		);
 	});
 
 	it("states the cluster support behind a printed coefficient", () => {

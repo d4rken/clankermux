@@ -1913,9 +1913,10 @@ export const __pricingTestHooks = {
 		return PriceCatalogue.get().getPricing();
 	},
 	/**
-	 * The bundled fallback price table, exposed so the quota-drift eq-token
-	 * weights can be re-derived from it on every run: a provider re-pricing a
-	 * token class then fails a test instead of silently shifting the estimator.
+	 * The bundled fallback price table, exposed for the quota-drift eq-token
+	 * tests: the OpenAI ratios are checked against it, so a re-price fails a
+	 * test instead of silently shifting the estimator, and the Claude
+	 * quota-weight coverage test reads its Anthropic model list.
 	 */
 	bundledPricing(): Readonly<ApiResponse> {
 		return BUNDLED_PRICING;

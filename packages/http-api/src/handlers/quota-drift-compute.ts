@@ -84,6 +84,7 @@ import {
 	MAX_SAMPLE_GAP_MS,
 	normalizeModelKey,
 	OTHER_MODEL_KEY,
+	QUOTA_DRIFT_EXPOSURE_BASIS,
 	type QuotaSegment,
 	type QuotaWindowKind,
 	type SeriesPoint,
@@ -242,6 +243,7 @@ export function computeQuotaDrift(
 		status: "ready",
 		computedAt: now,
 		computeMs: Math.round(performance.now() - startedAt),
+		exposureBasis: QUOTA_DRIFT_EXPOSURE_BASIS,
 		cohorts: out,
 		claimAudit,
 	};
@@ -485,13 +487,16 @@ export const FLAT_WINDOW_THRESHOLD_MS: Record<QuotaWindowKind, number> = {
 };
 
 /**
- * Eq-tokens that must have been charged against a window during its flat
- * period before the flatness is reported.
+ * Exposure that must have been charged against a window during its flat period
+ * before the flatness is reported, in the account's exposure unit: the
+ * subscription-quota unit on Claude accounts, list-price eq-tokens on Codex
+ * accounts.
  *
  * THE crux of this whole computation. A window that did not move because we
  * sent no traffic against it is a fact about us, not about the provider, and
- * the two are indistinguishable in the percentage series alone. 1M eq-tokens
- * over a period of at least a week is unambiguously real usage.
+ * the two are indistinguishable in the percentage series alone. This is a
+ * PRESENCE test: 1M units over a period of at least a week establishes that we
+ * sent real traffic, not that the window should have moved by any amount.
  */
 export const MIN_FLAT_TRAFFIC_EQ_TOKENS = 1_000_000;
 

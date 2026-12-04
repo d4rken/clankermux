@@ -16,6 +16,7 @@ import type {
 } from "@clankermux/types";
 import {
 	cohortLabel,
+	exposureBasisClause,
 	flatWindowNotice,
 	formatCapacity,
 	formatCoefficient,
@@ -68,6 +69,27 @@ describe("formatters", () => {
 		expect(formatCapacity(900)).toBe("900M");
 		expect(formatCapacity(45)).toBe("45.0M");
 		expect(formatCapacity(4.5)).toBe("4.50M");
+	});
+
+	it("keeps two decimals for coefficients of 0.1 and above", () => {
+		expect(formatCoefficient(2.28)).toBe("2.28%");
+		expect(formatCoefficient(0.14)).toBe("0.14%");
+		expect(formatCoefficient(0.1)).toBe("0.10%");
+		expect(formatCoefficient(0)).toBe("0.00%");
+		expect(formatInterval(2.15, 2.45)).toBe("2.15 – 2.45%");
+		expect(formatInterval(0.12, 0.31)).toBe("0.12 – 0.31%");
+	});
+
+	it("shows two significant figures for a coefficient below 0.1", () => {
+		// A weighted Claude 7-day coefficient sits near 0.09%: two fixed decimals
+		// would print every such model as "0.09%".
+		expect(formatCoefficient(0.0889)).toBe("0.089%");
+		expect(formatCoefficient(0.0089)).toBe("0.0089%");
+	});
+
+	it("prints both interval bounds with the decimals the smaller one needs", () => {
+		expect(formatInterval(0.0812, 0.112)).toBe("0.081 – 0.112%");
+		expect(formatInterval(0.0081, 0.0112)).toBe("0.0081 – 0.0112%");
 	});
 
 	it("signs a relative change so a rise is unmistakable", () => {
@@ -140,6 +162,12 @@ describe("unidentifiedReasonText", () => {
 				}),
 			),
 		).toBe("Not enough independent traffic");
+	});
+
+	it("says a low share is a share of weighted tokens, not of traffic", () => {
+		expect(UNIDENTIFIED_COPY["low-share"]).toBe(
+			"Too small a share of this window's weighted tokens to measure",
+		);
 	});
 
 	it("says a model was not in use rather than too small to measure", () => {
@@ -448,7 +476,7 @@ describe("gapStretchText", () => {
 		// 15 Aug, not 1 Aug: a sub-floor share is a fact about the FIT plotted at
 		// the window's end, and the first failing fit ended on the 15th.
 		expect(gapStretchText(stretches[0])).toBe(
-			"too little of this window's traffic to measure from 15 Aug to 17 Aug",
+			"too small a share of this window's weighted tokens to measure from 15 Aug to 17 Aug",
 		);
 	});
 
@@ -559,7 +587,7 @@ describe("summarizeModelGaps", () => {
 
 		expect(gaps).toHaveLength(1);
 		expect(gaps[0].lines.map((l) => l.text)).toEqual([
-			"too little of this window's traffic to measure from 15 Aug to 19 Aug",
+			"too small a share of this window's weighted tokens to measure from 15 Aug to 19 Aug",
 			"not in use since 9 Aug",
 		]);
 		// The ongoing stretch is the SHORTER one, and it survives.
@@ -921,5 +949,26 @@ describe("lastObservedValueNotice", () => {
 				models: [],
 			}),
 		).toBeNull();
+	});
+});
+
+describe("exposureBasisClause", () => {
+	it("names list-price ratios for a Codex cohort", () => {
+		expect(exposureBasisClause({ provider: "codex" })).toBe(
+			"input, output and cache weighted by the provider's list-price ratios",
+		);
+	});
+
+	it("names the Claude quota table for every non-Codex cohort", () => {
+		const claude =
+			"input, output and cache weighted by the Claude subscription quota table, with each Claude model's own weight on top";
+		expect(exposureBasisClause({ provider: "anthropic" })).toBe(claude);
+		expect(exposureBasisClause({ provider: "zai" })).toBe(claude);
+	});
+
+	it("names both bases when no cohort is selected", () => {
+		expect(exposureBasisClause(undefined)).toBe(
+			"input, output and cache weighted per provider: the Claude subscription quota table for Claude accounts, list-price ratios for Codex",
+		);
 	});
 });

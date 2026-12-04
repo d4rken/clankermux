@@ -96,11 +96,11 @@ export function QuotaChangeVerdicts({
 							</li>
 							<li>
 								Implied capacity is denominated in{" "}
-								<span className="font-medium">price-equivalent tokens</span>: it
-								is conditional on the provider's list-price ratios between
-								input, output and cached tokens holding, and is not a
-								measurement of a raw-token quota. A shift in those ratios alone
-								moves it.
+								<span className="font-medium">weighted tokens</span>: Claude
+								accounts are weighted by the Claude subscription quota table,
+								Codex accounts by the provider's list-price ratios. It is
+								conditional on those weights holding and is not a measurement of
+								a raw-token quota. A shift in them alone moves it.
 							</li>
 							<li>
 								Usage on the same account that did not go through this proxy

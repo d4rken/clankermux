@@ -34,6 +34,9 @@ import {
 } from "bun:test";
 import {
 	buildSegments,
+	eqTokens,
+	normalizeModelKey,
+	QUOTA_DRIFT_EXPOSURE_BASIS,
 	type QuotaSegment,
 	type WindowSample,
 } from "@clankermux/core";
@@ -46,6 +49,7 @@ import {
 	collectCohortSegments,
 	collectWindowObservations,
 	computeQuotaDrift,
+	MIN_FLAT_TRAFFIC_EQ_TOKENS,
 	REQUEST_SCAN_SQL,
 	summarizeFlatWindow,
 	type WindowObservation,
@@ -318,12 +322,7 @@ describe("quota-drift segment assembly", () => {
 			(r) => r.timestamp >= lo && r.timestamp < hi,
 		);
 		const expectedEq = inSpan.reduce(
-			(sum, r) =>
-				sum +
-				r.inputTokens +
-				r.cacheCreationInputTokens * 1.25 +
-				r.cacheReadInputTokens * 0.1 +
-				r.outputTokens * 5,
+			(sum, r) => sum + eqTokens(r, "anthropic", normalizeModelKey(r.model)),
 			0,
 		);
 		const actualEq = segments.reduce(
@@ -384,11 +383,12 @@ describe("quota-drift segment assembly", () => {
 			lists,
 		);
 
-		expect(lists[0][0].eqTokensByModel).toEqual({ "claude-opus-5": 1_000_000 });
-		expect(lists[0][1].eqTokensByModel).toEqual({ "claude-opus-5": 1_000_000 });
+		// 1M input tokens at claude-opus-5's quota weight of 2.75.
+		expect(lists[0][0].eqTokensByModel).toEqual({ "claude-opus-5": 2_750_000 });
+		expect(lists[0][1].eqTokensByModel).toEqual({ "claude-opus-5": 2_750_000 });
 		// The row at 250 fell between runs — dropped, exactly like the Δpct that
 		// was never observed for it.
-		expect(lists[0][2].eqTokensByModel).toEqual({ "claude-opus-5": 1_000_000 });
+		expect(lists[0][2].eqTokensByModel).toEqual({ "claude-opus-5": 2_750_000 });
 	});
 
 	it("weights a row's 1-hour cache writes at 2x input", () => {
@@ -402,11 +402,13 @@ describe("quota-drift segment assembly", () => {
 				eqTokensByModel: {},
 			},
 		];
-		// 1M writes, 400k of them 1-hour: 600k x 1.25 + 400k x 2.
+		// 1M writes, 400k of them 1-hour: 600k x 1.25 + 400k x 2. A Codex account,
+		// whose 1-hour weight differs from its 5-minute one, so dropping the
+		// 1-hour column from the scan is observable.
 		const rows = [
 			{
 				timestamp: 50,
-				model: "claude-opus-5",
+				model: "gpt-5.6-codex",
 				input_tokens: 0,
 				output_tokens: 0,
 				cache_read_input_tokens: 0,
@@ -419,13 +421,13 @@ describe("quota-drift segment assembly", () => {
 			{ iterate: () => rows[Symbol.iterator]() },
 			{
 				id: "a",
-				provider: "anthropic",
+				provider: "codex",
 				currentPlanTier: null,
 				currentRateLimitTier: null,
 			},
 			lists,
 		);
-		expect(lists[0][0].eqTokensByModel["claude-opus-5"]).toBeCloseTo(
+		expect(lists[0][0].eqTokensByModel["gpt-5.6-codex"]).toBeCloseTo(
 			600_000 * 1.25 + 400_000 * 2,
 			6,
 		);
@@ -593,6 +595,56 @@ describe("GET /api/analytics/quota-drift", () => {
 		expect(body.cohorts.map((c) => c.key)).toEqual(
 			payload.cohorts.map((c) => c.key),
 		);
+	});
+
+	/** Serve one stored row carrying `payload` and return the response body. */
+	async function serveStored(payload: unknown): Promise<QuotaDriftResponse> {
+		const handler = createQuotaDriftHandlerFromSources({
+			getLatest: async () => ({
+				computedAt: FIXTURE_NOW,
+				payload: JSON.stringify(payload),
+			}),
+		});
+		return (await (
+			await handler(new URLSearchParams())
+		).json()) as QuotaDriftResponse;
+	}
+
+	function computedWithBasis(basis: string | undefined): QuotaDriftResponse {
+		const payload = computeQuotaDrift(db, {
+			now: FIXTURE_NOW,
+			...TEST_BOOTSTRAP,
+		});
+		expect(payload.exposureBasis).toBe(QUOTA_DRIFT_EXPOSURE_BASIS);
+		expect(payload.cohorts.length).toBeGreaterThan(0);
+		return { ...payload, exposureBasis: basis };
+	}
+
+	it("reports computing for a stored payload with no exposure basis", async () => {
+		// Fitted before the basis was recorded: its coefficients are in a unit
+		// this build cannot vouch for.
+		const stored = JSON.parse(
+			JSON.stringify(computedWithBasis(undefined)),
+		) as Record<string, unknown>;
+		expect("exposureBasis" in stored).toBe(false);
+
+		expect(await serveStored(stored)).toEqual(COMPUTING_RESPONSE);
+	});
+
+	it("serves a stored payload fitted in the current exposure basis", async () => {
+		const body = await serveStored(
+			computedWithBasis(QUOTA_DRIFT_EXPOSURE_BASIS),
+		);
+
+		expect(body.status).toBe("ready");
+		expect(body.exposureBasis).toBe(QUOTA_DRIFT_EXPOSURE_BASIS);
+		expect(body.cohorts.length).toBeGreaterThan(0);
+	});
+
+	it("reports computing for a stored payload fitted in another exposure basis", async () => {
+		expect(
+			await serveStored(computedWithBasis("list-price-eq-tokens")),
+		).toEqual(COMPUTING_RESPONSE);
 	});
 
 	it("falls back to computing rather than 500-ing on an unreadable row", async () => {
@@ -876,6 +928,14 @@ interface FlatFixture {
 	/** End the samples this long before FIXTURE_NOW (a stalled sampler). */
 	staleForMs?: number;
 	accountId?: string;
+	/** Account provider, `codex` unless a case says otherwise. */
+	provider?: "codex" | "anthropic";
+	/**
+	 * With `withTraffic`, replaces the default stream (400k input tokens of
+	 * gpt-5.6-codex every 24 samples) with `count` requests of one model,
+	 * spread evenly over the run.
+	 */
+	traffic?: { model: string; inputTokens: number; count: number };
 }
 
 /**
@@ -890,21 +950,32 @@ function seedFlatWindow(opts: FlatFixture): Database {
 	const db = new Database(":memory:");
 	ensureSchema(db);
 	const accountId = opts.accountId ?? FLAT_ACCOUNT;
+	const provider = opts.provider ?? "codex";
 	const endMs = FIXTURE_NOW - (opts.staleForMs ?? 0);
 	const count = Math.floor((opts.days * DAY_MS) / FLAT_STEP_MS);
 	const startMs = endMs - count * FLAT_STEP_MS;
+	const traffic = opts.traffic;
+	const requestModel = traffic?.model ?? "gpt-5.6-codex";
+	const requestInputTokens = traffic?.inputTokens ?? 400_000;
+	const requestAt = traffic
+		? new Set(
+				Array.from({ length: traffic.count }, (_, k) =>
+					Math.floor(((k + 0.5) * count) / traffic.count),
+				),
+			)
+		: null;
 
 	db.run(
 		`INSERT INTO accounts (id, name, provider, created_at,
 			identity_plan_tier, identity_rate_limit_tier)
-		 VALUES (?, ?, 'codex', ?, 'pro', NULL)`,
-		[accountId, accountId, startMs - DAY_MS],
+		 VALUES (?, ?, ?, ?, 'pro', NULL)`,
+		[accountId, accountId, provider, startMs - DAY_MS],
 	);
 	const insertSnapshot = db.prepare(
 		`INSERT INTO usage_snapshots (
 			account_id, provider, sampled_at, five_hour_pct, five_hour_reset,
 			seven_day_pct, seven_day_reset, observed_at, plan_tier, rate_limit_tier
-		) VALUES (?, 'codex', ?, ?, NULL, NULL, NULL, ?, 'pro', NULL)`,
+		) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, 'pro', NULL)`,
 	);
 	const insertRequest = db.prepare(
 		`INSERT INTO requests (
@@ -913,7 +984,7 @@ function seedFlatWindow(opts: FlatFixture): Database {
 			input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
 			output_tokens, billing_type
 		) VALUES (?, ?, 'POST', '/v1/responses', ?, 200, 1, 800, 0,
-			'gpt-5.6-codex', 400000, 0.4, 400000, 0, 0, 0, 'plan')`,
+			?, ?, 0.4, ?, 0, 0, 0, 'plan')`,
 	);
 	// The middle of the run, where a null or a gap is planted.
 	const breakAt = Math.floor(count / 2);
@@ -930,14 +1001,23 @@ function seedFlatWindow(opts: FlatFixture): Database {
 				(opts.nullTailSamples != null && i >= count - opts.nullTailSamples);
 			insertSnapshot.run(
 				accountId,
+				provider,
 				sampledAt,
 				blanked ? null : opts.pct,
 				sampledAt,
 			);
-			// 400k eq-tokens per request, one every 24 samples: material usage
-			// throughout, without seeding a request per sample.
-			if (opts.withTraffic && i % 24 === 0) {
-				insertRequest.run(`${accountId}-r${i}`, sampledAt + 60_000, accountId);
+			// By default 400k eq-tokens per request, one every 24 samples: material
+			// usage throughout, without seeding a request per sample.
+			const sendsRequest = requestAt ? requestAt.has(i) : i % 24 === 0;
+			if (opts.withTraffic && sendsRequest) {
+				insertRequest.run(
+					`${accountId}-r${i}`,
+					sampledAt + 60_000,
+					accountId,
+					requestModel,
+					requestInputTokens,
+					requestInputTokens,
+				);
 			}
 		}
 	})();
@@ -984,12 +1064,12 @@ function seedSiblingOnlyAccount(db: Database, days: number): string {
 }
 
 /** The 5-hour window of the only cohort a flat fixture produces. */
-function flatWindowOf(db: Database) {
+function flatWindowOf(db: Database, provider: "codex" | "anthropic" = "codex") {
 	const payload = computeQuotaDrift(db, {
 		now: FIXTURE_NOW,
 		...TEST_BOOTSTRAP,
 	});
-	const cohort = payload.cohorts.find((c) => c.provider === "codex");
+	const cohort = payload.cohorts.find((c) => c.provider === provider);
 	return cohort?.windows.find((w) => w.window === "five_hour");
 }
 
@@ -1084,6 +1164,46 @@ describe("quota-drift flat windows", () => {
 		db.close();
 
 		expect(window?.flatSince).toBeNull();
+	});
+
+	/**
+	 * Two claude-opus-5 requests on a Claude account, measured in quota units
+	 * (input weight 1 x model weight 2.75). 181,818 input tokens each total
+	 * 999,999 units; 181,819 each total 1,000,004.5.
+	 */
+	function seedAnthropicFlatWindow(inputTokens: number): Database {
+		return seedFlatWindow({
+			days: 43,
+			pct: 0,
+			withTraffic: true,
+			provider: "anthropic",
+			traffic: { model: "claude-opus-5", inputTokens, count: 2 },
+		});
+	}
+
+	it("withholds the claim on a Claude account just below the traffic floor", () => {
+		expect(MIN_FLAT_TRAFFIC_EQ_TOKENS).toBe(1_000_000);
+		expect(2 * 181_818 * 2.75).toBeLessThan(MIN_FLAT_TRAFFIC_EQ_TOKENS);
+		const db = seedAnthropicFlatWindow(181_818);
+		const window = flatWindowOf(db, "anthropic");
+		db.close();
+
+		expect(window).toBeDefined();
+		expect(window?.lastObservedMs).not.toBeNull();
+		expect(window?.flatSince).toBeNull();
+	});
+
+	it("makes the claim on a Claude account just above the traffic floor", () => {
+		expect(2 * 181_819 * 2.75).toBeGreaterThanOrEqual(
+			MIN_FLAT_TRAFFIC_EQ_TOKENS,
+		);
+		const db = seedAnthropicFlatWindow(181_819);
+		const window = flatWindowOf(db, "anthropic");
+		db.close();
+
+		expect(window?.flatSince).not.toBeNull();
+		expect(window?.flatValuePct).toBe(0);
+		expect(window?.flatScope).toBe("all-accounts");
 	});
 });
 
@@ -2193,7 +2313,11 @@ describe("quota-drift payload normalization", () => {
 		const handler = createQuotaDriftHandlerFromSources({
 			getLatest: async () => ({
 				computedAt: FIXTURE_NOW,
-				payload: JSON.stringify({ status: "ready", computedAt: FIXTURE_NOW }),
+				payload: JSON.stringify({
+					status: "ready",
+					computedAt: FIXTURE_NOW,
+					exposureBasis: QUOTA_DRIFT_EXPOSURE_BASIS,
+				}),
 			}),
 		});
 
@@ -2201,6 +2325,7 @@ describe("quota-drift payload normalization", () => {
 		const body = (await response.json()) as QuotaDriftResponse;
 
 		expect(response.status).toBe(200);
+		expect(body.status).toBe("ready");
 		expect(body.cohorts).toEqual([]);
 	});
 });

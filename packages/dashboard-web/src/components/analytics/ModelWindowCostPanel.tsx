@@ -1,6 +1,7 @@
 import type { QuotaDriftCohort, QuotaDriftModel } from "@clankermux/types";
 import { ChevronDown, Coins, Loader2 } from "lucide-react";
 import {
+	exposureBasisClause,
 	formatCapacity,
 	formatCoefficient,
 	formatInterval,
@@ -22,7 +23,7 @@ import {
 /**
  * "How many tokens is a model worth?" — the direct answer, per window.
  *
- * One row per model: the share of the window one million equivalent tokens
+ * One row per model: the share of the window one million weighted tokens
  * consumes, its interval, and the implied full-window capacity if the entire
  * window went to that one model.
  *
@@ -52,11 +53,10 @@ export function ModelWindowCostPanel({
 			</summary>
 			<div className="px-group pb-group space-y-group">
 				<p className="max-w-prose text-sm text-muted-foreground">
-					Percentage of the window consumed per 1M price-equivalent tokens
-					(input, output and cache weighted by the provider's own list-price
-					ratios), with a 90% interval. "Implied capacity" is what the whole
-					window would buy at that rate if nothing else ran — in the same
-					price-equivalent unit, not raw tokens.
+					Percentage of the window consumed per 1M weighted tokens (
+					{exposureBasisClause(cohort)}), with a 90% interval. "Implied
+					capacity" is what the whole window would buy at that rate if nothing
+					else ran, in the same weighted unit, not raw tokens.
 					{cohort?.tierProvenance === "assumed" ? (
 						<>
 							{" "}
@@ -99,12 +99,12 @@ export function ModelWindowCostPanel({
 												<TableHead>Model</TableHead>
 												{/* The unit is in the HEADER, not only in the prose
 												    above: a reader scanning the table takes "/ 1M" as
-												    raw tokens, and the whole column is in
-												    list-price-weighted equivalents. */}
+												    raw tokens, and the whole column is in weighted
+												    tokens (see exposureBasisClause). */}
 												<TableHead>% of window / 1M eq-tokens</TableHead>
 												<TableHead>90% interval</TableHead>
 												<TableHead>Implied capacity</TableHead>
-												<TableHead>Share of traffic</TableHead>
+												<TableHead>Share of weighted tokens</TableHead>
 											</TableRow>
 										</TableHeader>
 										<TableBody>
@@ -171,8 +171,8 @@ function ModelRow({ model }: { model: QuotaDriftModel }) {
 			</TableCell>
 			<TableCell className="figure">
 				{/* "eq-tokens", never bare "tokens": the capacity is 100/coefficient
-				    in the same price-equivalent unit the coefficient is denominated
-				    in, and calling it tokens invites a reader to compare it against a
+				    in the same weighted unit the coefficient is denominated in, and
+				    calling it tokens invites a reader to compare it against a
 				    raw-token budget it is not. formatCapacity already carries the
 				    millions multiplier ("45.0M"), so the unit written here is
 				    eq-tokens rather than Mtok-eq — the latter would state the million

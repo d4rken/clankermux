@@ -424,6 +424,17 @@ export interface QuotaDriftResponse {
 	computedAt: number | null;
 	/** Wall-clock the precompute pass took, ms; null while computing. */
 	computeMs: number | null;
+	/**
+	 * The exposure weighting the payload was fitted under, e.g.
+	 * `"subscription-quota-2026-10-05"`: the Claude subscription quota table on
+	 * the Anthropic axis, list-price ratios on the OpenAI axis.
+	 *
+	 * OPTIONAL because stored payloads written before the tag existed lack it.
+	 * The endpoint answers `computing` rather than `ready` for a stored payload
+	 * whose basis is absent or differs from the current one, so a ready response
+	 * always carries the current basis.
+	 */
+	exposureBasis?: string;
 	cohorts: QuotaDriftCohort[];
 	/**
 	 * The standing claim-series audit, or null when the payload predates it.
