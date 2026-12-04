@@ -79,10 +79,10 @@ describe("quota caveats popover", () => {
 		expect(html).not.toContain("fully observed");
 	});
 
-	it("qualifies implied capacity as conditional on list-price ratios", async () => {
-		// The number is 100/coefficient in PRICE-EQUIVALENT tokens. Presented
-		// without that condition it reads as a measured raw-token quota, which is
-		// the one thing it is not.
+	it("qualifies implied capacity as conditional on the token weights", async () => {
+		// The number is 100/coefficient in WEIGHTED tokens. Presented without that
+		// condition it reads as a measured raw-token quota, which is the one thing
+		// it is not.
 		const html = await renderCaveats(
 			<QuotaChangeVerdicts
 				data={readyResponse([
@@ -91,9 +91,10 @@ describe("quota caveats popover", () => {
 			/>,
 		);
 
-		expect(html).toContain("price-equivalent tokens");
-		expect(html).toContain("list-price ratios");
-		expect(html).toContain("not a measurement of a raw-token quota");
+		expect(html).toContain(
+			"Implied capacity is denominated in weighted tokens: Claude accounts are weighted by the Claude subscription quota table, Codex accounts by the provider's list-price ratios. It is conditional on those weights holding and is not a measurement of a raw-token quota. A shift in them alone moves it.",
+		);
+		expect(html).not.toContain("price-equivalent");
 	});
 
 	it("discloses an assumed tier and omits the line when every tier was recorded", async () => {
@@ -144,5 +145,19 @@ describe("quota caveats popover", () => {
 		expect(html).toContain(
 			"the line breaks wherever the model could not be separated",
 		);
+	});
+
+	it("denominates the chart in weighted tokens", async () => {
+		const html = await renderCaveats(
+			<QuotaDriftPanel
+				cohort={cohort([windowResult("five_hour", [measuredModel()])])}
+			/>,
+			"How to read this chart",
+		);
+
+		expect(html).toContain(
+			"Millions of weighted tokens the full window would buy at each rolling fit's rate.",
+		);
+		expect(html).not.toContain("equivalent tokens");
 	});
 });

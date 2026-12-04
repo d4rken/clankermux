@@ -425,9 +425,9 @@ export interface QuotaDriftResponse {
 	/** Wall-clock the precompute pass took, ms; null while computing. */
 	computeMs: number | null;
 	/**
-	 * The exposure unit the coefficients were fitted in, e.g.
-	 * `"subscription-quota-2026-10-05"`. Every per-1M figure in `cohorts` is
-	 * per million of these units.
+	 * The exposure weighting the payload was fitted under, e.g.
+	 * `"subscription-quota-2026-10-05"`: the Claude subscription quota table on
+	 * the Anthropic axis, list-price ratios on the OpenAI axis.
 	 *
 	 * OPTIONAL because stored payloads written before the tag existed lack it.
 	 * The endpoint answers `computing` rather than `ready` for a stored payload

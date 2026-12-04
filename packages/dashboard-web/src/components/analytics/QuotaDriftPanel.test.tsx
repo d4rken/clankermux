@@ -74,6 +74,17 @@ describe("QuotaDriftPanel", () => {
 		expect(html).not.toContain("This is an absence of evidence");
 	});
 
+	it("captions the chart in weighted tokens", () => {
+		const html = renderToStaticMarkup(
+			<QuotaDriftPanel
+				cohort={cohort([windowResult("five_hour", [measuredModel()])])}
+			/>,
+		);
+
+		expect(html).toContain("Millions of weighted tokens · 90% intervals");
+		expect(html).not.toContain("price-equivalent");
+	});
+
 	it("keeps the whole gap report collapsed, with nothing visible by default", () => {
 		// The cost table above the charts already names each model's current
 		// reason, so the chart section renders NO gap prose until the reader
@@ -105,7 +116,7 @@ describe("QuotaDriftPanel", () => {
 		);
 		expect(collapsed).toContain("claude-sonnet-4-6");
 		expect(collapsed).toMatch(
-			/too little of this window.{0,6}s traffic to measure from/,
+			/too small a share of this window.{0,6}s weighted tokens to measure from/,
 		);
 	});
 
@@ -141,7 +152,9 @@ describe("QuotaDriftPanel", () => {
 		);
 
 		expect(html).toContain("claude-sonnet-4-5");
-		expect(html).toMatch(/too little of this window.{0,6}s traffic to measure/);
+		expect(html).toMatch(
+			/too small a share of this window.{0,6}s weighted tokens to measure/,
+		);
 		expect(html).toContain("not in use since");
 	});
 

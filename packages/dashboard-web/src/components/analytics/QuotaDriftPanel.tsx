@@ -73,12 +73,12 @@ export function QuotaDriftPanel({
 							Implied Capacity Over Time
 						</CardTitle>
 						<CardDescription>
-							Millions of price-equivalent tokens · 90% intervals
+							Millions of weighted tokens · 90% intervals
 						</CardDescription>
 					</div>
 					<InfoPopover label="How to read this chart">
 						<p>
-							Millions of equivalent tokens the full window would buy at each
+							Millions of weighted tokens the full window would buy at each
 							rolling fit's rate. Shaded bands are 90% intervals; the line
 							breaks wherever the model could not be separated from the traffic
 							beside it.

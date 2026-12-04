@@ -1,4 +1,4 @@
-import { providerDisplayName } from "@clankermux/core";
+import { eqTokenProviderFor, providerDisplayName } from "@clankermux/core";
 import type {
 	QuotaDriftCohort,
 	QuotaDriftModel,
@@ -30,7 +30,7 @@ export const UNIDENTIFIED_COPY: Record<QuotaDriftUnidentifiedReason, string> = {
 	// period, so there was nothing to measure in the first place. Kept distinct
 	// from `low-share`, which really does mean "it ran, and too little of it".
 	"no-exposure": "Not in use during this period",
-	"low-share": "Too little of this window's traffic to measure",
+	"low-share": "Too small a share of this window's weighted tokens to measure",
 	"few-segments": "Not enough observations yet",
 	"zero-estimate": "Not enough independent traffic (no measurable cost)",
 };
@@ -100,23 +100,52 @@ export function cohortLabel(cohort: QuotaDriftCohort): string {
 		: parts.join(" · ");
 }
 
+/**
+ * What the exposure unit of a cohort is weighted by, as a clause for the
+ * panel's description. With no cohort selected it names both bases.
+ */
+export function exposureBasisClause(cohort?: { provider: string }): string {
+	if (!cohort) {
+		return "input, output and cache weighted per provider: the Claude subscription quota table for Claude accounts, list-price ratios for Codex";
+	}
+	return eqTokenProviderFor(cohort.provider) === "openai"
+		? "input, output and cache weighted by the provider's list-price ratios"
+		: "input, output and cache weighted by the Claude subscription quota table, with each Claude model's own weight on top";
+}
+
+/**
+ * Decimals that show `value` to two significant figures, never fewer than two:
+ * 2.28 → 2, 0.14 → 2, 0.0889 → 3, 0.0089 → 4.
+ */
+function coefficientDecimals(value: number): number {
+	if (!(value > 0) || value >= 0.1) return 2;
+	return Math.min(100, Math.max(2, 1 - Math.floor(Math.log10(value))));
+}
+
 /** `2.28` points of window per 1M eq-tokens, or the stated absence. */
 export function formatCoefficient(value: number | null): string | null {
 	if (value == null || !Number.isFinite(value)) return null;
-	return `${value.toFixed(2)}%`;
+	return `${value.toFixed(coefficientDecimals(value))}%`;
 }
 
-/** A confidence interval as `2.15 – 2.45%`, or null when either bound is absent. */
+/**
+ * A confidence interval as `2.15 – 2.45%`, or null when either bound is absent.
+ * Both bounds share the decimals the smaller positive one needs:
+ * `0.081 – 0.112%`.
+ */
 export function formatInterval(
 	low: number | null,
 	high: number | null,
 ): string | null {
 	if (low == null || high == null) return null;
 	if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
-	return `${low.toFixed(2)} – ${high.toFixed(2)}%`;
+	const positive = [low, high].filter((bound) => bound > 0);
+	const decimals =
+		positive.length === 0 ? 2 : coefficientDecimals(Math.min(...positive));
+	return `${low.toFixed(decimals)} – ${high.toFixed(decimals)}%`;
 }
 
-/** Implied full-window capacity in millions of equivalent tokens. */
+/** Implied full-window capacity in millions of weighted tokens. */
 export function formatCapacity(mtok: number | null): string | null {
 	if (mtok == null || !Number.isFinite(mtok)) return null;
 	if (mtok >= 100) return `${Math.round(mtok)}M`;
@@ -287,7 +316,7 @@ const GAP_THROUGHOUT: Record<QuotaDriftUnidentifiedReason, string> = {
 	collinear:
 		"always runs alongside another model, so its own cost cannot be separated",
 	"wide-interval": "estimate too imprecise on this window",
-	"low-share": "too little of this window's traffic to measure",
+	"low-share": "too small a share of this window's weighted tokens to measure",
 	"few-segments": "not enough observations on this window yet",
 	"zero-estimate": "no separately measurable cost on this window",
 };
@@ -297,7 +326,7 @@ const GAP_WITH_PERIOD: Record<QuotaDriftUnidentifiedReason, string> = {
 	"no-exposure": "not in use",
 	collinear: "not separable from the traffic beside it",
 	"wide-interval": "estimate too imprecise",
-	"low-share": "too little of this window's traffic to measure",
+	"low-share": "too small a share of this window's weighted tokens to measure",
 	"few-segments": "not enough observations",
 	"zero-estimate": "no separately measurable cost",
 };
