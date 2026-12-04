@@ -167,6 +167,7 @@ export interface ResponsesResponse {
 	model: string;
 	status: "completed" | "incomplete" | "failed" | "cancelled";
 	incomplete_details?: ResponsesIncompleteDetails;
+	metadata?: Record<string, string>;
 	output: OutputItem[];
 	usage?: ResponsesUsage;
 	error?: ResponsesError;
@@ -345,6 +346,8 @@ export interface AnthropicResponse {
 	content: AnthropicResponseContent[];
 	stop_reason: string | null;
 	stop_sequence: string | null;
+	/** Present on a refusal; see `modelRefusalOf`. */
+	stop_details?: unknown;
 	usage: AnthropicUsage;
 }
 

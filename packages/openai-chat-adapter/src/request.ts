@@ -351,10 +351,25 @@ export function translateChatRequest(value: unknown): TranslatedChat {
 			m = object(v, p);
 		keys(
 			m,
-			["role", "content", "tool_calls", "tool_call_id", "reasoning_content"],
+			[
+				"role",
+				"content",
+				"tool_calls",
+				"tool_call_id",
+				"reasoning_content",
+				"refusal",
+			],
 			p,
 		);
 		const role = string(m.role, `${p}.role`);
+		if ("refusal" in m) {
+			if (role !== "assistant")
+				throw new ChatError(
+					"Refusal replay requires an assistant message",
+					`${p}.refusal`,
+				);
+			if (m.refusal !== null) string(m.refusal, `${p}.refusal`, true);
+		}
 		if ("reasoning_content" in m && role !== "assistant")
 			throw new ChatError(
 				"Reasoning replay requires an assistant message",
@@ -455,11 +470,14 @@ export function translateChatRequest(value: unknown): TranslatedChat {
 				});
 			}
 		}
-		if (!content.length)
+		if (!content.length) {
+			// A refusal says why the model wrote nothing; it is never sent on.
+			if (typeof m.refusal === "string" && m.refusal) continue;
 			throw new ChatError(
 				"Message must contain text or tool calls",
 				`${p}.content`,
 			);
+		}
 		body.messages.push({ role, content });
 	}
 	if (pending.size)

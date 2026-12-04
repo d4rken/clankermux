@@ -1567,7 +1567,6 @@ describe("terminal status", () => {
 		"end_turn",
 		"stop_sequence",
 		"pause_turn",
-		"refusal",
 		null,
 	])
 		test(`${stopReason} stays completed`, async () => {
@@ -1580,6 +1579,7 @@ describe("terminal status", () => {
 				usage: { input_tokens: 9, output_tokens: 4 },
 			});
 			expect(terminal.data.response.incomplete_details).toBeUndefined();
+			expect(terminal.data.response.metadata).toBeUndefined();
 			expect(terminal.data.response.output).toEqual([
 				expect.objectContaining({ type: "message" }),
 				expect.objectContaining({
@@ -1589,6 +1589,335 @@ describe("terminal status", () => {
 				}),
 			]);
 		});
+});
+
+describe("refusal", () => {
+	const CYBER = {
+		type: "refusal",
+		category: "cyber",
+		fallback_credit_token: "credit-secret",
+	};
+
+	function refused(stopDetails?: unknown): Response {
+		return makeAnthropicStream([
+			sseEvent("message_start", {
+				message: { id: "msg_r", usage: { input_tokens: 9, output_tokens: 0 } },
+			}),
+			sseEvent("content_block_start", {
+				index: 0,
+				content_block: { type: "text", text: "" },
+			}),
+			sseEvent("content_block_delta", {
+				index: 0,
+				delta: { type: "text_delta", text: "Sure, first" },
+			}),
+			sseEvent("content_block_stop", { index: 0 }),
+			sseEvent("message_delta", {
+				delta: {
+					stop_reason: "refusal",
+					stop_sequence: null,
+					...(stopDetails !== undefined ? { stop_details: stopDetails } : {}),
+				},
+				usage: { output_tokens: 3 },
+			}),
+			sseEvent("message_stop", {}),
+		]);
+	}
+
+	async function eventsOf(upstream: Response) {
+		return (await collectSseEvents(
+			translateAnthropicStreamToResponses(upstream, "resp_r", "test-model"),
+		)) as Array<{ event: string; data: Record<string, unknown> }>;
+	}
+
+	test("streams a refusal message of its own, then response.completed", async () => {
+		const events = await eventsOf(refused(CYBER));
+		const firstRefusalEvent = events.findIndex(
+			(event, i) =>
+				event.event === "response.output_item.added" &&
+				i > events.findIndex((e) => e.event === "response.output_item.done"),
+		);
+		const tail = events.slice(firstRefusalEvent);
+		expect(tail.map((event) => event.event)).toEqual([
+			"response.output_item.added",
+			"response.content_part.added",
+			"response.refusal.delta",
+			"response.refusal.done",
+			"response.content_part.done",
+			"response.output_item.done",
+			"response.completed",
+		]);
+		const text = "The model refused to answer (category cyber)";
+		const part = { type: "refusal", refusal: text };
+		const [added, partAdded, delta, done, partDone, itemDone, terminal] =
+			tail.map((event) => event.data);
+		const at = {
+			item_id: (added?.item as { id: string }).id,
+			output_index: 1,
+			content_index: 0,
+		};
+		expect(added).toMatchObject({
+			output_index: 1,
+			item: { type: "message", role: "assistant", status: "in_progress" },
+		});
+		expect(partAdded).toMatchObject({
+			...at,
+			part: { type: "refusal", refusal: "" },
+		});
+		expect(delta).toMatchObject({ ...at, delta: text });
+		expect(done).toMatchObject({ ...at, refusal: text });
+		expect(partDone).toMatchObject({ ...at, part });
+		const item = {
+			type: "message",
+			id: at.item_id,
+			role: "assistant",
+			content: [part],
+			status: "completed",
+		};
+		expect(itemDone).toMatchObject({ output_index: 1, item });
+		expect(terminal?.response).toMatchObject({
+			status: "completed",
+			metadata: { refusal_category: "cyber" },
+			usage: { input_tokens: 9, output_tokens: 3 },
+		});
+		expect(terminal?.response).not.toHaveProperty("incomplete_details");
+		const output = (terminal?.response as { output: unknown[] }).output;
+		expect(output).toHaveLength(2);
+		expect(output[0]).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text: "Sure, first" }],
+		});
+		expect(output[1]).toEqual(item);
+		expect(events.map((event) => event.data.sequence_number)).toEqual(
+			events.map((_, i) => i),
+		);
+		expect(JSON.stringify(events)).not.toContain("credit-secret");
+	});
+
+	test("carries no metadata when it named no category", async () => {
+		const events = await eventsOf(refused());
+		expect(
+			events.find((event) => event.event === "response.refusal.done")?.data,
+		).toMatchObject({ refusal: "The model refused to answer" });
+		const terminal = events.at(-1);
+		expect(terminal?.event).toBe("response.completed");
+		expect(terminal?.data.response).not.toHaveProperty("metadata");
+	});
+
+	test("a refusal message is the reply's only item when nothing came before it", async () => {
+		const events = await eventsOf(
+			makeAnthropicStream([
+				sseEvent("message_start", {
+					message: { usage: { input_tokens: 1, output_tokens: 0 } },
+				}),
+				sseEvent("message_delta", {
+					delta: { stop_reason: "refusal", stop_details: CYBER },
+					usage: { output_tokens: 0 },
+				}),
+				sseEvent("message_stop", {}),
+			]),
+		);
+		expect(events.map((event) => event.event)).toEqual([
+			"response.created",
+			"response.in_progress",
+			"response.output_item.added",
+			"response.content_part.added",
+			"response.refusal.delta",
+			"response.refusal.done",
+			"response.content_part.done",
+			"response.output_item.done",
+			"response.completed",
+		]);
+		expect(events.at(-1)?.data.response).toMatchObject({
+			output: [{ type: "message", content: [{ type: "refusal" }] }],
+		});
+	});
+
+	test("withholds a custom tool call it cut off and puts the refusal in its slot", async () => {
+		const tools = new ToolTranslation();
+		tools.add([{ type: "custom", name: "apply_patch" }]);
+		const name = tools.name({ type: "custom", name: "apply_patch" });
+		const events = (await collectSseEvents(
+			translateAnthropicStreamToResponses(
+				makeAnthropicStream([
+					sseEvent("message_start", {
+						message: { usage: { input_tokens: 1, output_tokens: 0 } },
+					}),
+					sseEvent("content_block_start", {
+						index: 0,
+						content_block: {
+							type: "tool_use",
+							id: "toolu_c",
+							name,
+							input: {},
+						},
+					}),
+					sseEvent("content_block_delta", {
+						index: 0,
+						delta: { type: "input_json_delta", partial_json: '{"inp' },
+					}),
+					sseEvent("content_block_stop", { index: 0 }),
+					sseEvent("message_delta", {
+						delta: { stop_reason: "refusal", stop_details: CYBER },
+						usage: { output_tokens: 2 },
+					}),
+					sseEvent("message_stop", {}),
+				]),
+				"resp_c",
+				"test-model",
+				tools,
+			),
+		)) as Array<{ event: string; data: Record<string, unknown> }>;
+		const terminal = events.at(-1);
+		expect(terminal?.event).toBe("response.completed");
+		const output = (terminal?.data.response as { output: { id: string }[] })
+			.output;
+		expect(output).toEqual([
+			expect.objectContaining({
+				type: "message",
+				id: "resp_c_msg_0",
+				content: [expect.objectContaining({ type: "refusal" })],
+			}),
+		]);
+		// Every indexed event names the slot the item holds in the output.
+		const indexed = events.filter((event) => "output_index" in event.data);
+		expect(indexed.length).toBeGreaterThan(0);
+		for (const event of indexed) {
+			expect(event.data.output_index).toBe(0);
+			const id =
+				(event.data.item as { id?: string } | undefined)?.id ??
+				(event.data.item_id as string);
+			expect(id).toBe(output[0]?.id);
+		}
+	});
+
+	test("fails an unanswered search before the refusal, which stays the last item", async () => {
+		const events = await eventsOf(
+			makeAnthropicStream([
+				sseEvent("message_start", {
+					message: { usage: { input_tokens: 1, output_tokens: 0 } },
+				}),
+				sseEvent("content_block_start", {
+					index: 0,
+					content_block: {
+						type: "server_tool_use",
+						id: "srvtoolu_1",
+						name: "web_search",
+						input: { query: "bun" },
+					},
+				}),
+				sseEvent("content_block_stop", { index: 0 }),
+				sseEvent("message_delta", {
+					delta: { stop_reason: "refusal", stop_details: CYBER },
+					usage: { output_tokens: 1 },
+				}),
+				sseEvent("message_stop", {}),
+			]),
+		);
+		const itemsDone = events
+			.filter((event) => event.event === "response.output_item.done")
+			.map((event) => event.data);
+		expect(itemsDone).toEqual([
+			expect.objectContaining({
+				output_index: 0,
+				item: expect.objectContaining({
+					type: "web_search_call",
+					status: "failed",
+				}),
+			}),
+			expect.objectContaining({
+				output_index: 1,
+				item: expect.objectContaining({ type: "message" }),
+			}),
+		]);
+		expect(events.at(-2)?.event).toBe("response.output_item.done");
+		expect(events.at(-1)?.event).toBe("response.completed");
+		expect(events.at(-1)?.data.response).toMatchObject({
+			output: [
+				{ type: "web_search_call", status: "failed" },
+				{ type: "message", content: [{ type: "refusal" }] },
+			],
+		});
+	});
+
+	test("an unanswered search, then a withheld custom call: search slot 0, refusal slot 1", async () => {
+		const tools = new ToolTranslation();
+		tools.add([{ type: "custom", name: "apply_patch" }]);
+		const name = tools.name({ type: "custom", name: "apply_patch" });
+		const events = (await collectSseEvents(
+			translateAnthropicStreamToResponses(
+				makeAnthropicStream([
+					sseEvent("message_start", {
+						message: { usage: { input_tokens: 1, output_tokens: 0 } },
+					}),
+					sseEvent("content_block_start", {
+						index: 0,
+						content_block: {
+							type: "server_tool_use",
+							id: "srvtoolu_1",
+							name: "web_search",
+							input: { query: "bun" },
+						},
+					}),
+					sseEvent("content_block_stop", { index: 0 }),
+					sseEvent("content_block_start", {
+						index: 1,
+						content_block: { type: "tool_use", id: "toolu_c", name, input: {} },
+					}),
+					sseEvent("content_block_delta", {
+						index: 1,
+						delta: { type: "input_json_delta", partial_json: '{"inp' },
+					}),
+					sseEvent("content_block_stop", { index: 1 }),
+					sseEvent("message_delta", {
+						delta: { stop_reason: "refusal", stop_details: CYBER },
+						usage: { output_tokens: 2 },
+					}),
+					sseEvent("message_stop", {}),
+				]),
+				"resp_sc",
+				"test-model",
+				tools,
+			),
+		)) as Array<{ event: string; data: Record<string, unknown> }>;
+		const refusalDone = events.findIndex(
+			(event) =>
+				event.event === "response.output_item.done" &&
+				(event.data.item as { type: string }).type === "message",
+		);
+		expect(events[refusalDone]?.data.output_index).toBe(1);
+		expect(events.slice(refusalDone + 1).map((event) => event.event)).toEqual([
+			"response.completed",
+		]);
+		expect(
+			events.find(
+				(event) =>
+					event.event === "response.output_item.done" &&
+					(event.data.item as { type: string }).type === "web_search_call",
+			)?.data.output_index,
+		).toBe(0);
+		expect(
+			(
+				events.at(-1)?.data.response as { output: { type: string }[] }
+			).output.map((item) => item.type),
+		).toEqual(["web_search_call", "message"]);
+	});
+
+	test("EOF after a refusal message_delta still fails, with no refusal message", async () => {
+		const upstream = await refused(CYBER).text();
+		const events = await eventsOf(
+			new Response(
+				upstream.replace(/event: message_stop[^\n]*\ndata: \{\}\n\n/, ""),
+				{
+					headers: { "Content-Type": "text/event-stream" },
+				},
+			),
+		);
+		expect(
+			events.some((event) => event.event.startsWith("response.refusal")),
+		).toBe(false);
+		expect(events.at(-1)?.event).toBe("response.failed");
+	});
 });
 
 describe("heartbeat", () => {

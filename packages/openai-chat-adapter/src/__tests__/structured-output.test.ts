@@ -259,6 +259,7 @@ describe("Chat structured output through the handler", () => {
 		const choice = (await res.json()).choices[0];
 		expect(choice.finish_reason).toBe("content_filter");
 		expect(choice.message.content).toBe("");
+		expect(choice.message.refusal).toBe("The model refused to answer");
 		expect(choice.message.tool_calls).toBeUndefined();
 	});
 	it("keeps the text of a refused plain answer", async () => {
