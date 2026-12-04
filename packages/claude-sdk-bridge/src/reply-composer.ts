@@ -1,3 +1,8 @@
+import {
+	type ModelRefusal,
+	modelRefusalOf,
+	modelRefusalStopDetails,
+} from "@clankermux/types";
 import type { ToolNames, WithheldReason } from "./tool-server";
 import type { Block } from "./turn-request";
 import { WEB_SEARCH_TOOL, type WebSearchOutcome } from "./web-search";
@@ -17,6 +22,7 @@ export type UpstreamMessageEnd =
 
 const TERMINAL_STOP_REASONS = new Set(["end_turn", "stop_sequence", "refusal"]);
 const FORWARDED_BLOCKS = new Set(["text", "thinking", "redacted_thinking"]);
+const NO_REFUSAL: ModelRefusal = { category: null, explanation: null };
 /**
  * UTF-16 units per `input_json_delta` of a tool call's input, or per
  * `text_delta` of a structured answer. A client's SSE reader bounds its
@@ -186,8 +192,8 @@ export class ReplyComposer {
 	/** tool_use ids handed to the client in the current leg. */
 	legToolUseIds: string[] = [];
 	lastStopReason: string | null = null;
-	/** The `stop_details.category` of the leg's last model message, when it named one. */
-	lastStopCategory: string | null = null;
+	/** What the `stop_details` of the leg's last model message said about a refusal. */
+	lastRefusal: ModelRefusal = NO_REFUSAL;
 	/** The leg's WebSearch calls the client was shown, by tool_use id. */
 	private searches = new Map<string, Search>();
 	/**
@@ -279,7 +285,7 @@ export class ReplyComposer {
 		this.accumulated = new Map();
 		this.legToolUseIds = [];
 		this.lastStopReason = null;
-		this.lastStopCategory = null;
+		this.lastRefusal = NO_REFUSAL;
 		this.searches = new Map();
 		this.searchBlocks = new Map();
 		this.queuedResults = [];
@@ -633,9 +639,8 @@ export class ReplyComposer {
 		stopDetails: unknown,
 	): UpstreamMessageEnd {
 		this.lastStopReason = stopReason;
-		const category = (stopDetails as { category?: unknown } | null)?.category;
-		this.lastStopCategory =
-			typeof category === "string" && category ? category : null;
+		this.lastRefusal =
+			stopReason === "refusal" ? modelRefusalOf(stopDetails) : NO_REFUSAL;
 		const forwarded = this.forwardedThisMessage;
 		this.forwardedThisMessage = 0;
 		if (this.opts.structuredOutput) return { kind: "continue", stopReason };
@@ -958,11 +963,17 @@ export class ReplyComposer {
 			delta?: Record<string, unknown>;
 			usage?: Record<string, unknown>;
 		};
+		const finalReason = stopReason ?? this.lastStopReason ?? "end_turn";
+		const stopDetails =
+			finalReason === "refusal"
+				? modelRefusalStopDetails(this.lastRefusal)
+				: undefined;
 		this.emit({
 			type: "message_delta",
 			delta: {
-				stop_reason: stopReason ?? this.lastStopReason ?? "end_turn",
+				stop_reason: finalReason,
 				stop_sequence: held.delta?.stop_sequence ?? null,
+				...(stopDetails ? { stop_details: stopDetails } : {}),
 			},
 			usage: {
 				...(held.usage ?? {}),

@@ -98,7 +98,11 @@ async function settled(h: Harness) {
 	await Bun.sleep(10);
 }
 
-const CYBER = { type: "refusal", category: "cyber" };
+const CYBER = {
+	type: "refusal",
+	category: "cyber",
+	fallback_credit_token: "credit-secret",
+};
 
 /**
  * What Claude Code reports after a refused call with no fallback model: its
@@ -257,6 +261,7 @@ describe("an ordinary turn refused before its head", () => {
 			content: [{ type: "text", text: "I can't help" }],
 			stop_reason: "refusal",
 			stop_sequence: null,
+			stop_details: { type: "refusal", category: "cyber" },
 			usage: {
 				input_tokens: 10,
 				cache_read_input_tokens: 0,
@@ -264,6 +269,9 @@ describe("an ordinary turn refused before its head", () => {
 				output_tokens: 5,
 			},
 		});
+		expect(
+			JSON.stringify(await refused.terminalResponse().json()),
+		).not.toContain("credit-secret");
 		// A body reads once; the answer is built fresh each time.
 		expect((await refused.terminalResponse().json()).stop_reason).toBe(
 			"refusal",
@@ -295,6 +303,7 @@ describe("an ordinary turn refused before its head", () => {
 		expect(await error.terminalResponse().json()).toMatchObject({
 			content: [{ type: "text", text: "No." }],
 			stop_reason: "refusal",
+			stop_details: { type: "refusal", category: "bio" },
 		});
 	});
 

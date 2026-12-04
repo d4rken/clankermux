@@ -787,7 +787,7 @@ export class LiveQuery {
 			leg.kind === "start" &&
 			leg.response.holdingWholeReply
 		) {
-			const category = composer.lastStopCategory;
+			const category = composer.lastRefusal.category;
 			if (unsearched) {
 				this.failTurn(
 					bridgeErrors.safetyRefusal(
@@ -1431,7 +1431,7 @@ export class LiveQuery {
 		this.failTurn(
 			this.structuredMiss === REFUSED_MISS
 				? bridgeErrors.safetyRefusal(
-						this.init.composer.lastStopCategory,
+						this.init.composer.lastRefusal.category,
 						failed,
 					)
 				: failed,
