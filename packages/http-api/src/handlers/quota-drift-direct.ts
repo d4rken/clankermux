@@ -1,3 +1,4 @@
+import { QUOTA_DRIFT_EXPOSURE_BASIS } from "@clankermux/core";
 import { QuotaDriftResultRepository } from "@clankermux/database";
 import {
 	errorResponse,
@@ -43,7 +44,9 @@ export interface QuotaDriftSources {
 }
 
 /**
- * The answer when no pass has completed yet.
+ * The answer when no pass has completed yet, and when the newest stored payload
+ * is unusable: unreadable, or fitted in another exposure basis. It carries no
+ * `exposureBasis` because it carries no coefficients.
  *
  * EXPLICIT rather than an empty `ready` payload: a panel handed
  * `{cohorts: []}` renders a blank chart, which reads as "measured, and nothing
@@ -79,6 +82,13 @@ export function createQuotaDriftHandlerFromSources(sources: QuotaDriftSources) {
 				// self-heals on the next pass. Report it as "computing" rather than
 				// 500-ing a dashboard panel over a cache row.
 				log.warn(`Discarding unreadable quota-drift payload: ${error}`);
+				return jsonResponse(COMPUTING_RESPONSE);
+			}
+
+			// Fitted in another exposure unit (or before the unit was recorded):
+			// served as ready, its coefficients would be read under the current
+			// unit's labels for as long as no pass replaces the row.
+			if (payload?.exposureBasis !== QUOTA_DRIFT_EXPOSURE_BASIS) {
 				return jsonResponse(COMPUTING_RESPONSE);
 			}
 

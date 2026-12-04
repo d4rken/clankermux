@@ -20,13 +20,15 @@ export {
 } from "./changepoint";
 export {
 	ANTHROPIC_EQ_WEIGHTS,
+	CLAUDE_MODEL_QUOTA_WEIGHTS,
 	EQ_WEIGHTS,
 	type EqTokenProvider,
 	type EqTokenWeights,
 	eqTokenProviderFor,
 	eqTokens,
-	MODEL_EQ_WEIGHT_OVERRIDES,
 	OPENAI_EQ_WEIGHTS,
+	OPENAI_MODEL_EQ_WEIGHT_OVERRIDES,
+	QUOTA_DRIFT_EXPOSURE_BASIS,
 } from "./eq-tokens";
 export {
 	actualModelKeys,

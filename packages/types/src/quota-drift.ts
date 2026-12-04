@@ -424,6 +424,17 @@ export interface QuotaDriftResponse {
 	computedAt: number | null;
 	/** Wall-clock the precompute pass took, ms; null while computing. */
 	computeMs: number | null;
+	/**
+	 * The exposure unit the coefficients were fitted in, e.g.
+	 * `"subscription-quota-2026-10-05"`. Every per-1M figure in `cohorts` is
+	 * per million of these units.
+	 *
+	 * OPTIONAL because stored payloads written before the tag existed lack it.
+	 * The endpoint answers `computing` rather than `ready` for a stored payload
+	 * whose basis is absent or differs from the current one, so a ready response
+	 * always carries the current basis.
+	 */
+	exposureBasis?: string;
 	cohorts: QuotaDriftCohort[];
 	/**
 	 * The standing claim-series audit, or null when the payload predates it.

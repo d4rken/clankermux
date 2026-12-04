@@ -6,7 +6,7 @@
  *
  * Every timestamp is an ABSOLUTE constant anchored to FIXTURE_NOW, and the
  * percentages are generated FORWARD from the request stream (`pct` accumulates
- * `w · eqTokens / 1e6` and resets on the 5h boundary), so the dataset has a
+ * `w · exposure / 1e6` and resets on the 5h boundary), so the dataset has a
  * known generating model rather than being a plausible-looking table. That is
  * what lets a test compare the compute path's segments against the core builder
  * run on the same samples and get an exact match.
@@ -22,7 +22,13 @@
  *    the 60s tolerance would shred every run here.
  */
 import type { Database } from "bun:sqlite";
-import type { QuotaWindowKind, WindowSample } from "@clankermux/core";
+import {
+	eqTokenProviderFor,
+	eqTokens,
+	normalizeModelKey,
+	type QuotaWindowKind,
+	type WindowSample,
+} from "@clankermux/core";
 
 /** Frozen wall clock for the fixture. 2026-03-15T12:00:00.000Z. */
 export const FIXTURE_NOW = Date.UTC(2026, 2, 15, 12, 0, 0, 0);
@@ -101,9 +107,9 @@ function fiveHourResetAt(t: number, jitter: number): number {
 interface ModelSpec {
 	/** Raw model id as `requests.model` holds it (dates included). */
 	id: string;
-	/** Points of the 5h window per 1M eq-tokens. */
+	/** Points of the 5h window per 1M exposure units. */
 	fiveHourWeight: number;
-	/** Points of the 7d window per 1M eq-tokens. */
+	/** Points of the 7d window per 1M exposure units. */
 	sevenDayWeight: number;
 	/** Rough eq-token scale of one request. */
 	scale: number;
@@ -189,13 +195,17 @@ function generateAccount(opts: {
 		});
 		seq++;
 
-		// The provider's own weighting, applied to the SAME exposure the fit will
-		// reconstruct from the request rows.
-		const eq =
-			inputTokens +
-			cacheCreationInputTokens * 1.25 +
-			cacheReadInputTokens * 0.1 +
-			outputTokens * 5;
+		// The SAME exposure the fit will reconstruct from the request rows.
+		const eq = eqTokens(
+			{
+				inputTokens,
+				outputTokens,
+				cacheReadInputTokens,
+				cacheCreationInputTokens,
+			},
+			eqTokenProviderFor(opts.provider),
+			normalizeModelKey(model.id),
+		);
 		fivePct = Math.min(100, fivePct + (model.fiveHourWeight * eq) / 1e6);
 		sevenPct = Math.min(100, sevenPct + (model.sevenDayWeight * eq) / 1e6);
 

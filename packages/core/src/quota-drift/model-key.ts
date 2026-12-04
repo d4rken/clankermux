@@ -2,9 +2,9 @@
  * Normalization of a raw `requests.model` string into the key a quota-drift
  * coefficient is estimated for.
  *
- * The key is deliberately FINER than `ModelFamily`: measured coefficients for
- * `claude-opus-5` and `claude-opus-4-8` differ by roughly a factor of two, so
- * collapsing them to `opus` would confound the very quantity being measured.
+ * The key is deliberately FINER than `ModelFamily`: models within one family
+ * carry different quota weights (`claude-opus-5` 2.75, `claude-opus-4-8` 3.25),
+ * so collapsing them to `opus` would confound the very quantity being measured.
  */
 
 /**

@@ -12,10 +12,11 @@
  *
  *     Δpct = Σ_m  w_m · eqTokens_m / 1e6
  *
- * `w_m` is model *m*'s cost against that window, in percentage points per
- * million equivalent tokens. `100 / w_m` is the implied full-window capacity if
- * the whole window were spent on that one model. A provider changing what the
- * subscription buys moves `w_m`.
+ * `eqTokens_m` is model *m*'s exposure, in the unit `eqTokens` defines for the
+ * account's provider axis. `w_m` is model *m*'s cost against that window, in
+ * percentage points per million exposure units. `100 / w_m` is the implied
+ * full-window capacity if the whole window were spent on that one model. A
+ * provider changing what the subscription buys moves `w_m`.
  */
 
 /** Which usage window a segment/fit describes. */

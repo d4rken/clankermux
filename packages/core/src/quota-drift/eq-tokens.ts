@@ -2,64 +2,108 @@ import { ONE_HOUR_CACHE_WRITE_MULT } from "../constants";
 import type { TokenCounts } from "./types";
 
 /**
- * Collapse the four token classes into ONE exposure number per model.
+ * Collapse the token classes into ONE exposure number per model.
  *
  * A usage window is not charged in raw tokens: a cached read costs a fraction
  * of an input token and an output token costs several. Fitting on raw totals
  * would therefore attribute a model's real cost to whichever class happened to
- * dominate its traffic. The weights are the provider's own list-price ratios,
- * normalized so `input = 1`.
+ * dominate its traffic. Each provider axis carries its own weights, normalized
+ * so `input = 1`:
  *
- * The absolute scale is irrelevant — a constant factor is absorbed by the
- * fitted coefficient — but the RATIOS are load-bearing, and a provider
- * re-pricing them is indistinguishable from a change in capacity. That is why
- * `eq-tokens.test.ts` re-derives these constants from the bundled pricing table
- * on every run: a re-price then surfaces as a test failure rather than as
- * silent estimator drift.
+ *  - Anthropic: the Phoebis subscription quota table. Exposure is in its unit,
+ *    1/90,000,000 of a Pro plan's 7-day window, scaled per model by
+ *    {@link CLAUDE_MODEL_QUOTA_WEIGHTS};
+ *  - OpenAI/Codex: the provider's list-price ratios.
+ *
+ * The absolute scale is irrelevant to an identified model — a constant factor
+ * is absorbed by its fitted coefficient — but the RATIOS are load-bearing, and
+ * a provider re-weighting them is indistinguishable from a change in capacity.
+ * `eq-tokens.test.ts` pins both tables and checks the OpenAI ratios against the
+ * bundled pricing table on every run.
  */
 export interface EqTokenWeights {
 	input: number;
+	/** 5-minute cache writes. */
 	cacheCreate: number;
+	/** 1-hour cache writes. */
+	cacheCreate1h: number;
 	cacheRead: number;
 	output: number;
 }
 
 /**
- * Anthropic list-price ratios, normalized to input = 1. Verified against the
- * haiku-4.5 entry (input 1 / output 5 / cache_read 0.1 / cache_write 1.25);
- * every Anthropic entry in the bundled table shares them except those listed
- * in {@link MODEL_EQ_WEIGHT_OVERRIDES}.
+ * Exposure basis every computed quota-drift payload is stamped with. A stored
+ * payload carrying any other basis was fitted in a different exposure unit, and
+ * its coefficients must not be shown under this one's labels.
+ */
+export const QUOTA_DRIFT_EXPOSURE_BASIS = "subscription-quota-2026-10-05";
+
+/**
+ * Anthropic token-type multipliers from the subscription quota table. 1-hour
+ * writes are charged like 5-minute writes there, unlike their dollar price.
  */
 export const ANTHROPIC_EQ_WEIGHTS: EqTokenWeights = {
 	input: 1,
 	cacheCreate: 1.25,
-	cacheRead: 0.1,
+	cacheCreate1h: 1.25,
+	cacheRead: 0.025,
 	output: 5,
+};
+
+/**
+ * Per-model weight on the Anthropic axis, multiplying the WHOLE exposure, keyed
+ * by NORMALIZED model key (see `normalizeModelKey`). From the same quota table;
+ * Mythos ids carry their Fable counterpart's weight.
+ *
+ * A key absent here is exposed at weight 1. An identified model's own fitted
+ * coefficient absorbs that constant scale, so the fallback only matters where
+ * exposure is compared ACROSS models: the share that decides pooling, and the
+ * pooled `other` column. 1 is the table's unit, and it keeps an unlisted
+ * model's consumption in the fit instead of dropping it.
+ */
+export const CLAUDE_MODEL_QUOTA_WEIGHTS: Readonly<Record<string, number>> = {
+	"claude-fable-5-2": 8,
+	"claude-fable-5-1": 10,
+	"claude-fable-5": 10,
+	"claude-mythos-5-2": 8,
+	"claude-mythos-5-1": 10,
+	"claude-mythos-5": 10,
+	"claude-opus-5-5": 2.2,
+	"claude-opus-5": 2.75,
+	"claude-opus-4-8": 3.25,
+	"claude-sonnet-5-5": 1.5,
+	"claude-sonnet-5": 1.5,
+	"claude-sonnet-4-6": 3,
+	"claude-haiku-5-5": 0.1,
+	"claude-haiku-4-5": 1,
 };
 
 /**
  * OpenAI/Codex list-price ratios, normalized to input = 1. Verified against the
  * gpt-5.6-sol entry (input 5 / output 30 / cache_read 0.5 / cache_write 6.25).
+ * A 1-hour write is billed at {@link ONE_HOUR_CACHE_WRITE_MULT} × input.
  *
  * Several Codex catalogue entries deliberately omit `cache_write` — Codex uses
  * an automatic prompt cache and never reports cache-creation tokens, so the
- * cacheCreate term multiplies a column that is always zero. Harmless here, and
+ * cache-write terms multiply a column that is always zero. Harmless here, and
  * the invariant test skips a rate class an entry intentionally omits rather
  * than failing on it.
  *
  * Models whose list price does not follow these ratios are corrected by
- * {@link MODEL_EQ_WEIGHT_OVERRIDES} rather than left to the provider default.
+ * {@link OPENAI_MODEL_EQ_WEIGHT_OVERRIDES} rather than left to the default.
  */
 export const OPENAI_EQ_WEIGHTS: EqTokenWeights = {
 	input: 1,
 	cacheCreate: 1.25,
+	cacheCreate1h: ONE_HOUR_CACHE_WRITE_MULT,
 	cacheRead: 0.1,
 	output: 6,
 };
 
 /**
- * Weights for models whose list price does NOT follow their provider's usual
- * ratios, keyed by NORMALIZED model key (see `normalizeModelKey`).
+ * OpenAI-axis weights for models whose list price does NOT follow
+ * {@link OPENAI_EQ_WEIGHTS}, keyed by NORMALIZED model key (see
+ * `normalizeModelKey`). Never consulted on the Anthropic axis.
  *
  * A ratio error is systematic: it biases a model's fitted coefficient by a
  * fixed factor no confidence interval can correct, because every resample
@@ -71,20 +115,11 @@ export const OPENAI_EQ_WEIGHTS: EqTokenWeights = {
  * this a trap that arms itself the first time the model is routed rather than a
  * live defect.
  *
- * Fable/Mythos 5.1 and 5.2 price cache reads at 2.5% of input ($0.25/M on
- * $10/M, $0.20/M on $8/M) — a 0.025x multiplier against the shared 0.1x.
- * Claude Code traffic is cache-read-dominated, so the shared weight would
- * overstate their exposure fourfold on the class that carries most of their
- * tokens.
- *
- * Opus 5.5 reads cache at $0.20/M against $4/M input, and Sonnet 5.5 at
- * $0.10/M against $2/M — 0.05x, the same overstatement at half the size.
- *
  * `eq-tokens.test.ts` derives its expectations from this map, so an entry that
  * stops matching the bundled price table fails, and so does a NEW divergence
  * with no entry.
  */
-export const MODEL_EQ_WEIGHT_OVERRIDES: Readonly<
+export const OPENAI_MODEL_EQ_WEIGHT_OVERRIDES: Readonly<
 	Record<string, EqTokenWeights>
 > = {
 	"gpt-5.3-codex-spark": { ...OPENAI_EQ_WEIGHTS, output: 8 },
@@ -102,12 +137,6 @@ export const MODEL_EQ_WEIGHT_OVERRIDES: Readonly<
 	"gpt-6.2-sol": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
 	"gpt-6.2-astra": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
 	"gpt-5.6-sol": { ...OPENAI_EQ_WEIGHTS, output: 5 },
-	"claude-fable-5-1": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.025 },
-	"claude-mythos-5-1": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.025 },
-	"claude-fable-5-2": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.025 },
-	"claude-mythos-5-2": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.025 },
-	"claude-opus-5-5": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.05 },
-	"claude-sonnet-5-5": { ...ANTHROPIC_EQ_WEIGHTS, cacheRead: 0.05 },
 };
 
 /** Provider axis the weights are selected on. */
@@ -119,9 +148,9 @@ export const EQ_WEIGHTS: Readonly<Record<EqTokenProvider, EqTokenWeights>> = {
 };
 
 /**
- * Map an account provider string onto the weight set to price it with. `codex`
- * accounts serve OpenAI models; everything else is priced on the Anthropic
- * ratios, which is what the account-level windows this module fits belong to.
+ * Map an account provider string onto the axis to weigh it on. `codex`
+ * accounts serve OpenAI models; everything else is weighed on the Anthropic
+ * axis, which is what the account-level windows this module fits belong to.
  */
 export function eqTokenProviderFor(
 	accountProvider: string | null | undefined,
@@ -132,37 +161,45 @@ export function eqTokenProviderFor(
 }
 
 /**
- * Equivalent tokens for one set of token counts. Negative or non-finite counts
- * are treated as zero: a malformed row must not subtract exposure from a
- * segment, which would push a coefficient up.
+ * Exposure for one set of token counts. Negative or non-finite counts are
+ * treated as zero: a malformed row must not subtract exposure from a segment,
+ * which would push a coefficient up.
  *
- * `modelKey` is the NORMALIZED model key the counts belong to. A model with its
- * own entry in {@link MODEL_EQ_WEIGHT_OVERRIDES} is priced on that entry; every
- * other model is priced on its provider's shared ratios. The argument is
- * required rather than optional because a forgotten key would silently fall
- * back to the shared ratios, which is exactly the bias the map exists to close.
+ * `modelKey` is the NORMALIZED model key the counts belong to, and it is looked
+ * up on `provider`'s axis only: a Claude quota weight on the Anthropic axis, an
+ * OpenAI override on the OpenAI axis. The argument is required rather than
+ * optional because a forgotten key would silently fall back to the axis
+ * defaults, which is exactly the bias the per-model tables exist to close.
  */
 export function eqTokens(
 	counts: Partial<TokenCounts>,
 	provider: EqTokenProvider,
 	modelKey: string,
 ): number {
-	const w = Object.hasOwn(MODEL_EQ_WEIGHT_OVERRIDES, modelKey)
-		? (MODEL_EQ_WEIGHT_OVERRIDES[modelKey] ?? EQ_WEIGHTS[provider])
-		: EQ_WEIGHTS[provider];
-	// `cacheCreate` is the 5-minute write ratio; the 1-hour share of the writes
-	// is billed at a fixed multiple of input instead.
+	let w: EqTokenWeights;
+	let modelWeight = 1;
+	if (provider === "anthropic") {
+		w = ANTHROPIC_EQ_WEIGHTS;
+		if (Object.hasOwn(CLAUDE_MODEL_QUOTA_WEIGHTS, modelKey)) {
+			modelWeight = CLAUDE_MODEL_QUOTA_WEIGHTS[modelKey];
+		}
+	} else {
+		w = Object.hasOwn(OPENAI_MODEL_EQ_WEIGHT_OVERRIDES, modelKey)
+			? OPENAI_MODEL_EQ_WEIGHT_OVERRIDES[modelKey]
+			: OPENAI_EQ_WEIGHTS;
+	}
 	const writes = safe(counts.cacheCreationInputTokens);
 	const oneHourWrites = Math.min(
 		writes,
 		safe(counts.cacheCreation1hInputTokens),
 	);
 	return (
-		safe(counts.inputTokens) * w.input +
-		(writes - oneHourWrites) * w.cacheCreate +
-		oneHourWrites * w.input * ONE_HOUR_CACHE_WRITE_MULT +
-		safe(counts.cacheReadInputTokens) * w.cacheRead +
-		safe(counts.outputTokens) * w.output
+		modelWeight *
+		(safe(counts.inputTokens) * w.input +
+			(writes - oneHourWrites) * w.cacheCreate +
+			oneHourWrites * w.cacheCreate1h +
+			safe(counts.cacheReadInputTokens) * w.cacheRead +
+			safe(counts.outputTokens) * w.output)
 	);
 }
 
