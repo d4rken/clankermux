@@ -231,6 +231,7 @@ async function jsonResponse(
 	let final: ChatChunk | undefined,
 		content = "",
 		reasoning = "",
+		refusal = "",
 		usage: ChatUsage | undefined,
 		size = 0;
 	const calls: ChatToolDelta[] = [];
@@ -242,6 +243,7 @@ async function jsonResponse(
 			const d = c.choices[0]?.delta;
 			content += d?.content ?? "";
 			reasoning += d?.reasoning_content ?? "";
+			refusal += d?.refusal ?? "";
 			for (const call of d?.tool_calls ?? []) {
 				let target = calls[call.index];
 				if (!target) {
@@ -280,6 +282,7 @@ async function jsonResponse(
 					role: "assistant",
 					content: content || (calls.length ? null : ""),
 					...(reasoning ? { reasoning_content: reasoning } : {}),
+					...(refusal ? { refusal } : {}),
 					...(calls.length
 						? { tool_calls: calls.map(({ index: _index, ...call }) => call) }
 						: {}),

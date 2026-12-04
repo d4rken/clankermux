@@ -417,6 +417,12 @@ describe("a refusal", () => {
 			initMessage(),
 			...streamedMessage([{ type: "text", text: "I can't help" }], {
 				stopReason: "refusal",
+				stopDetails: {
+					type: "refusal",
+					category: "cyber",
+					explanation: null,
+					fallback_credit_token: "credit-secret",
+				},
 			}),
 			{
 				type: "system",
@@ -441,6 +447,15 @@ describe("a refusal", () => {
 		const r = await reply(t.response);
 		expect(r.status).toBe(200);
 		expect(r.stop).toBe("refusal");
+		// Only what says why: the credit belongs to the bridge's Claude Code.
+		expect(
+			r.events.find((e) => e.data.type === "message_delta")?.data.delta,
+		).toEqual({
+			stop_reason: "refusal",
+			stop_sequence: null,
+			stop_details: { type: "refusal", category: "cyber" },
+		});
+		expect(JSON.stringify(r.events)).not.toContain("credit-secret");
 		expect(r.content).toEqual([{ type: "text", text: "I can't help" }]);
 		expect(r.errors).toEqual([]);
 		await settled(h);
@@ -451,6 +466,53 @@ describe("a refusal", () => {
 			errorType: null,
 		});
 	});
+});
+
+describe("stop_details on the reply", () => {
+	it("carries an explanation-only refusal's explanation", async () => {
+		const h = harness();
+		const t = await start(h, { messages: [{ role: "user", content: "hi" }] });
+		t.query.emit(
+			initMessage(),
+			...streamedMessage([{ type: "text", text: "ok" }], {
+				stopReason: "refusal",
+				stopDetails: { type: "refusal", explanation: "Not with this." },
+			}),
+			resultMessage({}),
+		);
+		const r = await reply(t.response);
+		expect(
+			r.events.find((e) => e.data.type === "message_delta")?.data.delta,
+		).toMatchObject({
+			stop_details: { type: "refusal", explanation: "Not with this." },
+		});
+	});
+
+	for (const [label, opts] of [
+		["a refusal that named nothing", { stopReason: "refusal" }],
+		["an end_turn", { stopReason: "end_turn" }],
+		[
+			"an end_turn whose message carried stop_details",
+			{
+				stopReason: "end_turn",
+				stopDetails: { type: "refusal", category: "cyber" },
+			},
+		],
+	] as const)
+		it(`is absent for ${label}`, async () => {
+			const h = harness();
+			const t = await start(h, { messages: [{ role: "user", content: "hi" }] });
+			t.query.emit(
+				initMessage(),
+				...streamedMessage([{ type: "text", text: "ok" }], opts),
+				resultMessage({}),
+			);
+			const r = await reply(t.response);
+			expect(r.stop).toBe(opts.stopReason);
+			expect(
+				r.events.find((e) => e.data.type === "message_delta")?.data.delta,
+			).not.toHaveProperty("stop_details");
+		});
 });
 
 describe(`the ${SDK_BRIDGE_HISTORY_HEADER} header`, () => {

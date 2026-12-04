@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { translateAnthropicResponseToResponses } from "../response-translator";
+import { ToolTranslation } from "../tool-translation";
 import type { AnthropicResponse } from "../types";
 
 function makeBaseResponse(
@@ -313,7 +314,6 @@ describe("translateAnthropicResponseToResponses", () => {
 			"end_turn",
 			"stop_sequence",
 			"pause_turn",
-			"refusal",
 			null,
 		])
 			test(`${stopReason} stays completed`, () => {
@@ -326,7 +326,120 @@ describe("translateAnthropicResponseToResponses", () => {
 				);
 				expect(result.status).toBe("completed");
 				expect(result).not.toHaveProperty("incomplete_details");
+				expect(result).not.toHaveProperty("metadata");
+				expect(result.output.map((item) => item.type)).toEqual([
+					"message",
+					"function_call",
+				]);
 			});
+
+		describe("refusal", () => {
+			const CYBER = {
+				type: "refusal",
+				category: "cyber",
+				fallback_credit_token: "credit-secret",
+			};
+
+			test("stays completed, its category in metadata and a refusal message last", () => {
+				const result = translateAnthropicResponseToResponses(
+					makeBaseResponse({
+						content: toolReply,
+						stop_reason: "refusal",
+						stop_details: CYBER,
+					}),
+					"resp_t",
+					"m",
+					undefined,
+					{ clientCappedOutput: true },
+				);
+				expect(result.status).toBe("completed");
+				expect(result).not.toHaveProperty("incomplete_details");
+				expect(result.metadata).toEqual({ refusal_category: "cyber" });
+				expect(result.output).toHaveLength(3);
+				expect(result.output[0]).toMatchObject({
+					type: "message",
+					content: [{ type: "output_text", text: "Reading it." }],
+				});
+				expect(result.output[1]).toMatchObject({ type: "function_call" });
+				expect(result.output[2]).toEqual({
+					type: "message",
+					id: expect.any(String),
+					role: "assistant",
+					content: [
+						{
+							type: "refusal",
+							refusal: "The model refused to answer (category cyber)",
+						},
+					],
+					status: "completed",
+				});
+				const ids = result.output.map((item) => item.id);
+				expect(new Set(ids).size).toBe(ids.length);
+				expect(JSON.stringify(result)).not.toContain("credit-secret");
+			});
+
+			test("carries no metadata when it named no category", () => {
+				const result = translateAnthropicResponseToResponses(
+					makeBaseResponse({ stop_reason: "refusal", stop_details: null }),
+					"resp_t",
+					"m",
+				);
+				expect(result.status).toBe("completed");
+				expect(result).not.toHaveProperty("metadata");
+				expect(result.output).toEqual([
+					expect.objectContaining({
+						content: [
+							{ type: "refusal", refusal: "The model refused to answer" },
+						],
+					}),
+				]);
+			});
+
+			test("words itself with the upstream's explanation when it gave one", () => {
+				const result = translateAnthropicResponseToResponses(
+					makeBaseResponse({
+						stop_reason: "refusal",
+						stop_details: { ...CYBER, explanation: "Not with this." },
+					}),
+					"resp_t",
+					"m",
+				);
+				expect(result.output.at(-1)).toMatchObject({
+					content: [{ type: "refusal", refusal: "Not with this." }],
+				});
+			});
+
+			test("withholds a custom tool call it cut off, still completed", () => {
+				const tools = new ToolTranslation();
+				tools.add([{ type: "custom", name: "apply_patch" }]);
+				const name = tools.name({ type: "custom", name: "apply_patch" });
+				const result = translateAnthropicResponseToResponses(
+					makeBaseResponse({
+						content: [
+							{
+								type: "tool_use",
+								id: "toolu_c",
+								name,
+								input: {},
+							},
+						],
+						stop_reason: "refusal",
+						stop_details: CYBER,
+					}),
+					"resp_t",
+					"m",
+					tools,
+				);
+				expect(result.status).toBe("completed");
+				expect(result).not.toHaveProperty("error");
+				expect(result.output).toEqual([
+					expect.objectContaining({
+						id: "resp_t_msg_0",
+						content: [expect.objectContaining({ type: "refusal" })],
+					}),
+				]);
+			});
+		});
 	});
 
 	test("multiple text blocks → one OutputMessageItem per block", () => {

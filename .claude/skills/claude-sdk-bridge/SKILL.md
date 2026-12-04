@@ -118,8 +118,10 @@ pipeline. The client keeps executing its own tools.
   the client as the reply's `stop_reason`, as a continuation's does. Leg
   and turn record the answer the leg would have given (200 `refusal` or
   the 502) with `pre_head` and `failed_over`; the turn is `failed`. The
-  category rides on the error (`category`) and on the inner row's
-  `refusal_category`, never on the client's answer. Unlike the other
+  category rides on the error (`category`), on the inner row's
+  `refusal_category`, and on every refused reply the client gets as
+  `stop_details` `{type, category, explanation}` (only the fields it
+  named, never the `fallback_credit_token`). Unlike the other
   refusals, the give-up terminals answer a safety refusal whatever failed
   after it (`sdkBridgeRefusalTerminal`), except where a client abort, an
   overload or burst-retry give-up or a forwarded upstream response

@@ -7,6 +7,7 @@ import {
 import { mintedItemId } from "./minted-items";
 import { reasoningItem } from "./reasoning-items";
 import {
+	refusalPart,
 	responsesTerminalStatus,
 	stoppedMidOutput,
 	withheldToolCallTerminalStatus,
@@ -133,6 +134,15 @@ export function translateAnthropicResponseToResponses(
 		}
 	}
 
+	if (resp.stop_reason === "refusal")
+		output.push({
+			type: "message",
+			id: mintedItemId(responseId, "msg", outputIdx),
+			role: "assistant",
+			content: [refusalPart(resp.stop_details)],
+			status: "completed",
+		});
+
 	return {
 		id: responseId,
 		object: "response",
@@ -143,6 +153,7 @@ export function translateAnthropicResponseToResponses(
 			: responsesTerminalStatus)(
 			resp.stop_reason,
 			options.clientCappedOutput ?? false,
+			resp.stop_details,
 		),
 		output,
 		usage: translateAnthropicUsage(resp.usage),

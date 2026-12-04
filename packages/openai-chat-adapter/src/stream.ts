@@ -1,4 +1,8 @@
-import type { ChatIngressContext } from "@clankermux/types";
+import {
+	type ChatIngressContext,
+	modelRefusalOf,
+	modelRefusalText,
+} from "@clankermux/types";
 import { upstreamFailure, upstreamStreamError } from "./errors";
 
 export interface ChatToolDelta {
@@ -11,6 +15,8 @@ export interface ChatDelta {
 	role?: "assistant";
 	content?: string;
 	reasoning_content?: string;
+	/** Why the model refused; only on a `content_filter` finish. */
+	refusal?: string;
 	tool_calls?: ChatToolDelta[];
 }
 export interface ChatUsage {
@@ -48,6 +54,7 @@ export async function* chatChunks(
 		model = "",
 		started = false,
 		stop: string | undefined,
+		stopDetails: unknown,
 		terminal = false;
 	let input: number | undefined,
 		output: number | undefined,
@@ -226,7 +233,8 @@ export async function* chatChunks(
 		}
 		if (type === "message_delta") {
 			usage(e.usage);
-			const reason = record(e.delta).stop_reason;
+			const delta = record(e.delta),
+				reason = delta.stop_reason;
 			if (reason !== null && reason !== undefined) {
 				const reasons: Record<string, string> = {
 					end_turn: "stop",
@@ -239,6 +247,7 @@ export async function* chatChunks(
 				if (typeof reason !== "string" || !reasons[reason])
 					throw upstreamFailure("Unsupported upstream finish reason");
 				stop = reasons[reason];
+				stopDetails = delta.stop_details;
 			}
 			return [];
 		}
@@ -261,6 +270,11 @@ export async function* chatChunks(
 						}
 					}
 			terminal = true;
+			// A refusal is the only content_filter finish.
+			const refusal =
+				stop === "content_filter"
+					? [chunk({ refusal: modelRefusalText(modelRefusalOf(stopDetails)) })]
+					: [];
 			const result = chunk({}, stop);
 			if (
 				ctx.usageObserved !== false &&
@@ -284,7 +298,7 @@ export async function* chatChunks(
 						: {}),
 				};
 			}
-			return [result];
+			return [...refusal, result];
 		}
 		throw upstreamFailure("Unsupported upstream SSE event");
 	};

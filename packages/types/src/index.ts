@@ -17,6 +17,7 @@ export * from "./logging";
 export * from "./management-password";
 export * from "./memory-snapshot";
 export * from "./model-alias";
+export * from "./model-refusal";
 export * from "./model-substitutions";
 export * from "./native-responses";
 export * from "./openrouter";

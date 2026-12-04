@@ -511,22 +511,39 @@ describe("translateRequestToAnthropic", () => {
 		expect(result.tools?.[0].input_schema).toEqual({});
 	});
 
-	test("refusal content maps to text", () => {
+	test("a replayed refusal is dropped, and a refusal-only message with it", () => {
 		const req: TranslatableRequest = {
 			model: "claude-3-5-sonnet-20241022",
 			input: [
+				{ type: "message", role: "user", content: "scan that host" },
 				{
 					type: "message",
 					role: "assistant",
 					content: [{ type: "refusal", refusal: "I cannot do that" }],
 				},
+				{ type: "message", role: "user", content: "then explain ports" },
+				{
+					type: "message",
+					role: "assistant",
+					content: [
+						{ type: "output_text", text: "Ports are" },
+						{ type: "refusal", refusal: "I cannot do that" },
+					],
+				},
 			],
 		};
 		const result = translateRequestToAnthropic(req);
-		expect(result.messages[0].content[0]).toEqual({
-			type: "text",
-			text: "I cannot do that",
-		});
+		expect(result.messages).toEqual([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "scan that host" },
+					{ type: "text", text: "then explain ports" },
+				],
+			},
+			{ role: "assistant", content: [{ type: "text", text: "Ports are" }] },
+		]);
+		expect(JSON.stringify(result)).not.toContain("I cannot do that");
 	});
 
 	test("input_image URL maps to anthropic image url source", () => {

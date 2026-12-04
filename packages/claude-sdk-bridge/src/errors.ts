@@ -1,5 +1,6 @@
 import type { TerminalReason } from "@anthropic-ai/claude-agent-sdk";
 import {
+	modelRefusalText,
 	SDK_BRIDGE_CLAUDE_CODE_VERSION_TOO_OLD,
 	SDK_BRIDGE_EXTRA_USAGE_EXHAUSTED,
 	SDK_BRIDGE_SAFETY_REFUSAL,
@@ -23,7 +24,7 @@ export interface BridgeError {
 	 * start leg it ends has sent nothing yet. Never sent to the client.
 	 */
 	failover?: SdkBridgeFailoverReason;
-	/** A safety refusal's `stop_details.category`. Never sent to the client. */
+	/** A safety refusal's `stop_details.category`, when it named one. */
 	refusalCategory?: string | null;
 	/**
 	 * A safety refusal's reply as the client would have had it, when that is
@@ -557,7 +558,7 @@ export const bridgeErrors = {
 				? {
 						status: 200,
 						type: "refusal",
-						message: `The model refused to answer${category ? ` (category ${category})` : ""}`,
+						message: modelRefusalText({ category, explanation: null }),
 						retryAfter: null,
 						reply: answer.reply,
 					}

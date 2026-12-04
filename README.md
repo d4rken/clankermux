@@ -107,6 +107,8 @@ accounts is permitted is for you, as the operator, to judge.
   [cache-policy coverage and client semantics](docs/public-api/cache-policy.md).
 * [Structured output](docs/client-api/structured-output.md): `response_format`
   `json_schema` on Chat Completions, and what each route guarantees.
+* [Model refusals](docs/client-api/refusals.md): how each wire reports a reply
+  the model refused, and the refusal's category.
 * [Public widget API](docs/public-api/README.md) for external displays and
   applets, with JSON Schemas and example payloads.
 * [Clankermux Usage for Cinnamon](https://github.com/d4rken/clankermux-mint-applet),

@@ -160,10 +160,18 @@ export function translateRequestToAnthropic(
 				(typeof item.content !== "string" && !Array.isArray(item.content))
 			)
 				throw new Error("Invalid Responses message");
-			const content: AnthropicContent[] =
-				typeof item.content === "string"
-					? [{ type: "text", text: item.content }]
-					: item.content.map((c) => translateContentItem(c));
+			let content: AnthropicContent[];
+			if (typeof item.content === "string") {
+				content = [{ type: "text", text: item.content }];
+			} else {
+				// A replayed refusal says why the model wrote nothing; it is not
+				// something the model wrote.
+				const parts = item.content.filter(
+					(c) => !(item.role === "assistant" && c.type === "refusal"),
+				);
+				if (parts.length === 0 && parts.length < item.content.length) continue;
+				content = parts.map((c) => translateContentItem(c));
+			}
 			// Easy input messages may omit type and use string content. Both
 			// instruction roles belong in the Anthropic system prompt.
 			if (item.role === "developer" || item.role === "system") {

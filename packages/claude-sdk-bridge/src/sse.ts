@@ -60,6 +60,8 @@ export class MessageReducer {
 				const delta = event.delta as Record<string, unknown>;
 				this.message.stop_reason = delta.stop_reason ?? null;
 				this.message.stop_sequence = delta.stop_sequence ?? null;
+				if (delta.stop_details !== undefined)
+					this.message.stop_details = delta.stop_details;
 				const usage = event.usage as Record<string, unknown> | undefined;
 				if (usage)
 					this.message.usage = {

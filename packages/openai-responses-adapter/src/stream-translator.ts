@@ -9,6 +9,7 @@ import { mintedItemId } from "./minted-items";
 import { reasoningItem } from "./reasoning-items";
 import {
 	type ResponsesTerminalStatus,
+	refusalPart,
 	responsesTerminalStatus,
 	withheldToolCallTerminalStatus,
 } from "./terminal-status";
@@ -45,9 +46,13 @@ interface State {
 	>;
 	usage: AnthropicUsage;
 	stopReason: string | null;
+	/** The `stop_details` that came with `stopReason`. */
+	stopDetails: unknown;
 	clientCappedOutput: boolean;
 	/** A custom tool call whose input did not parse; its item never finished. */
 	withheldCustomToolCall: boolean;
+	/** The slot that call reserved, the last one handed out. */
+	withheldOutputIdx: number | undefined;
 	doneSent: boolean;
 	/** Finished items by output index; a reserved slot stays empty until then. */
 	outputItems: Array<Record<string, unknown> | OutputReasoningItem>;
@@ -317,10 +322,91 @@ function finishReasoning(
 	);
 }
 
+/**
+ * The message that says the reply ended on `refusal`, streamed as an item of
+ * its own: the text items before it are already done, and a client that
+ * never reads the terminal event still sees the refusal.
+ */
+function emitRefusal(
+	controller: TransformStreamDefaultController,
+	state: State,
+): void {
+	const outputIdx = state.withheldOutputIdx ?? state.outputIndex++;
+	const id = mintedItemId(state.responseId, "msg", outputIdx);
+	const part = refusalPart(state.stopDetails);
+	const at = { item_id: id, output_index: outputIdx, content_index: 0 };
+	emitSse(
+		controller,
+		"response.output_item.added",
+		{
+			type: "response.output_item.added",
+			output_index: outputIdx,
+			item: {
+				type: "message",
+				id,
+				role: "assistant",
+				content: [],
+				status: "in_progress",
+			},
+		},
+		state,
+	);
+	emitSse(
+		controller,
+		"response.content_part.added",
+		{
+			type: "response.content_part.added",
+			...at,
+			part: { type: "refusal", refusal: "" },
+		},
+		state,
+	);
+	emitSse(
+		controller,
+		"response.refusal.delta",
+		{ type: "response.refusal.delta", ...at, delta: part.refusal },
+		state,
+	);
+	emitSse(
+		controller,
+		"response.refusal.done",
+		{ type: "response.refusal.done", ...at, refusal: part.refusal },
+		state,
+	);
+	emitSse(
+		controller,
+		"response.content_part.done",
+		{ type: "response.content_part.done", ...at, part },
+		state,
+	);
+	const item = {
+		type: "message",
+		id,
+		role: "assistant",
+		content: [part],
+		status: "completed",
+	};
+	state.outputItems[outputIdx] = item;
+	emitSse(
+		controller,
+		"response.output_item.done",
+		{ type: "response.output_item.done", output_index: outputIdx, item },
+		state,
+	);
+}
+
 const STREAM_TRUNCATED: ResponsesError = {
 	code: "stream_truncated",
 	message: "Upstream stream ended before message_stop",
 };
+
+function failOpenSearches(
+	controller: TransformStreamDefaultController,
+	state: State,
+): void {
+	for (const search of state.searches.values())
+		if (!search.done) finishSearch(controller, state, search, { ok: false });
+}
 
 /** Fail every search still unanswered, then close the response. */
 function emitTerminal(
@@ -329,8 +415,7 @@ function emitTerminal(
 	terminal: ResponsesTerminalStatus,
 ): void {
 	if (state.doneSent) return;
-	for (const search of state.searches.values())
-		if (!search.done) finishSearch(controller, state, search, { ok: false });
+	failOpenSearches(controller, state);
 	state.doneSent = true;
 
 	const eventType = `response.${terminal.status}`;
@@ -363,7 +448,7 @@ function replyTerminal(state: State): ResponsesTerminalStatus {
 		state.withheldCustomToolCall
 			? withheldToolCallTerminalStatus
 			: responsesTerminalStatus
-	)(state.stopReason, state.clientCappedOutput);
+	)(state.stopReason, state.clientCappedOutput, state.stopDetails);
 }
 
 const MAX_ERROR_LABEL = 128;
@@ -736,6 +821,7 @@ function processEvent(
 				} catch {
 					// Only the stop reason, still to come, says whether it was cut off.
 					state.withheldCustomToolCall = true;
+					state.withheldOutputIdx = outputIdx;
 					return;
 				}
 				emitToolCallAdded(controller, state, outputIdx, tool.callId, identity);
@@ -802,13 +888,19 @@ function processEvent(
 			state.usage,
 			data.usage as Record<string, unknown> | undefined,
 		);
-		const stopReason = (data.delta as Record<string, unknown> | undefined)
-			?.stop_reason;
-		if (typeof stopReason === "string") state.stopReason = stopReason;
+		const delta = data.delta as Record<string, unknown> | undefined;
+		if (typeof delta?.stop_reason === "string") {
+			state.stopReason = delta.stop_reason;
+			state.stopDetails = delta.stop_details;
+		}
 		return;
 	}
 
 	if (eventType === "message_stop") {
+		if (state.stopReason === "refusal") {
+			failOpenSearches(controller, state);
+			emitRefusal(controller, state);
+		}
 		emitTerminal(controller, state, replyTerminal(state));
 		return;
 	}
@@ -926,8 +1018,10 @@ export function translateAnthropicStreamToResponses(
 		toolByBlock: new Map(),
 		usage: { input_tokens: 0, output_tokens: 0 },
 		stopReason: null,
+		stopDetails: undefined,
 		clientCappedOutput: options.clientCappedOutput ?? false,
 		withheldCustomToolCall: false,
+		withheldOutputIdx: undefined,
 		doneSent: false,
 		outputItems: [],
 		includeSources: options.includeSources ?? false,

@@ -564,6 +564,200 @@ describe("Chat ingress responses", () => {
 	});
 });
 
+describe("a model refusal", () => {
+	const refused = (stopDetails?: unknown) =>
+		text.replace(
+			end(),
+			event("message_delta", {
+				delta: {
+					stop_reason: "refusal",
+					...(stopDetails !== undefined ? { stop_details: stopDetails } : {}),
+				},
+				usage: { output_tokens: 2 },
+			}) + event("message_stop"),
+		);
+	const CYBER = {
+		type: "refusal",
+		category: "cyber",
+		fallback_credit_token: "credit-secret",
+	};
+	const chunksOf = async (res: Response) =>
+		(await res.text())
+			.split("\n")
+			.filter((line) => line.startsWith("data: {"))
+			.map((line) => JSON.parse(line.slice(6)));
+
+	it("answers JSON with content_filter, the text so far, and message.refusal", async () => {
+		const res = await run(input, response(refused(CYBER)));
+		expect(res.status).toBe(200);
+		const body = await res.json();
+		expect(body.choices[0]).toEqual({
+			index: 0,
+			message: {
+				role: "assistant",
+				content: "hello 🌍",
+				refusal: "The model refused to answer (category cyber)",
+			},
+			finish_reason: "content_filter",
+		});
+		expect(JSON.stringify(body)).not.toContain("credit-secret");
+	});
+
+	it("words a refusal that named no category without one", async () => {
+		const body = await (await run(input, response(refused()))).json();
+		expect(body.choices[0].message.refusal).toBe("The model refused to answer");
+		expect(body.choices[0].finish_reason).toBe("content_filter");
+	});
+
+	it("uses the upstream's explanation when it gave one", async () => {
+		const body = await (
+			await run(
+				input,
+				response(refused({ ...CYBER, explanation: "Not with this." })),
+			)
+		).json();
+		expect(body.choices[0].message.refusal).toBe("Not with this.");
+	});
+
+	it("streams delta.refusal before the content_filter finish", async () => {
+		const res = await run(
+			{ ...input, stream: true, stream_options: { include_usage: true } },
+			response(refused(CYBER)),
+		);
+		const chunks = await chunksOf(res);
+		const choices = chunks
+			.filter((chunk) => chunk.choices.length)
+			.map((chunk) => chunk.choices[0]);
+		expect(choices.slice(-2)).toEqual([
+			{
+				index: 0,
+				delta: { refusal: "The model refused to answer (category cyber)" },
+				finish_reason: null,
+			},
+			{ index: 0, delta: {}, finish_reason: "content_filter" },
+		]);
+		expect(chunks.at(-1).usage.total_tokens).toBe(12);
+	});
+
+	for (const stream of [false, true])
+		for (const reason of ["end_turn", "max_tokens"])
+			it(`adds no refusal to a ${reason} ending (stream=${stream})`, async () => {
+				const res = await run(
+					{ ...input, stream },
+					response(text.replace(end(), end(reason))),
+				);
+				if (stream) {
+					const deltas = (await chunksOf(res)).map((c) => c.choices[0]?.delta);
+					expect(deltas.some((d) => d && "refusal" in d)).toBe(false);
+				} else {
+					const body = await res.json();
+					expect(body.choices[0].message).toEqual({
+						role: "assistant",
+						content: "hello 🌍",
+					});
+				}
+			});
+
+	describe("replayed in the history", () => {
+		const turn = (assistant: Record<string, unknown>) => ({
+			...input,
+			messages: [
+				{ role: "user", content: "scan that host" },
+				{ role: "assistant", ...assistant },
+				{ role: "user", content: "then explain ports" },
+			],
+		});
+
+		it("keeps the text and drops the refusal", () => {
+			const { body } = translateChatRequest(
+				turn({ content: "hello", refusal: "The model refused to answer" }),
+			);
+			expect(body.messages[1]).toEqual({
+				role: "assistant",
+				content: [{ type: "text", text: "hello" }],
+			});
+			expect(JSON.stringify(body)).not.toContain("refused");
+		});
+
+		it("leaves out a message that holds nothing but a refusal", () => {
+			for (const content of ["", null])
+				expect(
+					translateChatRequest(
+						turn({ content, refusal: "The model refused to answer" }),
+					).body.messages.map((m) => m.role),
+				).toEqual(["user", "user"]);
+		});
+
+		it("accepts a null refusal, and still needs content then", () => {
+			expect(
+				translateChatRequest(turn({ content: "hello", refusal: null })).body
+					.messages[1],
+			).toEqual({
+				role: "assistant",
+				content: [{ type: "text", text: "hello" }],
+			});
+			expect(() =>
+				translateChatRequest(turn({ content: "", refusal: null })),
+			).toThrow("Message must contain text or tool calls");
+		});
+
+		it("refuses a refusal on anything but an assistant message", () => {
+			expect(() =>
+				translateChatRequest({
+					...input,
+					messages: [{ role: "user", content: "hi", refusal: "no" }],
+				}),
+			).toThrow("Refusal replay requires an assistant message");
+		});
+
+		it("round-trips a refused completion through the handler", async () => {
+			const refusedBody = await (
+				await run(input, response(refused(CYBER)))
+			).json();
+			const res = await run({
+				...input,
+				messages: [
+					...input.messages,
+					refusedBody.choices[0].message,
+					{ role: "user", content: "and now?" },
+				],
+			});
+			expect(res.status).toBe(200);
+		});
+	});
+
+	it("adds no refusal to a tool_use ending", async () => {
+		const tools = [
+			{
+				type: "function",
+				function: { name: "f", parameters: { type: "object" } },
+			},
+		];
+		const name = toolsOf(translateChatRequest({ ...input, tools }).body)[0]
+			.name;
+		const body = await (
+			await run(
+				{ ...input, tools },
+				response(
+					start() +
+						event("content_block_start", {
+							index: 0,
+							content_block: { type: "tool_use", id: "call", name, input: {} },
+						}) +
+						event("content_block_delta", {
+							index: 0,
+							delta: { type: "input_json_delta", partial_json: '{"x":1}' },
+						}) +
+						event("content_block_stop", { index: 0 }) +
+						end("tool_use"),
+				),
+			)
+		).json();
+		expect(body.choices[0].finish_reason).toBe("tool_calls");
+		expect(body.choices[0].message).not.toHaveProperty("refusal");
+	});
+});
+
 describe("Chat protocol boundaries", () => {
 	it("handles byte-fragmented UTF8 and CRLF frames", async () => {
 		const bytes = new TextEncoder().encode(text.replaceAll("\n", "\r\n"));
