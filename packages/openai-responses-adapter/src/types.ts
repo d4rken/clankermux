@@ -76,6 +76,7 @@ export interface FunctionCallItem {
 	name: string;
 	namespace?: string;
 	arguments: string; // JSON string
+	status?: "in_progress" | "completed" | "incomplete";
 }
 
 /**
@@ -97,6 +98,7 @@ export interface CustomToolCallItem {
 	name: string;
 	namespace?: string;
 	input: string;
+	status?: "in_progress" | "completed" | "incomplete";
 }
 
 export interface CustomToolCallOutputItem {

@@ -1797,6 +1797,112 @@ test("Pi easy input retains user text on translated dispatch and original bytes 
 	expect(resp.status).toBe(200);
 });
 
+// pi 1.8 replays tool calls with status "completed" (pi #12367) and drops any
+// id it didn't issue, so after a non-OpenAI leg the call arrives with no id.
+// The minted shape comes from other clients that replay this proxy's ids.
+const MINTED_RESPONSE = "resp_0123456789abcdef01234567";
+test.each([
+	["function_call", "no id (pi 1.8 after a non-OpenAI leg)", undefined],
+	["function_call", "an issued id", "fc_68a1"],
+	[
+		"function_call",
+		"a proxy-minted id (non-pi client)",
+		`${MINTED_RESPONSE}_fc_1`,
+	],
+	["custom_tool_call", "no id (pi 1.8 after a non-OpenAI leg)", undefined],
+	["custom_tool_call", "an issued id", "ctc_68a1"],
+	[
+		"custom_tool_call",
+		"a proxy-minted id (non-pi client)",
+		`${MINTED_RESPONSE}_fc_1`,
+	],
+] as const)("replayed %s with status and %s keeps status natively and drops it in translation", async (type, _label, id) => {
+	const callId = `call_${type}`;
+	const call =
+		type === "function_call"
+			? {
+					type,
+					...(id ? { id } : {}),
+					call_id: callId,
+					name: "read",
+					arguments: '{"path":"fixture.txt"}',
+					status: "completed",
+				}
+			: {
+					type,
+					...(id ? { id } : {}),
+					call_id: callId,
+					name: "apply_patch",
+					input: "*** Begin Patch\n*** End Patch",
+					status: "completed",
+				};
+	const output = {
+		type:
+			type === "function_call"
+				? "function_call_output"
+				: "custom_tool_call_output",
+		call_id: callId,
+		output: "done",
+	};
+	const payload = {
+		model: "gpt-6-astra",
+		tools: [
+			{ type: "function", name: "read", parameters: { type: "object" } },
+			{ type: "custom", name: "apply_patch", description: "Patch files" },
+		],
+		input: [
+			{ role: "user", content: "Read and patch fixture.txt" },
+			call,
+			output,
+			{ role: "user", content: "Continue" },
+		],
+		stream: false,
+	};
+	const raw = JSON.stringify(payload);
+	const minted = id?.startsWith(MINTED_RESPONSE) ?? false;
+	const req = new Request("http://localhost/v1/responses", {
+		method: "POST",
+		body: raw,
+	});
+	let called = false;
+	const resp = await handleResponsesRequest(
+		req,
+		new URL(req.url),
+		async (forwarded) => {
+			called = true;
+			const context = getNativeResponsesRequestContext(forwarded);
+			if (!minted) expect(context?.nativeBody).toBe(raw);
+			const nativeInput = JSON.parse(context?.nativeBody ?? "null").input;
+			const { id: _minted, ...unminted } = call;
+			expect(nativeInput[1]).toEqual(minted ? unminted : call);
+			expect(nativeInput[1].status).toBe("completed");
+			expect(nativeInput[1].call_id).toBe(callId);
+			expect(nativeInput[2]).toEqual(output);
+
+			const body = await forwarded.json();
+			const blocks = body.messages.flatMap(
+				(m: { content: { type: string }[] }) => m.content,
+			);
+			const toolUses = blocks.filter(
+				(b: { type: string }) => b.type === "tool_use",
+			);
+			expect(toolUses.map((b: { id: string }) => b.id)).toEqual([callId]);
+			for (const block of toolUses) expect(block).not.toHaveProperty("status");
+			expect(
+				blocks
+					.filter((b: { type: string }) => b.type === "tool_result")
+					.map((b: { tool_use_id: string }) => b.tool_use_id),
+			).toEqual([callId]);
+			return new Response(ANTHROPIC_MESSAGE_BODY, {
+				headers: { "content-type": "application/json" },
+			});
+		},
+		{},
+	);
+	expect(called).toBe(true);
+	expect(resp.status).toBe(200);
+});
+
 /**
  * `x-clankermux-request-id` is the handle a client uses to read its own row
  * back from `/client/v1/requests/{id}`, so it has to reach the client on EVERY
