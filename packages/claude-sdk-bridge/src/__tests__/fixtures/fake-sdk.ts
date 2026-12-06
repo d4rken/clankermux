@@ -497,6 +497,8 @@ export function resultMessage(
 		result?: string;
 		errors?: string[];
 		terminalReason?: string;
+		/** The last model call's stop reason; `end_turn` when absent. */
+		stopReason?: string | null;
 		/** Claude Code's `structured_output`, set when the key is present. */
 		structuredOutput?: unknown;
 	} = {},
@@ -510,7 +512,7 @@ export function resultMessage(
 		num_turns: 1,
 		duration_ms: 1,
 		duration_api_ms: 1,
-		stop_reason: "end_turn",
+		stop_reason: opts.stopReason === undefined ? "end_turn" : opts.stopReason,
 		total_cost_usd: 0,
 		usage: {
 			input_tokens: 10,

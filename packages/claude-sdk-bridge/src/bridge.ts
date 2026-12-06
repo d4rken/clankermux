@@ -28,6 +28,7 @@ import {
 	checkAdmission,
 	checkBodySize,
 } from "./admission";
+import { CLAUDE_CODE_VERSION } from "./claude-code-version";
 import {
 	type ConversationClaim,
 	ConversationStore,
@@ -123,9 +124,6 @@ const RECOVERY_RETRY_MAX_MS = 5 * 60_000;
 
 const LEASE_ELSEWHERE =
 	"another running process on this database owns its released parks";
-
-/** Claude Code version the bundled binary reports; written into rebuilt transcripts. */
-const CLAUDE_CODE_VERSION = "2.1.280";
 
 export type { SdkBridgeCounters, SdkBridgeStatus };
 

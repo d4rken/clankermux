@@ -139,6 +139,9 @@ function expectUncompacted(run: Run) {
 	expect(run.systemSubtypes).not.toContain("microcompact_boundary");
 }
 
+const THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13";
+const ONE_MILLION_BETA = "context-1m-2025-08-07";
+
 const UNCOMPACTING_ENVS = [
 	"bridge",
 	"bridgePlusDisableCompact",
@@ -167,8 +170,9 @@ describe.skipIf(reason !== null)(
 					const { first, second } = s[env] as { first: Run; second: Run };
 					expectUncompacted(first);
 					expectUncompacted(second);
-					// Only the call that reported 250k tokens went out; the result
-					// never reached the model, and the resumed turn made no call.
+					// Only the call that reported 250k tokens, past the 200k model's
+					// window, went out; the result never reached the model, and the
+					// resumed turn made no call.
 					expect(first.calls).toHaveLength(1);
 					expect(second.calls).toHaveLength(1);
 					expect(first.result).toMatchObject({
@@ -235,12 +239,22 @@ describe.skipIf(reason !== null)(
 				}
 				expect(many.result).toMatchObject({ terminalReason: "completed" });
 
+				// A 422 is sent once more without the thinking-token-count beta,
+				// carrying the same messages, and the session drops that beta.
 				const hint = s.hint422;
 				expectUncompacted(hint);
-				expect(hint.calls.map((c) => c.status)).toEqual([200, 200, 422]);
+				expect(hint.calls.map((c) => c.status)).toEqual([
+					200, 200, 422, 200, 200,
+				]);
+				const [refused, resent, after] = hint.calls.slice(2) as Call[];
+				expect(refused.betas).toContain(THINKING_TOKEN_COUNT_BETA);
+				expect(resent.betas).not.toContain(THINKING_TOKEN_COUNT_BETA);
+				expect(after.betas).not.toContain(THINKING_TOKEN_COUNT_BETA);
+				expect(resent.conversation).toEqual(refused.conversation);
+				expect(resent.toolResultChars).toEqual(refused.toolResultChars);
 				expect(hint.result).toMatchObject({
-					isError: true,
-					terminalReason: "api_error",
+					isError: false,
+					terminalReason: "completed",
 				});
 			},
 			TIMEOUT,
@@ -332,18 +346,27 @@ describe.skipIf(reason !== null)(
 		);
 
 		it(
-			"refuses a call itself past a bare id's 200k window, and past 1M for [1m]",
+			"refuses a call itself past a 200k model's window, and past 1M for a natively-1M model, bare or [1m]",
 			async () => {
 				const s = await scenario("window");
 				const outcome = (name: string) => ({
 					calls: s[name]?.calls.length,
 					terminal: s[name]?.result?.terminalReason,
 				});
-				expect(outcome("claude-sonnet-5 150000")).toEqual({
+				expect(outcome("claude-sonnet-4-6 150000")).toEqual({
 					calls: 2,
 					terminal: "completed",
 				});
+				expect(outcome("claude-sonnet-4-6 250000")).toEqual({
+					calls: 1,
+					terminal: "blocking_limit",
+				});
+				// Claude Code gives a natively-1M model its 1M window by the bare id.
 				expect(outcome("claude-sonnet-5 250000")).toEqual({
+					calls: 2,
+					terminal: "completed",
+				});
+				expect(outcome("claude-sonnet-5 1020000")).toEqual({
 					calls: 1,
 					terminal: "blocking_limit",
 				});
@@ -383,7 +406,7 @@ describe.skipIf(reason !== null)(
 		);
 
 		it(
-			"keeps a refusal on the requested model; without CLAUDE_CODE_NO_MODEL_FALLBACK, Fable 5.1 and Opus 5.5 retry on Opus 4.8",
+			"keeps a refusal on the requested model; without CLAUDE_CODE_NO_MODEL_FALLBACK, Fable 5.1 and Opus 5.5 retry on Opus 4.8, and without CLAUDE_CODE_DISABLE_REFUSAL_RETRY, on the same model",
 			async () => {
 				const s = await scenario("refusal");
 				for (const [model, wire] of [
@@ -411,12 +434,26 @@ describe.skipIf(reason !== null)(
 					]);
 					expect(run.systemSubtypes).toContain("model_refusal_fallback");
 				}
+				// Control: the same refusal without the retry setting is asked
+				// again on its model, after a user message the client never sent.
+				const retried = (await scenario("refusalRetryOn")).run as Run;
+				expect(retried.calls.map((c) => c.model)).toEqual([
+					"claude-sonnet-5",
+					"claude-sonnet-5",
+				]);
+				expect(
+					retried.calls[1]?.conversation.some(
+						([role, text]) =>
+							role === "user" &&
+							text.includes("stopped by a safety classifier"),
+					),
+				).toBe(true);
 			},
 			TIMEOUT,
 		);
 
 		it(
-			"sends a [1m] model as its bare id with the 1M beta on every call, resumed included",
+			"sends a natively-1M [1m] model as its bare id without the 1M beta on every call, resumed included",
 			async () => {
 				const s =
 					await scenario<Record<string, { first: Run; second: Run }>>(
@@ -430,7 +467,7 @@ describe.skipIf(reason !== null)(
 					expect(calls.length).toBeGreaterThanOrEqual(3);
 					for (const call of calls) {
 						expect(call.model).toBe(wire);
-						expect(call.betas).toContain("context-1m-2025-08-07");
+						expect(call.betas).not.toContain(ONE_MILLION_BETA);
 					}
 				}
 			},
@@ -604,11 +641,12 @@ describe.skipIf(reason !== null)(
 				expect(whole.persistedOutput).toBe(false);
 				expect(whole.toolResultChars[0]).toBeGreaterThan(600_000);
 				expect(s.bridge.tokenCounts).toBe(0);
-				// Control, MAX_MCP_OUTPUT_TOKENS unset: cut to 25,000 tokens.
+				// Control, MAX_MCP_OUTPUT_TOKENS unset: cut to 25,000 tokens. CLI
+				// 2.1.330 cuts a result its own estimate puts past four times the
+				// limit without asking count_tokens.
 				const cut = s.mcpTokensDefault.calls.at(-1) as Call;
 				expect(cut.persistedOutput).toBe(false);
 				expect(cut.toolResultChars[0]).toBeLessThan(100_000);
-				expect(s.mcpTokensDefault.tokenCounts).toBeGreaterThan(0);
 				// The bridge's size check lets it through.
 				expect(s.bridged.status).toBe(200);
 				expect(s.bridged.row?.status).toBe("completed");

@@ -67,6 +67,10 @@ export function childEnv(input: {
 		// A refusal stays the requested model's: Fable 5.1 and Opus 5.5 would
 		// retry it on Opus 4.8, a model the turn's route never planned.
 		CLAUDE_CODE_NO_MODEL_FALLBACK: "1",
+		// The same for Claude Code's own retry of a refusal on the same model
+		// (from 2.1.290), which adds a user message to the session the client
+		// never sent.
+		CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
 		// A result with an image is cut at this many tokens (25,000 unset);
 		// text-only results skip the check through maxResultSizeChars.
 		MAX_MCP_OUTPUT_TOKENS: "100000000",

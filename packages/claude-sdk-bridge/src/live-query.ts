@@ -294,6 +294,8 @@ export class LiveQuery {
 	private assistantError: string | null = null;
 	/** Why a structured turn's result carried no answer. */
 	private structuredMiss: string | null = null;
+	/** The `stop_reason` of a structured turn's result: its last model call's. */
+	private resultStopReason: string | null = null;
 	private resultSeen = false;
 	private resultOk = false;
 	/** A side request's reply is settled; nothing Claude Code does after counts. */
@@ -476,6 +478,7 @@ export class LiveQuery {
 		this.claudeCodeCause = null;
 		this.assistantError = null;
 		this.structuredMiss = null;
+		this.resultStopReason = null;
 		this.init.composer.attach((event) => leg.response.send(event));
 		this.armIdle();
 	}
@@ -1373,6 +1376,7 @@ export class LiveQuery {
 			return;
 		}
 		this.noteGiveUp();
+		this.resultStopReason = message.stop_reason;
 		const text =
 			message.subtype === "success"
 				? message.result
@@ -1396,11 +1400,15 @@ export class LiveQuery {
 	 * A structured turn's miss is the token limit's when the last model call
 	 * of the turn stopped on `max_tokens`, or Claude Code gave up with its
 	 * `max_output_tokens` error: whatever it did after that (retries that
-	 * ran out, a result without the answer) followed from the cut.
+	 * ran out, a result without the answer) followed from the cut. The
+	 * result's `stop_reason` counts as well as the stream's: when the
+	 * retries run out on a cut call, CLI 2.1.330 closes that call's stream
+	 * with a `message_delta` whose `stop_reason` is null.
 	 */
 	private missedOnTokenLimit(): boolean {
 		return (
 			this.init.composer.lastStopReason === "max_tokens" ||
+			this.resultStopReason === "max_tokens" ||
 			this.assistantError === "max_output_tokens"
 		);
 	}
