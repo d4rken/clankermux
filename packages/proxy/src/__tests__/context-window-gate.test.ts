@@ -118,7 +118,7 @@ describe("context-window gate", () => {
 	});
 
 	it("returns 400 context_window_exceeded when request exceeds codex model window and no other backend available", async () => {
-		// gpt-5.6-sol window = 272K, threshold = floor(272K * 0.97) = 263840
+		// gpt-5.5 window = 272K, threshold = floor(272K * 0.97) = 263840
 		const codexAccount = makeAccount({
 			id: "codex-me",
 			name: "Codex-me",
@@ -130,7 +130,7 @@ describe("context-window gate", () => {
 			ctx,
 			"claude-opus-4-7",
 			codexAccount.id,
-			"gpt-5.6-sol",
+			"gpt-5.5",
 		);
 		// Request estimated above the 263840 threshold
 		const req = makeLargeRequest(350_000);
@@ -146,14 +146,14 @@ describe("context-window gate", () => {
 		const error = body.error as Record<string, unknown>;
 		expect(error.type).toBe("context_window_exceeded");
 		expect(typeof error.message).toBe("string");
-		expect(error.message as string).toContain("gpt-5.6-sol");
+		expect(error.message as string).toContain("gpt-5.5");
 		expect(error.estimated_tokens).toBeGreaterThan(0);
 		expect(Array.isArray(error.excluded_backends)).toBe(true);
 	});
 
 	it("gates on the model actually sent, and cannot gate an unknown window", async () => {
 		// The gate scores the target the route froze. With a literal rule to
-		// gpt-5.6-sol (272K, threshold 263840) an oversized request is excluded —
+		// gpt-5.5 (272K, threshold 263840) an oversized request is excluded —
 		// sized past the FULL window so even the unmargined last resort rejects it.
 		// With no rule the Codex account sends the Claude ID, whose window is not in
 		// MODEL_CONTEXT_WINDOWS, and an unknown window may never exclude an account.
@@ -168,7 +168,7 @@ describe("context-window gate", () => {
 			routed,
 			"claude-opus-4-7",
 			codexAccount.id,
-			"gpt-5.6-sol",
+			"gpt-5.5",
 		);
 		const response = await callHandleProxy(
 			makeLargeRequest(500_000),
@@ -180,7 +180,7 @@ describe("context-window gate", () => {
 		const body = (await response.json()) as Record<string, unknown>;
 		const error = body.error as Record<string, unknown>;
 		expect(error.type).toBe("context_window_exceeded");
-		expect(error.message as string).toContain("gpt-5.6-sol");
+		expect(error.message as string).toContain("gpt-5.5");
 
 		// With no rule the account sends the Claude ID, whose window is unknown.
 		// The request then fails for its own reasons (this account has no

@@ -318,10 +318,10 @@ describe("published model metadata", () => {
 	});
 
 	it.each([
-		// The Codex catalog's defaults (openai/codex 6c0cee50); neither model's
-		// 872K maximum is verified yet.
-		["gpt-6.2-astra", 272_000],
-		["gpt-6.2-sol", 500_000],
+		// max_context_window in the Codex catalog (openai/codex 6c0cee50), not
+		// its 272K/500K defaults.
+		["gpt-6.2-astra", 872_000],
+		["gpt-6.2-sol", 872_000],
 	])("publishes %s at its Codex routing ceiling", async (targetModel, window) => {
 		await loadCatalogue();
 		const metadata = await resolveClientModelMetadata({
