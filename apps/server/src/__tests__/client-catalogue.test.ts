@@ -155,7 +155,17 @@ describe("client catalogue serving", () => {
 			// The OpenAI shape, pi's, also names the pi prompt layouts the SDK bridge serves.
 			expect(enriched.clankermux).toEqual(
 				format === "openai"
-					? { piPromptVersions: ["0.87", "0.99", "1.0", "1.2", "1.3", "1.5"] }
+					? {
+							piPromptVersions: [
+								"0.87",
+								"0.99",
+								"1.0",
+								"1.2",
+								"1.3",
+								"1.5",
+								"1.8",
+							],
+						}
 					: undefined,
 			);
 			delete enriched.clankermux;

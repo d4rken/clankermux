@@ -126,7 +126,7 @@ describe("fixtures", () => {
 				expect(Object.keys(f.sections ?? {})).not.toContain("undefined");
 	});
 
-	for (const version of ["1.3", "1.5"])
+	for (const version of ["1.3", "1.5", "1.8"])
 		it(`covers current extension hooks and generic updates without the retired hook in ${version}`, () => {
 			const fixtures = loadPiPromptFixtures(version);
 			const names = fixtures.map((f) => f.name);
@@ -518,6 +518,26 @@ describe("pi 1.5 head strip", () => {
 	});
 });
 
+describe("pi 1.8 head strip", () => {
+	it("shares 1.5's head", () => {
+		expect(piPromptHead("1.8")).toEqual(piPromptHead("1.5"));
+	});
+
+	it("renders every case exactly as 1.5 does", () => {
+		const fixtures15 = loadPiPromptFixtures("1.5");
+		const fixtures18 = loadPiPromptFixtures("1.8");
+		expect(fixtures18.map((f) => f.name)).toEqual(
+			fixtures15.map((f) => f.name),
+		);
+		for (const f of fixtures18) {
+			const f15 = loadPiPromptFixture("1.5", f.name);
+			expect(f.system).toBe(f15.system);
+			expect(f.expect).toEqual(f15.expect);
+			expect(expectedAppend(f)).toBe(expectedAppend(f15));
+		}
+	});
+});
+
 describe("pi 0.87 malformed heads", () => {
 	const stock = fixture("stock").system;
 	const cut = (text: string, from: string, to: string) =>
@@ -628,6 +648,9 @@ describe("the version gate", () => {
 		"1.5.2",
 		"1.5, 1.3",
 		"1.6",
+		"1.7",
+		"1.8.0",
+		"1.8, 1.5",
 		"2.0",
 	])
 		it(`refuses unregistered layout ${version} instead of guessing compatibility`, () => {
