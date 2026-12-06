@@ -155,23 +155,35 @@ describe("resolveModelContextWindow", () => {
 });
 
 describe("resolveModelMaxContextWindow", () => {
-	test("separates Astra's subscription maximum from its client default", () => {
-		for (const model of ["gpt-6-astra", "gpt-6-astra-2026-09-03"]) {
+	// Codex models.json (openai/codex 6c0cee50) lists max_context_window 872000
+	// for each of these, separate from its context_window default.
+	const CATALOGUE_872K = [
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.1-sol",
+		"gpt-6-astra",
+		"gpt-6-sol",
+		"gpt-6-luna",
+		"gpt-5.6-sol",
+		"gpt-5.6-terra",
+		"gpt-5.6-luna",
+	];
+
+	test("admits the Codex catalogue maximum, separate from the client default", () => {
+		for (const model of CATALOGUE_872K) {
 			expect(resolveModelMaxContextWindow(model)).toBe(872_000);
-			expect(resolveModelContextWindow(model)).toBe(272_000);
+			expect(resolveModelMaxContextWindow(`${model}-2026-09-03`)).toBe(872_000);
+			expect(resolveModelContextWindow(model)).toBe(
+				MODEL_CONTEXT_WINDOWS[model],
+			);
 		}
+		expect(resolveModelContextWindow("gpt-6.2-astra")).toBe(272_000);
+		expect(resolveModelContextWindow("gpt-6.2-sol")).toBe(500_000);
 	});
 
-	test("preserves existing limits and unknown-model behavior", () => {
-		expect(resolveModelMaxContextWindow("gpt-5.6-sol")).toBe(272_000);
-		expect(resolveModelMaxContextWindow("gpt-5.6-sol-2026-05-13")).toBe(
-			272_000,
-		);
-		expect(resolveModelMaxContextWindow("gpt-6.2-astra")).toBe(272_000);
-		expect(resolveModelMaxContextWindow("gpt-6.2-sol")).toBe(500_000);
-		expect(resolveModelMaxContextWindow("gpt-6.1-sol")).toBe(500_000);
-		expect(resolveModelMaxContextWindow("gpt-6-sol")).toBe(272_000);
-		expect(resolveModelMaxContextWindow("gpt-6-luna")).toBe(272_000);
+	test("falls back to the client default where the catalogue lists no larger maximum", () => {
+		expect(resolveModelMaxContextWindow("gpt-5.5")).toBe(272_000);
+		expect(resolveModelMaxContextWindow("gpt-5.4-mini")).toBe(272_000);
 		expect(resolveModelMaxContextWindow("gpt-5.3-codex-spark")).toBe(128_000);
 		expect(resolveModelMaxContextWindow("gpt-6-astra-foo")).toBeUndefined();
 		expect(resolveModelMaxContextWindow("unknown-model")).toBeUndefined();
@@ -327,12 +339,13 @@ describe("codexAccountFitsRequest", () => {
 		expect(codexAccountFitsRequest(account, "gpt-5.6-sol", 100_000)).toBe(true);
 	});
 
-	test("gates Astra on its maximum rather than its default", () => {
+	test("gates on the catalogue maximum rather than the default", () => {
 		const account = makeCodexAccount({});
 		for (const model of [
 			"gpt-6-astra",
-			"gpt-6-astra",
-			"gpt-6-astra",
+			"gpt-6.2-astra",
+			"gpt-6.2-sol",
+			"gpt-5.6-sol",
 			"gpt-6-astra-2026-09-03",
 		]) {
 			expect(codexAccountFitsRequest(account, model, 273_764)).toBe(true);
@@ -545,26 +558,24 @@ describe("estimateRequestTokens is unchanged (cache-warming promotion regression
 
 describe("codexAccountFitsRequestUnmargined (last-resort, no margin)", () => {
 	test("admits up to the FULL window (the margin band is re-admitted)", () => {
-		const account = makeCodexAccount({}); // opus→gpt-5.6-sol
+		const account = makeCodexAccount({}); // opus→gpt-5.5
 		// In the (floor(272000*0.97)=263840, 272000] band: margined gate rejects,
 		// unmargined admits.
-		expect(codexAccountFitsRequest(account, "gpt-5.6-sol", 270_000)).toBe(
-			false,
+		expect(codexAccountFitsRequest(account, "gpt-5.5", 270_000)).toBe(false);
+		expect(codexAccountFitsRequestUnmargined(account, "gpt-5.5", 270_000)).toBe(
+			true,
 		);
-		expect(
-			codexAccountFitsRequestUnmargined(account, "gpt-5.6-sol", 270_000),
-		).toBe(true);
 		// Exactly at the window: admitted.
-		expect(
-			codexAccountFitsRequestUnmargined(account, "gpt-5.6-sol", 272_000),
-		).toBe(true);
+		expect(codexAccountFitsRequestUnmargined(account, "gpt-5.5", 272_000)).toBe(
+			true,
+		);
 	});
 
 	test("rejects beyond the full window", () => {
 		const account = makeCodexAccount({});
-		expect(
-			codexAccountFitsRequestUnmargined(account, "gpt-5.6-sol", 272_001),
-		).toBe(false);
+		expect(codexAccountFitsRequestUnmargined(account, "gpt-5.5", 272_001)).toBe(
+			false,
+		);
 	});
 
 	test("unknown model → fits (no false exclusion), matching the margined gate", () => {
@@ -595,34 +606,26 @@ describe("codexAccountFitsRequestUnmargined (last-resort, no margin)", () => {
 
 describe("codex gates apply the dated-suffix window fallback", () => {
 	test("margined gate resolves a dated target to its base window", () => {
-		// Account maps opus → a dated variant of gpt-5.6-sol (272k window). The
+		// Account maps opus → a dated variant of gpt-5.5 (272k window). The
 		// gate must resolve it via resolveModelContextWindow, not treat it as an
 		// unknown model (which would falsely "fit" any size).
 		const account = makeCodexAccount({});
 		// floor(272000 * 0.97) = 263840 is the margined bound.
 		expect(
-			codexAccountFitsRequest(account, "gpt-5.6-sol-2026-05-13", 263_840),
+			codexAccountFitsRequest(account, "gpt-5.5-2026-01-01", 263_840),
 		).toBe(true);
 		expect(
-			codexAccountFitsRequest(account, "gpt-5.6-sol-2026-05-13", 263_841),
+			codexAccountFitsRequest(account, "gpt-5.5-2026-01-01", 263_841),
 		).toBe(false);
 	});
 
 	test("unmargined gate resolves a dated target to its base window", () => {
 		const account = makeCodexAccount({});
 		expect(
-			codexAccountFitsRequestUnmargined(
-				account,
-				"gpt-5.6-sol-2026-05-13",
-				272_000,
-			),
+			codexAccountFitsRequestUnmargined(account, "gpt-5.5-2026-01-01", 272_000),
 		).toBe(true);
 		expect(
-			codexAccountFitsRequestUnmargined(
-				account,
-				"gpt-5.6-sol-2026-05-13",
-				272_001,
-			),
+			codexAccountFitsRequestUnmargined(account, "gpt-5.5-2026-01-01", 272_001),
 		).toBe(false);
 	});
 
@@ -658,22 +661,20 @@ describe("resolved Codex target boundary", () => {
 describe("claude-opus-5 routing", () => {
 	test("stays capped at the Codex backend window despite a 1M source model", () => {
 		// Opus 5 advertises a 1M context window, but the gate scores the model the
-		// account will actually send. With a literal rule targeting gpt-5.6-sol the
+		// account will actually send. With a literal rule targeting gpt-5.5 the
 		// bound is the CODEX backend window (272K), not the source model's.
 		const account = makeCodexAccount({});
 		const boundary = Math.floor(272_000 * SAFETY_MARGIN);
-		expect(codexAccountFitsRequest(account, "gpt-5.6-sol", boundary)).toBe(
-			true,
-		);
-		expect(codexAccountFitsRequest(account, "gpt-5.6-sol", boundary + 1)).toBe(
+		expect(codexAccountFitsRequest(account, "gpt-5.5", boundary)).toBe(true);
+		expect(codexAccountFitsRequest(account, "gpt-5.5", boundary + 1)).toBe(
 			false,
 		);
-		expect(
-			codexAccountFitsRequestUnmargined(account, "gpt-5.6-sol", 272_000),
-		).toBe(true);
-		expect(
-			codexAccountFitsRequestUnmargined(account, "gpt-5.6-sol", 272_001),
-		).toBe(false);
+		expect(codexAccountFitsRequestUnmargined(account, "gpt-5.5", 272_000)).toBe(
+			true,
+		);
+		expect(codexAccountFitsRequestUnmargined(account, "gpt-5.5", 272_001)).toBe(
+			false,
+		);
 	});
 });
 

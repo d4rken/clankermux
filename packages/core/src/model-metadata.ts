@@ -126,9 +126,8 @@ function contextWindowFor(
 	provider: string,
 	entry: CatalogueEntry | null,
 ): number | undefined {
-	// Codex subscriptions are not the API product models.dev describes: Astra's
-	// live catalog reports 872k on the pool accounts while models.dev publishes
-	// the API window. The verified ceiling is the one routing admits.
+	// Codex subscriptions are not the API product models.dev describes: their
+	// ceiling comes from Codex's own catalogue, and it is the one routing admits.
 	if (provider === PROVIDER_NAMES.CODEX)
 		return tokenCount(resolveModelMaxContextWindow(targetModel));
 	const context = tokenCount(entry?.limit?.context);
