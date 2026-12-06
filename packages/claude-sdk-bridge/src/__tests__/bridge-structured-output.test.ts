@@ -20,6 +20,7 @@ import {
 	parseSse,
 	READ_TOOL,
 	resultMessage,
+	streamEvent,
 	streamedMessage,
 	waitFor,
 } from "./fixtures/fake-sdk";
@@ -387,6 +388,79 @@ describe("structured output through the bridge", () => {
 			expect(r.status).toBe(200);
 			expect(r.body).toMatchObject({ stop_reason: "max_tokens", content: [] });
 		});
+
+		it("reads it from the result when the last call's stream closed without a stop reason", async () => {
+			const h = harness();
+			const t = await start(h, { ...ask, max_tokens: 16 });
+			// CLI 2.1.330, retries run out on a cut call: that call's stream is
+			// closed with a message_delta whose stop_reason is null.
+			const unclosed = structuredCall({ city: "Zü" }, "max_tokens").map((m) => {
+				const event = (m as { event?: { type?: string } }).event;
+				return event?.type === "message_delta"
+					? streamEvent({
+							type: "message_delta",
+							delta: { stop_reason: null, stop_sequence: null },
+							usage: { output_tokens: 20 },
+						})
+					: m;
+			});
+			t.query.emit(
+				initMessage(),
+				...structuredCall({ city: "Zü" }, "max_tokens"),
+				...unclosed,
+				resultMessage({
+					isError: true,
+					subtype: "error_max_structured_output_retries",
+					terminalReason: "structured_output_retry_exhausted",
+					stopReason: "max_tokens",
+				}),
+			);
+			const r = await reply(t.response);
+			expect(r.status).toBe(200);
+			expect(r.content).toEqual([]);
+			expect(r.stop).toBe("max_tokens");
+			await waitFor(
+				() => h.repo.turns.get(t.plan.turnId)?.status === "completed",
+			);
+		});
+
+		for (const stopReason of ["end_turn", null]) {
+			it(`answers 502 when that result's stop_reason is ${stopReason}`, async () => {
+				const h = harness();
+				const t = await start(h, { ...ask, max_tokens: 16 });
+				const unclosed = structuredCall({ city: "Zü" }, "max_tokens").map(
+					(m) => {
+						const event = (m as { event?: { type?: string } }).event;
+						return event?.type === "message_delta"
+							? streamEvent({
+									type: "message_delta",
+									delta: { stop_reason: null, stop_sequence: null },
+									usage: { output_tokens: 20 },
+								})
+							: m;
+					},
+				);
+				t.query.emit(
+					initMessage(),
+					...structuredCall({ city: "Zü" }, "max_tokens"),
+					...unclosed,
+					resultMessage({
+						isError: true,
+						subtype: "error_max_structured_output_retries",
+						terminalReason: "structured_output_retry_exhausted",
+						stopReason,
+					}),
+				);
+				const r = await reply(t.response);
+				expect(r.status).toBe(502);
+				expect(r.body).toMatchObject({
+					error: { code: "structured_output_failed" },
+				});
+				await waitFor(
+					() => h.repo.turns.get(t.plan.turnId)?.status === "failed",
+				);
+			});
+		}
 
 		it("answers a success after a recovered max_tokens stop", async () => {
 			const h = harness();

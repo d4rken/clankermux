@@ -369,6 +369,14 @@ describe.skipIf(reason !== null)(
 				`${endpoint}: an "out of extra usage" 400 reaches the client verbatim and changes no account, as for direct traffic`,
 				async () => {
 					const s = await scenario(name("overage400"));
+					// Claude Code sends the refused call again without some of its
+					// betas or fields (CLI 2.1.330); every send meets the same 400 on
+					// the same account, and no other bridged account is tried.
+					const upstream = s.upstream as Row[];
+					expect(new Set(upstream.map((u) => u.status))).toEqual(
+						new Set([400]),
+					);
+					expect(new Set(upstream.map((u) => u.account)).size).toBe(1);
 					const reply = s.reply as Reply;
 					expect(reply.status).toBe(400);
 					expect(reply.error).toContain("You're out of extra usage.");

@@ -101,8 +101,8 @@ export interface SdkBridgeRoutePlan {
 
 /**
  * The model id Claude Code puts on the wire for a planned upstream model.
- * Claude Code resolves a `[1m]` suffix itself (it turns on the 1M-context beta
- * header) and sends the bare id:
+ * Claude Code resolves a `[1m]` suffix itself and sends the bare id, adding the
+ * 1M-context beta header only for a model it does not serve at 1M natively:
  *
  *   "claude-fable-5-1[1m]" → "claude-fable-5-1"
  *   "claude-sonnet-5"      → "claude-sonnet-5"

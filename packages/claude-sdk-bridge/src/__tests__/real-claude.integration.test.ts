@@ -189,6 +189,7 @@ describe.skipIf(reason !== null)(
 					};
 					turnStatus: unknown;
 					upstreamCalls: number;
+					upstreamStatuses: number[];
 					tools: string[];
 					structuredSchema: unknown;
 					toolChoice: unknown;
@@ -222,7 +223,13 @@ describe.skipIf(reason !== null)(
 				});
 				expect(bad.upstreamCalls).toBeGreaterThan(1);
 
+				// A cut StructuredOutput input is retried like a mismatch; every
+				// call was streamed and answered, and the miss is the token
+				// limit's (CLI 2.1.330 reports it on the result, not the last
+				// call's stream).
 				const cut = s.cut as Run;
+				expect(cut.upstreamCalls).toBeGreaterThan(1);
+				expect(new Set(cut.upstreamStatuses)).toEqual(new Set([200]));
 				expect(cut.reply).toMatchObject({
 					status: 200,
 					stop: "max_tokens",
@@ -308,12 +315,14 @@ describe.skipIf(reason !== null)(
 				for (const r of s.replies as Array<{ status: number; stop: unknown }>)
 					expect(r).toMatchObject({ status: 200, stop: "end_turn" });
 
-				// Turn 1's last model call, Claude Code's date and model system
-				// messages included, opens the extended turn's first call as sent.
+				// Turn 1's last model call, Claude Code's model and date system
+				// text included (one text since CLI 2.1.330), opens the extended
+				// turn's first call as sent.
 				expect(one.calls).toBe(3);
-				expect(one.systemTexts).toEqual([
-					expect.stringContaining("Today's date is"),
-					expect.stringContaining("You are powered by the model"),
+				expect(one.systemTexts.map((t) => JSON.parse(t))).toEqual([
+					expect.stringMatching(
+						/^<system-reminder>\nYou are powered by the model[\s\S]*<\/system-reminder>\n\n<system-reminder>\nToday's date is [\s\S]*<\/system-reminder>$/,
+					),
 				]);
 				const prefix = one.lastMessages;
 				expect(two.messages.slice(0, prefix.length)).toEqual(prefix);

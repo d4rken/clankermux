@@ -673,8 +673,8 @@ export function startMockUpstream(): MockUpstream {
 					return new Response(null, { status: 499 });
 				}
 			}
-			record.status = 200;
 			if (!b.stream) {
+				record.status = 400;
 				return Response.json(
 					{
 						type: "error",
@@ -686,6 +686,7 @@ export function startMockUpstream(): MockUpstream {
 					{ status: 400 },
 				);
 			}
+			record.status = 200;
 			record.cache = promptCache(b);
 			return new Response(script(b, record.cache, shape), {
 				headers: { "content-type": "text/event-stream" },

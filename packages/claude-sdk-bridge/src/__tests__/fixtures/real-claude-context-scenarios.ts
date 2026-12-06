@@ -96,15 +96,28 @@ type EnvName =
 	| "autoCompactOn"
 	| "disableCompactOnly"
 	| "modelFallbackOn"
-	| "mcpTokensDefault";
+	| "refusalRetryOn"
+	| "mcpTokensDefault"
+	| "bridgePlusUnknownWindowOff"
+	| "autoCompactOnUnknownWindowOff";
 
 function envFor(name: EnvName, base: Record<string, string>) {
 	const env = { ...base };
 	if (name === "bridgePlusDisableCompact") env.DISABLE_COMPACT = "1";
-	if (name === "autoCompactOn" || name === "disableCompactOnly")
+	if (
+		name === "autoCompactOn" ||
+		name === "disableCompactOnly" ||
+		name === "autoCompactOnUnknownWindowOff"
+	)
 		delete env.DISABLE_AUTO_COMPACT;
+	if (
+		name === "bridgePlusUnknownWindowOff" ||
+		name === "autoCompactOnUnknownWindowOff"
+	)
+		env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
 	if (name === "disableCompactOnly") env.DISABLE_COMPACT = "1";
 	if (name === "modelFallbackOn") delete env.CLAUDE_CODE_NO_MODEL_FALLBACK;
+	if (name === "refusalRetryOn") delete env.CLAUDE_CODE_DISABLE_REFUSAL_RETRY;
 	if (name === "mcpTokensDefault") delete env.MAX_MCP_OUTPUT_TOKENS;
 	return env;
 }
@@ -382,10 +395,16 @@ function rule(marker: string, r: Omit<MockRule, "marker">) {
 	mock.addRule({ marker, ...r });
 }
 
+/**
+ * A model Claude Code gives a 200k window by its bare id. Natively-1M models
+ * (Sonnet 5, Opus 5.5, Fable 5.x) run at 1M bare from CLI 2.1.290 on.
+ */
+const WINDOW_200K_MODEL = "claude-sonnet-4-6";
+
 // (a) Usage past the window: the tool call's reply reports 250k input tokens
-// on a bare model id, which Claude Code gives a 200k window. The call that
-// would answer the tool result, and the next user turn resumed from the
-// session, show whether Claude Code summarized or rewrote anything.
+// on a 200k model. The call that would answer the tool result, and the next
+// user turn resumed from the session, show whether Claude Code summarized or
+// rewrote anything.
 await scenario("autoCompact", async () => {
 	const runs = await Promise.all(
 		ENVS.map(async (env) => {
@@ -403,11 +422,13 @@ await scenario("autoCompact", async () => {
 			const first = await runQuery({
 				marker,
 				env,
+				model: WINDOW_200K_MODEL,
 				prompt: `${marker} LOOP1 read one file`,
 			});
 			const second = await runQuery({
 				marker,
 				env,
+				model: WINDOW_200K_MODEL,
 				prompt: `${marker} second user turn`,
 				sessionId: first.sessionId,
 				resume: true,
@@ -560,7 +581,10 @@ await scenario("slashCompact", async () => {
 });
 
 // Control for the bridge's CLAUDE_CODE_NO_MODEL_FALLBACK: without it, a
-// refusal on Fable 5.1 or Opus 5.5 is retried on Opus 4.8.
+// refusal on Fable 5.1 or Opus 5.5 is retried on Opus 4.8. The rest of the
+// bridge's environment stays, CLAUDE_CODE_DISABLE_REFUSAL_RETRY included:
+// with the same-model retry armed, the fallback does not take the first
+// refusal.
 await scenario("refusalFallbackOn", async () => {
 	const runs = await Promise.all(
 		["claude-fable-5-1", "claude-opus-5-5"].map(async (model) => {
@@ -589,12 +613,37 @@ await scenario("refusalFallbackOn", async () => {
 	return Object.fromEntries(runs);
 });
 
+// Control for the bridge's CLAUDE_CODE_DISABLE_REFUSAL_RETRY: without it, a
+// refusal is retried once on the same model, after a user message Claude
+// Code adds to the session.
+await scenario("refusalRetryOn", async () => {
+	const marker = "[S:refretry]";
+	rule(marker, {
+		when: ({ index }) => index === 0,
+		times: 1,
+		shape: {
+			stopReason: "refusal",
+			stopDetails: { type: "refusal", category: "cyber", explanation: null },
+		},
+	});
+	return {
+		run: await runQuery({
+			marker,
+			env: "refusalRetryOn",
+			prompt: `${marker} hi`,
+		}),
+	};
+});
+
 // Where Claude Code refuses a call itself: the tool call's reply reports
 // this many input tokens.
 await scenario("window", async () => {
 	const cases: Array<[string, number]> = [
-		["claude-sonnet-5", 150_000],
+		[WINDOW_200K_MODEL, 150_000],
+		[WINDOW_200K_MODEL, 250_000],
+		// Natively 1M: the bare id gets the 1M window.
 		["claude-sonnet-5", 250_000],
+		["claude-sonnet-5", 1_020_000],
 		["claude-opus-5-5[1m]", 900_000],
 		["claude-opus-5-5[1m]", 1_020_000],
 		["claude-fable-5-2[1m]", 900_000],
@@ -620,6 +669,47 @@ await scenario("window", async () => {
 				prompt: `${marker} LOOP1 go`,
 			});
 			return [`${model} ${tokens}`, r] as const;
+		}),
+	);
+	return Object.fromEntries(runs);
+});
+
+/** Claude-shaped, and absent from the bundled CLI's model table. */
+const UNKNOWN_MODEL = "claude-opus-9-9";
+
+// A model id Claude Code does not know: the tool call's reply reports this
+// many input tokens, with and without Claude Code's unknown-model window
+// enforcement, under the bridge's env and with auto-compact on.
+await scenario("unknownModel", async () => {
+	const envs: EnvName[] = [
+		"bridge",
+		"bridgePlusUnknownWindowOff",
+		"autoCompactOn",
+		"autoCompactOnUnknownWindowOff",
+	];
+	const cases = envs.flatMap((env) =>
+		[250_000, 1_020_000].map((tokens) => [env, tokens] as const),
+	);
+	const runs = await Promise.all(
+		cases.map(async ([env, tokens]) => {
+			const marker = `[S:um-${env}-${tokens}]`;
+			rule(marker, {
+				when: ({ index }) => index === 0,
+				shape: {
+					usage: {
+						input_tokens: tokens,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 0,
+					},
+				},
+			});
+			const r = await runQuery({
+				marker,
+				env,
+				model: UNKNOWN_MODEL,
+				prompt: `${marker} LOOP1 go`,
+			});
+			return [`${env} ${tokens}`, r] as const;
 		}),
 	);
 	return Object.fromEntries(runs);
@@ -954,7 +1044,7 @@ await scenario("bridged", async () => {
 
 	const [blocking, reactive, reported] = await Promise.all([
 		bridgedTurn({
-			model: MODEL,
+			model: WINDOW_200K_MODEL,
 			marker: blockMarker,
 			messages: [{ role: "user", content: `${blockMarker} LOOP1 read` }],
 		}),
@@ -1074,7 +1164,7 @@ await scenario("bridged", async () => {
 		(b) => b?.type === "tool_use",
 	);
 	const blockingResult = await bridgedTurn({
-		model: MODEL,
+		model: WINDOW_200K_MODEL,
 		marker: blockMarker,
 		continues: blocking.turnId,
 		messages: [

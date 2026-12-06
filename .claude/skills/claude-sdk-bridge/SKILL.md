@@ -376,9 +376,15 @@ made private, never deleted: no pid says whether a process still uses them.
   (`claudeModelTakesEffort`: Opus 4.5 and every model from 4.6 on), lowered
   to its family's range (`clampEffortToModel`). Haiku 4.5, Sonnet 4.5 and
   older models run at Claude Code's default.
-- A `[1m]` model goes to Claude Code as is. Claude Code turns the suffix into
-  the 1M beta header and sends the bare id, so the inner route plans both
-  forms (`sdkBridgeCandidatesForModel`). Only `claude-opus-5-5[1m]`,
+- A `[1m]` model goes to Claude Code as is. Claude Code sends the bare id, so
+  the inner route plans both forms (`sdkBridgeCandidatesForModel`). It adds
+  the 1M beta header (`context-1m-2025-08-07`) only for a model its table
+  does not mark `native_1m`; a natively-1M model (Sonnet 5 and 5.5, Opus 4.7
+  and later, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from CLI
+  2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
+  any `ANTHROPIC_BASE_URL`. The API serves those models past 200k without
+  the beta, so the bridge adds no beta and caps no bare id. Only
+  `claude-opus-5-5[1m]`,
   `claude-fable-5-1[1m]`, `claude-fable-5-2[1m]` and `claude-sonnet-5[1m]`
   (`oneMillionContextBase`) are permitted through their bare id and
   published at a 1M window. Family
@@ -419,10 +425,31 @@ made private, never deleted: no pid says whether a process still uses them.
   refusal after a tool_use: its calls are withheld, above) settles the turn
   the same way, with that reason in its `error_message`: the process ends
   at once, and the next turn rebuilds.
+- `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1`: from CLI 2.1.290 Claude Code
+  answers a refusal on any model by adding a user message ("Your response
+  above was stopped by a safety classifier — …") to the session and asking
+  the same model once more. The client never sent that message, its session
+  would no longer match the client's history, and the refusal would never
+  reach the client. With the retry armed, `CLAUDE_CODE_NO_MODEL_FALLBACK`'s
+  Opus 4.8 fallback does not take the first refusal either; that control
+  runs with this setting in place.
+- From CLI 2.1.330 a 400 or 422 that no other recovery claimed is sent
+  again once per session, without the `thinking-token-count-2026-05-13`
+  beta (`retry:thinking-token-count-unclaimed`; the session drops the beta
+  when the resend succeeds) or without `thinking.display`
+  (`retry:thinking-display-unclaimed`), with the same messages. It is
+  neither a compaction nor a tool-result clear. A `billing_error` is never
+  resent; a 400 with a `details.error_code` (`claude_code_version_too_old`)
+  takes only the `thinking.display` one. A persistent 400 (out of extra
+  usage, too old) meets every resend on the same account, so the newest
+  call still decides the give-up and the failover is unchanged: the
+  server's real-binary suite saw three 400 sends on one account for "out
+  of extra usage".
 - Every tool is listed with `anthropic/maxResultSizeChars` at
   `MAX_TOOL_RESULT_CHARS`. Without it Claude Code previews any result over
   50,000 characters, and answers one over 25,000 tokens (it counts them
-  with `/v1/messages/count_tokens`) with an error string instead. The
+  with `/v1/messages/count_tokens`, unless from CLI 2.1.330 its own
+  estimate is past four times the limit) with an error string instead. The
   declaration skips that token check for text; a result with an image
   still takes it and is cut to 25,000 tokens, hence
   `MAX_MCP_OUTPUT_TOKENS=100000000`.
@@ -467,15 +494,16 @@ annotations from URLs in the text was declined on 2026-09-29.
   `allowed_domains` on every call, keeps a narrower list the model chose,
   drops `blocked_domains` (the API takes one list or the other) and denies
   a call naming a domain outside the list. Side requests never get it.
-- **Sub-request.** Measured on CLI 2.1.280 (`real-claude.integration.test.ts`
-  prints it): WebSearch makes its own streamed `/v1/messages` call on the
-  turn's own model (the bare id for `[1m]`, with the 1M beta), with
+- **Sub-request.** Measured on CLI 2.1.280 and, for Sonnet 5, again on
+  2.1.330 (`real-claude.integration.test.ts` prints it): WebSearch makes its
+  own streamed `/v1/messages` call on the turn's own model (the bare id for
+  `[1m]`, with the 1M beta only where the turn's calls carry it, above), with
   `tools: [{type: "web_search_20250305", name: "web_search", max_uses: 8}]`,
   system "You are an assistant for performing a web search tool use" and
   user text "Perform a web search for the query: …". Sonnet 5 and Haiku
-  force the tool (`tool_choice: {type: "tool"}`, thinking disabled); Opus
-  5.5 and Fable 5.1 send `tool_choice: auto` and may answer without
-  searching. The model is always in the frozen plan, so neither the inner
+  force the tool (`tool_choice: {type: "tool"}`, thinking disabled); on
+  2.1.280 Opus 5.5 and Fable 5.1 sent `tool_choice: auto` and could answer
+  without searching. The model is always in the frozen plan, so neither the inner
   listener nor `sdkBridgeCandidatesForModel` has a rule for it; it is an
   ordinary inner `requests` row. The provider's
   `usage.server_tool_use.web_search_requests` is not persisted on that row:
@@ -528,7 +556,7 @@ it works with the bridge's own options (`tools: []`, `dontAsk`).
 
 - **Refused.** Next to non-empty `tools`, or with a schema whose JSON is
   over `SDK_BRIDGE_MAX_OUTPUT_SCHEMA_BYTES` (64 KiB, UTF-8): Agent SDK
-  0.3.280 passes it on the child's argv as `--json-schema <json>`, and Linux
+  0.3.330 passes it on the child's argv as `--json-schema <json>`, and Linux
   caps one argument at 128 KiB (`MAX_ARG_STRLEN`): past that the spawn fails
   with E2BIG. Both are field policy, so routing excludes the bridge. The cap
   is separate from the aggregate `maxSchemaBytes`, which counts it with the
@@ -545,8 +573,9 @@ it works with the bridge's own options (`tools: []`, `dontAsk`).
   `stop_reason: "end_turn"`. `legContent()` is that text.
 - **No answer.** A failed inner call and a context overflow answer as for
   any turn. Otherwise, when the last model call of the turn stopped on
-  `max_tokens` (the composer's `lastStopReason`) or Claude Code reported its
-  `max_output_tokens` assistant error, the turn is the token limit's: 200,
+  `max_tokens` (the composer's `lastStopReason`, or the result's
+  `stop_reason`) or Claude Code reported its `max_output_tokens` assistant
+  error, the turn is the token limit's: 200,
   no content block, `stop_reason: "max_tokens"` (Chat: `length`, empty
   content), status `completed`. Anything else (retries exhausted, a
   refusal, a success without the field, an exit without a result) is 502
@@ -554,11 +583,16 @@ it works with the bridge's own options (`tools: []`, `dontAsk`).
   never prose. A refusal before the head fails over instead (Safety
   refusal, above), and its 502 is the answer only when nothing else serves.
   Chat answers a mid-stream error as a JSON 502 when the client asked for
-  JSON. Measured on CLI 2.1.280 against the mock upstream: a
-  schema mismatch takes five model calls before the failed result; a
+  JSON. Measured against the mock upstream on CLI 2.1.330: a schema
+  mismatch takes five model calls before the failed result; a
   StructuredOutput input cut off at `max_tokens` is retried the same way
-  and ends as the token limit's; a complete input in a message that stopped
-  on `max_tokens` is accepted as the answer.
+  (each cut call streamed and answered 200, then an InputValidationError
+  tool result) and ends as the token limit's. Its result is
+  `error_max_structured_output_retries` with `stop_reason: "max_tokens"`,
+  but the last call's stream is closed by Claude Code's own `message_delta`
+  with a null `stop_reason`, so only the result says it. On 2.1.280, a
+  complete input in a message that stopped on `max_tokens` was accepted as
+  the answer.
 - **Session.** Claude Code's transcript holds the StructuredOutput call, not
   the text the client got, so the session is never registered: the next
   turn rebuilds from the client's history.
