@@ -1654,7 +1654,7 @@ describe("client service integration", () => {
 			};
 			expect(models["claude-opus-5-5"]).toMatchObject({
 				...opus,
-				contextWindow: 200_000,
+				contextWindow: 1_000_000,
 			});
 			expect(models["claude-opus-5-5[1m]"]).toMatchObject({
 				...opus,
@@ -1686,7 +1686,7 @@ describe("client service integration", () => {
 					),
 				),
 			).toEqual({
-				"claude-opus-5-5": [200_000, 5],
+				"claude-opus-5-5": [1_000_000, 5],
 				"claude-opus-5-5[1m]": [1_000_000, 5],
 				"claude-haiku-4-5": [200_000, undefined],
 			});

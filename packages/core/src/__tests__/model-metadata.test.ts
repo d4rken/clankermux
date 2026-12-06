@@ -62,6 +62,9 @@ const CATALOGUE = {
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
 			"claude-haiku-4-5": entry({ limit: { context: 200_000, output: 8_192 } }),
+			"claude-sonnet-4-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
 			"claude-opus-5-5": entry({
 				limit: { context: 1_000_000, output: 128_000 },
 				reasoning: true,
@@ -331,13 +334,22 @@ describe("published model metadata", () => {
 		expect(metadata.contextWindow).toBe(window);
 	});
 
-	it("caps Anthropic routes at the window this proxy can actually reach", async () => {
+	it("publishes a natively-1M model's window on Anthropic routes and caps the rest at 200k", async () => {
 		await loadCatalogue();
 		for (const provider of ["anthropic", "claude-console-api"]) {
 			expect(
 				(
 					await resolveClientModelMetadata({
 						targetModel: "claude-opus-4-8",
+						providers: [provider],
+					})
+				).contextWindow,
+			).toBe(1_000_000);
+			// The catalogue lists 1M, but only with the 1M beta, which nothing here sends.
+			expect(
+				(
+					await resolveClientModelMetadata({
+						targetModel: "claude-sonnet-4-5",
 						providers: [provider],
 					})
 				).contextWindow,
@@ -362,7 +374,7 @@ describe("published model metadata", () => {
 				targetModel: "claude-opus-5-5",
 				providers,
 			});
-			expect(bare.contextWindow).toBe(200_000);
+			expect(bare.contextWindow).toBe(1_000_000);
 			expect(
 				await resolveClientModelMetadata({
 					targetModel: "claude-opus-5-5[1m]",

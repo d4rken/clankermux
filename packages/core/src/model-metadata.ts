@@ -16,19 +16,38 @@ import { getAliasReasoningEfforts } from "./reasoning-profiles";
 type CatalogueEntry = NonNullable<CatalogueLookupResult["entry"]>;
 
 /**
- * Largest context an Anthropic route can actually use through this proxy.
- *
- * The 1M window is beta-gated: the API enforces 200k unless
- * `anthropic-beta: context-1m-2025-08-07` is sent, and nothing here sends it.
- * Publishing the catalogue's 1_000_000 would hand a client a window its
- * requests would be rejected for filling.
+ * Largest context an Anthropic route can use through this proxy for a model
+ * outside {@link NATIVE_1M_CONTEXT_MODELS}. Their 1M window is beta-gated: the
+ * API enforces 200k unless `anthropic-beta: context-1m-2025-08-07` is sent, and
+ * nothing here sends it.
  */
 const ANTHROPIC_REACHABLE_CONTEXT = 200_000;
+/**
+ * Served past 200k by their bare id without the 1M beta, so the catalogue's
+ * window stands. Claude Code 2.1.330 marks exactly these `native_1m` and drops
+ * the beta for them.
+ */
+const NATIVE_1M_CONTEXT_MODELS: ReadonlySet<string> = new Set([
+	"claude-haiku-5-5",
+	"claude-sonnet-5",
+	"claude-sonnet-5-5",
+	"claude-opus-4-7",
+	"claude-opus-4-8",
+	"claude-opus-5",
+	"claude-opus-5-5",
+	"claude-fable-5",
+	"claude-fable-5-1",
+	"claude-fable-5-2",
+	"claude-mythos-5",
+	"claude-mythos-5-1",
+	"claude-mythos-5-2",
+]);
 /**
  * The window of a 1M-context id (see `sdkBridgeWireModel`); everything else
  * is published from the bare id.
  *
- *   claude-opus-5-5      -> 200_000
+ *   claude-sonnet-4-5    -> 200_000 (catalogue 1M, beta-gated)
+ *   claude-opus-5-5      -> 1_000_000 (catalogue, natively 1M)
  *   claude-opus-5-5[1m]  -> 1_000_000
  */
 const ANTHROPIC_1M_CONTEXT = 1_000_000;
@@ -132,8 +151,8 @@ function contextWindowFor(
 		return tokenCount(resolveModelMaxContextWindow(targetModel));
 	const context = tokenCount(entry?.limit?.context);
 	if (isOfficialAnthropicProvider(provider))
-		return context === undefined
-			? undefined
+		return context === undefined || NATIVE_1M_CONTEXT_MODELS.has(targetModel)
+			? context
 			: Math.min(context, ANTHROPIC_REACHABLE_CONTEXT);
 	// `limit.input` is the input-token ceiling where models.dev publishes one,
 	// and a client's context accounting is about what it may send.
