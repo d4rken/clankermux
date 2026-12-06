@@ -385,6 +385,44 @@ describe.skipIf(reason !== null)(
 		);
 
 		it(
+			"gives a model id it does not know a 1M window and never compacts it, without CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+			async () => {
+				const s = await scenario("unknownModel");
+				const outcome = (name: string) => ({
+					calls: s[name]?.calls.length,
+					terminal: s[name]?.result?.terminalReason,
+				});
+				// The enforcement picks its window only while auto-compact is on, so
+				// under DISABLE_AUTO_COMPACT the variable changes nothing: 250k goes
+				// out, and past 1M Claude Code refuses the call as for a known
+				// natively-1M model.
+				for (const env of ["bridge", "bridgePlusUnknownWindowOff"]) {
+					expectUncompacted(s[`${env} 250000`] as Run);
+					expectUncompacted(s[`${env} 1020000`] as Run);
+					expect(outcome(`${env} 250000`)).toEqual({
+						calls: 2,
+						terminal: "completed",
+					});
+					expect(outcome(`${env} 1020000`)).toEqual({
+						calls: 1,
+						terminal: "blocking_limit",
+					});
+				}
+				// Control: with auto-compact on, the enforcement compacts past the 1M
+				// it assumes, and the variable restores sending the call.
+				const enforced = s["autoCompactOn 1020000"] as Run;
+				expect(enforced.calls.some((c) => c.summaryRequest)).toBe(true);
+				expect(enforced.systemSubtypes).toContain("compact_boundary");
+				expectUncompacted(s["autoCompactOnUnknownWindowOff 1020000"] as Run);
+				expect(outcome("autoCompactOnUnknownWindowOff 1020000")).toEqual({
+					calls: 2,
+					terminal: "completed",
+				});
+			},
+			TIMEOUT,
+		);
+
+		it(
 			"never switches model on an overload",
 			async () => {
 				const s = await scenario("overloaded");

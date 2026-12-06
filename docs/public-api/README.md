@@ -235,9 +235,12 @@ Completions on `/wire/openai`, and Messages on `/wire/anthropic` from a
 client other than Claude Code). Their
 `contextWindow` is `1000000`; every other metadata field is the bare id's.
 On an official Anthropic account a bare id publishes its catalogue window
-when Anthropic serves the model at 1M without the 1M beta (Haiku 5.5,
-Sonnet 5 and 5.5, Opus 4.7 onward, Fable and Mythos 5 onward), and at most
-`200000` otherwise. Any other `[1m]` id is a literal no
+when Anthropic serves the model at 1M without the 1M beta
+(`claude-haiku-5-5`, `claude-sonnet-5`, `claude-sonnet-5-5`,
+`claude-opus-4-7`, `claude-opus-4-8`, `claude-opus-5`, `claude-opus-5-5`,
+`claude-fable-5`, `claude-fable-5-1`, `claude-fable-5-2`, `claude-mythos-5`,
+`claude-mythos-5-1` and `claude-mythos-5-2`), and at most `200000`
+otherwise. Any other `[1m]` id is a literal no
 account serves. A route that would send a suffixed id to Anthropic directly,
 which only Claude Code's own requests reach, answers
 `400 model_suffix_requires_claude_code` before anything is sent.

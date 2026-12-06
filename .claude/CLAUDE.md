@@ -28,8 +28,8 @@ The claim spends a grant, so it fires only from a dashboard click or a
 per-account auto-apply toggle that is off by default.
 
 A third one, approved 2026-09-23: the Agent SDK bridge
-(`packages/claude-sdk-bridge`). It runs real Claude Code (the Agent SDK its
-`package.json` pins, entrypoint `sdk-ts`, never spoofed) with no credential of its own.
+(`packages/claude-sdk-bridge`). It runs real Claude Code (SDK 0.3.330, CLI
+2.1.330, entrypoint `sdk-ts`, never spoofed) with no credential of its own.
 Its model calls reach ClankerMux only through the bridge's private loopback
 listener and then take the normal Anthropic pipeline on the accounts. It is
 reached only by client turns that route to an official Anthropic account

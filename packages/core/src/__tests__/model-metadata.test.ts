@@ -65,6 +65,40 @@ const CATALOGUE = {
 			"claude-sonnet-4-5": entry({
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
+			"claude-haiku-5-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-sonnet-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-sonnet-5-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-opus-4-7": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-opus-5": entry({ limit: { context: 1_000_000, output: 64_000 } }),
+			"claude-fable-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-fable-5-2": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-mythos-5": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-mythos-5-1": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-mythos-5-2": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-opus-4-6": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
+			"claude-sonnet-4-6": entry({
+				limit: { context: 1_000_000, output: 64_000 },
+			}),
 			"claude-opus-5-5": entry({
 				limit: { context: 1_000_000, output: 128_000 },
 				reasoning: true,
@@ -362,6 +396,44 @@ describe("published model metadata", () => {
 		});
 		expect(haiku.contextWindow).toBe(200_000);
 		expect(haiku.maxOutputTokens).toBe(8_192);
+	});
+
+	it("publishes 1M for exactly the natively-1M bare ids on Anthropic routes", async () => {
+		await loadCatalogue();
+		// Claude Code 2.1.330's native_1m models; every catalogue entry here lists 1M.
+		const native = [
+			"claude-haiku-5-5",
+			"claude-sonnet-5",
+			"claude-sonnet-5-5",
+			"claude-opus-4-7",
+			"claude-opus-4-8",
+			"claude-opus-5",
+			"claude-opus-5-5",
+			"claude-fable-5",
+			"claude-fable-5-1",
+			"claude-fable-5-2",
+			"claude-mythos-5",
+			"claude-mythos-5-1",
+			"claude-mythos-5-2",
+		];
+		const betaGated = [
+			"claude-opus-4-6",
+			"claude-sonnet-4-6",
+			"claude-sonnet-4-5",
+		];
+		for (const provider of ["anthropic", "claude-console-api"]) {
+			const window = async (targetModel: string) =>
+				(
+					await resolveClientModelMetadata({
+						targetModel,
+						providers: [provider],
+					})
+				).contextWindow;
+			for (const id of native)
+				expect([id, await window(id)]).toEqual([id, 1_000_000]);
+			for (const id of betaGated)
+				expect([id, await window(id)]).toEqual([id, 200_000]);
+		}
 	});
 
 	it("publishes 1M for a [1m] id on official Anthropic routes, the rest from the bare id", async () => {

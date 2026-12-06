@@ -97,13 +97,24 @@ type EnvName =
 	| "disableCompactOnly"
 	| "modelFallbackOn"
 	| "refusalRetryOn"
-	| "mcpTokensDefault";
+	| "mcpTokensDefault"
+	| "bridgePlusUnknownWindowOff"
+	| "autoCompactOnUnknownWindowOff";
 
 function envFor(name: EnvName, base: Record<string, string>) {
 	const env = { ...base };
 	if (name === "bridgePlusDisableCompact") env.DISABLE_COMPACT = "1";
-	if (name === "autoCompactOn" || name === "disableCompactOnly")
+	if (
+		name === "autoCompactOn" ||
+		name === "disableCompactOnly" ||
+		name === "autoCompactOnUnknownWindowOff"
+	)
 		delete env.DISABLE_AUTO_COMPACT;
+	if (
+		name === "bridgePlusUnknownWindowOff" ||
+		name === "autoCompactOnUnknownWindowOff"
+	)
+		env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = "1";
 	if (name === "disableCompactOnly") env.DISABLE_COMPACT = "1";
 	if (name === "modelFallbackOn") delete env.CLAUDE_CODE_NO_MODEL_FALLBACK;
 	if (name === "refusalRetryOn") delete env.CLAUDE_CODE_DISABLE_REFUSAL_RETRY;
@@ -658,6 +669,47 @@ await scenario("window", async () => {
 				prompt: `${marker} LOOP1 go`,
 			});
 			return [`${model} ${tokens}`, r] as const;
+		}),
+	);
+	return Object.fromEntries(runs);
+});
+
+/** Claude-shaped, and absent from the bundled CLI's model table. */
+const UNKNOWN_MODEL = "claude-opus-9-9";
+
+// A model id Claude Code does not know: the tool call's reply reports this
+// many input tokens, with and without Claude Code's unknown-model window
+// enforcement, under the bridge's env and with auto-compact on.
+await scenario("unknownModel", async () => {
+	const envs: EnvName[] = [
+		"bridge",
+		"bridgePlusUnknownWindowOff",
+		"autoCompactOn",
+		"autoCompactOnUnknownWindowOff",
+	];
+	const cases = envs.flatMap((env) =>
+		[250_000, 1_020_000].map((tokens) => [env, tokens] as const),
+	);
+	const runs = await Promise.all(
+		cases.map(async ([env, tokens]) => {
+			const marker = `[S:um-${env}-${tokens}]`;
+			rule(marker, {
+				when: ({ index }) => index === 0,
+				shape: {
+					usage: {
+						input_tokens: tokens,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 0,
+					},
+				},
+			});
+			const r = await runQuery({
+				marker,
+				env,
+				model: UNKNOWN_MODEL,
+				prompt: `${marker} LOOP1 go`,
+			});
+			return [`${env} ${tokens}`, r] as const;
 		}),
 	);
 	return Object.fromEntries(runs);

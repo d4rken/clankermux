@@ -24,8 +24,8 @@ type CatalogueEntry = NonNullable<CatalogueLookupResult["entry"]>;
 const ANTHROPIC_REACHABLE_CONTEXT = 200_000;
 /**
  * Served past 200k by their bare id without the 1M beta, so the catalogue's
- * window stands. Claude Code 2.1.330 marks exactly these `native_1m` and drops
- * the beta for them.
+ * window stands. Claude Code 2.1.330 marks these `native_1m` and drops the beta
+ * for them; `model-metadata.test.ts` restates the list.
  */
 const NATIVE_1M_CONTEXT_MODELS: ReadonlySet<string> = new Set([
 	"claude-haiku-5-5",
