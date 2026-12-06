@@ -238,6 +238,7 @@ export const SUPPORTED_PI_PROMPT_VERSIONS: readonly string[] = [
 	"1.2",
 	"1.3",
 	"1.5",
+	"1.8",
 ];
 
 /**

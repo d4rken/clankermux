@@ -738,13 +738,15 @@ the preamble ("You are a coding assistant running inside pi, …"), the
 `<tools>` trailer, the `<docs>` heading and closing bullets (the docs line
 now reads `packages (docs/packages.md)`, no longer `pi packages`) and the
 skills section's relative-path line, but kept `tools`, `rules` and `docs`
-in that order. 1.4 was never served. A version is supported only while it has fixtures under
+in that order. 1.8 shares 1.5's entry: pi 1.8.0's `system-prompt.js` is
+byte-identical to 1.5.2's, and its `skills.js` changed only by a
+non-rendering string copy. 1.4, 1.6 and 1.7 were never served. A version is supported only while it has fixtures under
 `__tests__/fixtures/pi-prompts/<version>/`, written by
 `scripts/generate-pi-prompt-fixtures.ts` from the installed pi release's
 own builder and the claude-context and pi-subagents code that rewrites the
 prompt. Historical layouts through 1.2 retain section-hook fixtures generated
 with their matching older extension source and generator; this upgrade does
-not regenerate them. The 1.3 and 1.5 fixtures use the current `before_agent_start`
+not regenerate them. The 1.3, 1.5 and 1.8 fixtures use the current `before_agent_start`
 forced-prompt hook instead of the retired claude-context section hook, while
 retaining generic section-update coverage. The trigger cases quote each
 release's own opening line. Regenerate and review the fixtures when a pi release changes the
@@ -753,8 +755,8 @@ above. When a pi config commit pinning the new release exists, build the
 scratch home from it: extract it, run `npm ci --ignore-scripts
 --include=dev --include=optional` against its lockfile, compare the
 installed `@earendil-works/*` packages with the release tarballs, and copy
-the pinned clones under `~/.pi/agent/git` in read-only (1.5.2 was generated
-this way). Otherwise, for a pi release newer than `~/.pi`'s, never install it: unpack its
+the pinned clones under `~/.pi/agent/git` in read-only (1.5.2 and 1.8.0 were
+generated this way). Otherwise, for a pi release newer than `~/.pi`'s, never install it: unpack its
 pi-coding-agent and pi-ai tarballs, and the few packages their prompt
 modules import, with `npm pack --ignore-scripts` into a scratch
 `node_modules`, link the scratch home's `packages` and `agent` to `~/.pi`'s,

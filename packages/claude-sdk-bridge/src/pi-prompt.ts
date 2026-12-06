@@ -3,7 +3,7 @@
  * text as one head at the very start whenever the preamble is its stock one:
  *
  *   You are an expert coding assistant operating inside pi, …   (up to 1.3)
- *   You are a coding assistant running inside pi, …             (1.5)
+ *   You are a coding assistant running inside pi, …             (1.5, 1.8)
  *
  *   <tools>
  *   …
@@ -47,7 +47,7 @@ const HEADS: ReadonlyArray<{ versions: string[]; head: PiPromptHead }> = [
 		},
 	},
 	{
-		versions: ["1.5"],
+		versions: ["1.5", "1.8"],
 		head: {
 			stockPreamble:
 				"You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
