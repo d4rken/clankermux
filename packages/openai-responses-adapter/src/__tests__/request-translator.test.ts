@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { translateRequestToAnthropic } from "../request-translator";
-import type { ResponseItem, ResponsesRequest } from "../types";
+import type {
+	AnthropicToolResultContent,
+	AnthropicToolUseContent,
+	ResponseItem,
+	ResponsesRequest,
+} from "../types";
 
 /**
  * What {@link translateRequestToAnthropic} accepts: a request whose `input` is
@@ -889,5 +894,56 @@ describe("Responses easy input messages used by Pi and Oh My Pi", () => {
 		expect(result.messages).toEqual([
 			{ role: "user", content: [{ type: "text", text: "real message" }] },
 		]);
+	});
+
+	test("translates pi 1.8's replayed tool calls carrying status the same as calls without it", () => {
+		// pi 1.8 replays assistant tool calls with status "completed" (pi #12367).
+		const withStatus = (status: boolean): TranslatableRequest => ({
+			model: "gpt-6-astra",
+			tools: [
+				{ type: "function", name: "read", parameters: { type: "object" } },
+				{ type: "custom", name: "apply_patch", description: "Patch files" },
+			],
+			input: [
+				{ role: "user", content: "Read and patch fixture.txt" },
+				{
+					type: "function_call",
+					call_id: "call_read",
+					name: "read",
+					arguments: '{"path":"fixture.txt"}',
+					...(status ? { status: "completed" as const } : {}),
+				},
+				{ type: "function_call_output", call_id: "call_read", output: "nonce" },
+				{
+					type: "custom_tool_call",
+					call_id: "call_patch",
+					name: "apply_patch",
+					input: "*** Begin Patch\n*** End Patch",
+					...(status ? { status: "completed" as const } : {}),
+				},
+				{
+					type: "custom_tool_call_output",
+					call_id: "call_patch",
+					output: "patched",
+				},
+			],
+		});
+		const result = translateRequestToAnthropic(withStatus(true));
+		expect(result.messages).toEqual(
+			translateRequestToAnthropic(withStatus(false)).messages,
+		);
+		const blocks = result.messages.flatMap((m) => m.content);
+		const toolUses = blocks.filter(
+			(b): b is AnthropicToolUseContent => b.type === "tool_use",
+		);
+		expect(toolUses.map((b) => b.id)).toEqual(["call_read", "call_patch"]);
+		for (const block of toolUses) expect(block).not.toHaveProperty("status");
+		expect(
+			blocks
+				.filter(
+					(b): b is AnthropicToolResultContent => b.type === "tool_result",
+				)
+				.map((b) => b.tool_use_id),
+		).toEqual(["call_read", "call_patch"]);
 	});
 });

@@ -28,8 +28,11 @@ import { type Gateway, startGateway } from "./fixtures/sdk-bridge-gateway";
 const MODEL = "claude-sonnet-5";
 /** pi 0.87's user agent through its clankermux provider, as recorded live. */
 const PI_USER_AGENT = "pi (linux 6.12.101+deb13-amd64; x64)";
-/** pi 1.5's detailed client identity (pi-ai 1.5.2 `formatUserAgent`). */
-const PI_IDENTITY_USER_AGENT = "pi/1.5.2 (linux; node/v24.3.0; x64)";
+/** Detailed client identity per layout (pi-ai `formatUserAgent` of 1.5.2 and 1.8.0). */
+const PI_IDENTITY_USER_AGENTS: Partial<Record<string, string>> = {
+	"1.5": "pi/1.5.2 (linux; node/v24.3.0; x64)",
+	"1.8": "pi/1.8.0 (linux; node/v24.3.0; x64)",
+};
 /** Layouts whose fixtures still model claude-context's retired section hook. */
 const SECTION_HOOK_LAYOUTS = ["0.87", "0.99", "1.0", "1.2"];
 
@@ -170,8 +173,8 @@ for (const endpoint of ["responses", "chat"] as const)
 					const f = byName(name, version);
 					const pending = send(h.gw, endpoint, f, {
 						"x-clankermux-pi-prompt": version,
-						...(version === "1.5"
-							? { "user-agent": PI_IDENTITY_USER_AGENT }
+						...(PI_IDENTITY_USER_AGENTS[version]
+							? { "user-agent": PI_IDENTITY_USER_AGENTS[version] }
 							: {}),
 					});
 					const query = await h.sdk.next();
@@ -229,6 +232,7 @@ for (const endpoint of ["responses", "chat"] as const)
 			"1.1",
 			"1.5.2",
 			"1.6",
+			"1.8.0",
 		])
 			it(`refuses layout header ${version} before starting the SDK`, async () => {
 				const h = await harness();
