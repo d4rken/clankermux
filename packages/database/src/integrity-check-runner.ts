@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EMBEDDED_INTEGRITY_CHECK_CHILD_CODE } from "./inline-integrity-check-child";
+import { parseChildResult } from "./integrity-check-protocol";
 
 export type IntegrityCheckKind = "quick" | "full";
 
@@ -208,9 +209,13 @@ export async function runIntegrityCheckInChild(
 			exitSignal: proc.signalCode ?? null,
 		};
 
-		const parsed = parseResult(out);
-		// A proven corruption is never downgraded by a later kill.
-		if (parsed && !parsed.ok && parsed.verdict === "corrupt") {
+		const parsed = parseChildResult(out);
+		// A proven corruption is never downgraded by a later kill, and a child
+		// that exited on its own finished before any kill landed.
+		if (
+			parsed &&
+			((!parsed.ok && parsed.verdict === "corrupt") || base.exitSignal === null)
+		) {
 			return { ...base, ...parsed };
 		}
 		if (latch.reason === "timeout") {
@@ -243,7 +248,11 @@ export async function runIntegrityCheckInChild(
 			error: `integrity check child gave no result (${how})${tail ? `: ${tail}` : ""}`,
 		};
 	} finally {
-		await rm(runDir, { recursive: true, force: true });
+		// The verdict is known by now; a leftover empty directory must not
+		// replace it.
+		await rm(runDir, { recursive: true, force: true }).catch((error) => {
+			console.warn("Integrity check: cannot remove", runDir, error);
+		});
 	}
 }
 
@@ -312,28 +321,6 @@ async function drain(
 	}
 	const text = Buffer.concat(chunks).toString("utf8");
 	return end === "tail" && text.length > keep ? text.slice(-keep) : text;
-}
-
-function parseResult(stdout: string): IntegrityCheckResult | null {
-	const line = stdout.trim().split("\n").pop();
-	if (!line) return null;
-	let value: unknown;
-	try {
-		value = JSON.parse(line);
-	} catch {
-		return null;
-	}
-	if (typeof value !== "object" || value === null) return null;
-	const v = value as Record<string, unknown>;
-	if (v.ok === true) return { ok: true };
-	if (
-		v.ok === false &&
-		(v.verdict === "corrupt" || v.verdict === "error") &&
-		typeof v.error === "string"
-	) {
-		return { ok: false, verdict: v.verdict, error: v.error };
-	}
-	return null;
 }
 
 const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);

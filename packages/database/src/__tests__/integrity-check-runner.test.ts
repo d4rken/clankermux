@@ -24,6 +24,10 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { tempDbTracker } from "@clankermux/test-support";
 import {
+	boundReportedError,
+	parseChildResult,
+} from "../integrity-check-protocol";
+import {
 	createStopLatch,
 	INTEGRITY_CAP_CEILING_MS,
 	INTEGRITY_CAP_FLOOR_MS,
@@ -347,6 +351,37 @@ describe("runIntegrityCheckInChild: paths and environment", () => {
 		if (result.ok) return;
 		expect(JSON.parse(result.error)).toEqual({ poison: null });
 		expect(existsSync(marker)).toBe(false);
+	});
+});
+
+describe("child result protocol", () => {
+	it("bounds a huge error so the whole result line fits the kept stdout", () => {
+		// Control characters escape to six bytes each in JSON.
+		for (const huge of ["\u0001".repeat(200_000), "é".repeat(200_000)]) {
+			const error = boundReportedError(huge);
+			expect(error.endsWith(" (truncated)")).toBe(true);
+			const line = JSON.stringify({ ok: false, verdict: "corrupt", error });
+			expect(Buffer.byteLength(line)).toBeLessThan(64 * 1024);
+			expect(parseChildResult(line)).toMatchObject({ verdict: "corrupt" });
+		}
+		expect(boundReportedError("row 7 missing")).toBe("row 7 missing");
+	});
+
+	it("treats a structured failure with an unknown or missing verdict as corrupt", () => {
+		expect(
+			parseChildResult('{"ok":false,"verdict":"mystery","error":"x"}'),
+		).toEqual({ ok: false, verdict: "corrupt", error: "x" });
+		expect(parseChildResult('{"ok":false,"error":"legacy"}')).toEqual({
+			ok: false,
+			verdict: "corrupt",
+			error: "legacy",
+		});
+		expect(
+			parseChildResult('{"ok":false,"verdict":"error","error":"io"}'),
+		).toEqual({ ok: false, verdict: "error", error: "io" });
+		expect(parseChildResult('{"ok":false}')).toBeNull();
+		expect(parseChildResult("not json")).toBeNull();
+		expect(parseChildResult('noise\n{"ok":true}\n')).toEqual({ ok: true });
 	});
 });
 

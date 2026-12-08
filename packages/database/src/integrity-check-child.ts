@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { boundReportedError } from "./integrity-check-protocol";
 import type {
 	IntegrityCheckKind,
 	IntegrityCheckResult,
@@ -16,7 +17,10 @@ const FK_SAMPLE_ROWS = 6;
 const FK_DESCRIBED_ROWS = 5;
 
 function report(result: IntegrityCheckResult): void {
-	process.stdout.write(`${JSON.stringify(result)}\n`);
+	const bounded = result.ok
+		? result
+		: { ...result, error: boundReportedError(result.error) };
+	process.stdout.write(`${JSON.stringify(bounded)}\n`);
 }
 
 function check(dbPath: string, kind: IntegrityCheckKind): IntegrityCheckResult {
