@@ -7,7 +7,8 @@ import type {
 import {
 	integrityCheckCapMs,
 	isCorruptionError,
-	isPrivateSqlitePath,
+	isInMemoryDbPath,
+	killActiveIntegrityChildren,
 	runIntegrityCheckInChild,
 } from "@clankermux/database";
 import { Logger } from "@clankermux/logger";
@@ -194,6 +195,7 @@ export function startIntegrityScheduler(
 	return () => {
 		stopped = true;
 		if (timer !== undefined) clearTimer(timer);
+		killActiveIntegrityChildren();
 		logger.info("Integrity scheduler stopped");
 	};
 }
@@ -273,7 +275,7 @@ async function runCheckLocked(
 
 	try {
 		const dbPath = dbOps.getResolvedDbPath();
-		if (!dbPath || isPrivateSqlitePath(dbPath)) {
+		if (!dbPath || isInMemoryDbPath(dbPath)) {
 			return await record(await runInProcess(dbOps, kind));
 		}
 

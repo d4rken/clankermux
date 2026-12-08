@@ -1,7 +1,8 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Subprocess } from "bun";
 import { EMBEDDED_INTEGRITY_CHECK_CHILD_CODE } from "./inline-integrity-check-child";
 import { parseChildResult } from "./integrity-check-protocol";
 
@@ -43,6 +44,19 @@ export const INTEGRITY_WAL_LIMIT_BYTES = 512 * 1024 * 1024;
 const WAL_POLL_MS = 10_000;
 const STDOUT_KEEP_BYTES = 64 * 1024;
 const STDERR_KEEP_BYTES = 8 * 1024;
+/** How long a SIGKILLed child may take to exit before the run is given up. */
+const KILL_GRACE_MS = 60_000;
+
+const activeChildren = new Set<Subprocess>();
+let exitHookInstalled = false;
+
+/**
+ * SIGKILL every running integrity child. For shutdown: a child outlives its
+ * parent otherwise, holding a read snapshot with no cap or WAL limit.
+ */
+export function killActiveIntegrityChildren(): void {
+	for (const child of activeChildren) child.kill("SIGKILL");
+}
 
 /**
  * Time limit for one check: twice the median of the last completed full
@@ -71,17 +85,6 @@ export function integrityCheckCapMs(history: {
 		INTEGRITY_CAP_CEILING_MS,
 		Math.max(INTEGRITY_CAP_FLOOR_MS, Math.round(2 * median)),
 	);
-}
-
-/**
- * True for a database only the opening connection can see (`:memory:`, an
- * empty path, a memory URI). A child process would open its own empty copy
- * and report it sound.
- */
-export function isPrivateSqlitePath(dbPath: string): boolean {
-	if (dbPath === "" || dbPath === ":memory:") return true;
-	if (!dbPath.startsWith("file:")) return false;
-	return dbPath.includes(":memory:") || /[?&]mode=memory(&|$)/.test(dbPath);
 }
 
 type StopReason = "timeout" | "wal-pressure";
@@ -118,6 +121,9 @@ export interface RunIntegrityCheckOptions {
 		embeddedCode?: string;
 		/** Where the per-run empty working directory is created. */
 		runDirParent?: string;
+		/** Skip the runner's own SIGKILL, standing in for a child that won't die. */
+		ignoreKill?: boolean;
+		killGraceMs?: number;
 	};
 }
 
@@ -130,7 +136,10 @@ export async function runIntegrityCheckInChild(
 	dbPath: string,
 	options: RunIntegrityCheckOptions,
 ): Promise<IntegrityRunResult> {
-	const absDbPath = resolve(dbPath);
+	// SQLite names the WAL after the file it opened, so follow a symlink.
+	const absDbPath = await realpath(resolve(dbPath)).catch(() =>
+		resolve(dbPath),
+	);
 	const walPath = `${absDbPath}-wal`;
 	const walLimit = options.walLimitBytes ?? INTEGRITY_WAL_LIMIT_BYTES;
 	const started = Date.now();
@@ -167,41 +176,77 @@ export async function runIntegrityCheckInChild(
 		const launch = launchCommand(absDbPath, options);
 		const proc = Bun.spawn(launch.cmd, {
 			cwd: runDir,
+			// Makes a `bun build --compile` binary act as the bun CLI for `run -`.
 			env: { ...process.env, BUN_BE_BUN: "1" },
 			stdin: launch.stdin,
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		const stdoutText = drain(proc.stdout, STDOUT_KEEP_BYTES, "head");
-		const stderrText = drain(proc.stderr, STDERR_KEEP_BYTES, "tail");
+		activeChildren.add(proc);
+		if (!exitHookInstalled) {
+			exitHookInstalled = true;
+			process.on("exit", killActiveIntegrityChildren);
+		}
+		const stdoutText = drain(proc.stdout, STDOUT_KEEP_BYTES, "head").catch(
+			() => "",
+		);
+		const stderrText = drain(proc.stderr, STDERR_KEEP_BYTES, "tail").catch(
+			() => "",
+		);
 
 		const latch = createStopLatch();
 		let walAtStop: number | undefined;
-		const capTimer = setTimeout(() => {
-			if (latch.set("timeout")) proc.kill("SIGKILL");
-		}, options.capMs);
+		let resolveGaveUp: () => void = () => {};
+		const gaveUp = new Promise<"gave-up">((done) => {
+			resolveGaveUp = () => done("gave-up");
+		});
+		let graceTimer: ReturnType<typeof setTimeout> | undefined;
+		const stop = (reason: "timeout" | "wal-pressure") => {
+			if (!latch.set(reason)) return false;
+			if (!options.testOverrides?.ignoreKill) proc.kill("SIGKILL");
+			graceTimer = setTimeout(
+				resolveGaveUp,
+				options.testOverrides?.killGraceMs ?? KILL_GRACE_MS,
+			);
+			return true;
+		};
+		const capTimer = setTimeout(() => stop("timeout"), options.capMs);
 		let polling = true;
 		let pollTimer: ReturnType<typeof setTimeout> | undefined;
 		const poll = async () => {
 			const size = await walSize(walPath, reportStatError);
 			if (!polling) return;
-			if (size !== null && size > walLimit && latch.set("wal-pressure")) {
+			if (size !== null && size > walLimit && stop("wal-pressure")) {
 				walAtStop = size;
-				proc.kill("SIGKILL");
 				return;
 			}
 			pollTimer = setTimeout(poll, options.walPollMs ?? WAL_POLL_MS);
 		};
 		pollTimer = setTimeout(poll, options.walPollMs ?? WAL_POLL_MS);
 
-		let exitCode: number;
+		let exited: number | "gave-up";
 		try {
-			exitCode = await proc.exited;
+			exited = await Promise.race([proc.exited, gaveUp]);
 		} finally {
 			polling = false;
 			clearTimeout(capTimer);
 			clearTimeout(pollTimer);
+			clearTimeout(graceTimer);
 		}
+		if (exited === "gave-up") {
+			// Still holding its snapshot (stuck in the kernel, typically on a
+			// failing disk); release the mutex and gate rather than wait forever.
+			return {
+				ok: false,
+				verdict: "error",
+				error: `the child did not exit within ${Math.round((options.testOverrides?.killGraceMs ?? KILL_GRACE_MS) / 1000)} s of SIGKILL`,
+				durationMs: Date.now() - started,
+				spawned: true,
+				exitSignal: null,
+			};
+		}
+		activeChildren.delete(proc);
+		const exitCode = exited;
 		const [out, err] = await Promise.all([stdoutText, stderrText]);
 		const base = {
 			durationMs: Date.now() - started,

@@ -47,7 +47,7 @@ import { EMBEDDED_VACUUM_WORKER_CODE } from "./inline-vacuum-worker";
 import type { IntegritySkipCause } from "./integrity-check-runner";
 import { MaintenanceGate } from "./maintenance-gate";
 import { runMigrations } from "./migrations";
-import { resolveDbPath } from "./paths";
+import { isInMemoryDbPath, resolveDbPath } from "./paths";
 import {
 	PayloadWriteClient,
 	type PayloadWriterFactory,
@@ -431,19 +431,6 @@ const RETENTION_USAGE_TABLES: ReadonlyArray<{
 	{ key: "tool_calls", table: "request_tool_calls" },
 	{ key: "tool_errors", table: "request_tool_errors" },
 ];
-
-/**
- * bun:sqlite treats exactly `":memory:"` and `""` as a private in-memory
- * database. Neither can be opened by the scan worker — it would get its own
- * unrelated empty DB and report confident zeros — so both route to the inline
- * scan path. Exact matches only: the constructor opens without SQLITE_OPEN_URI,
- * so URI-looking strings (`file::memory:`) are LITERAL disk filenames here and
- * must go through the worker like any other file, not get substring-matched
- * into the inline path where a real multi-GB file would block the loop again.
- */
-function isInMemoryDbPath(path: string): boolean {
-	return path === "" || path === ":memory:";
-}
 
 /**
  * Approximate per-data-type storage usage. `measuredAt` is epoch ms (the

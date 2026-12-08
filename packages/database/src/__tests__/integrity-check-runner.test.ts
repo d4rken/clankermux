@@ -17,6 +17,7 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -32,9 +33,10 @@ import {
 	INTEGRITY_CAP_CEILING_MS,
 	INTEGRITY_CAP_FLOOR_MS,
 	integrityCheckCapMs,
-	isPrivateSqlitePath,
+	killActiveIntegrityChildren,
 	runIntegrityCheckInChild,
 } from "../integrity-check-runner";
+import { isInMemoryDbPath } from "../paths";
 
 const tmpDb = tempDbTracker("test-integrity-child");
 const extraDirs: string[] = [];
@@ -385,17 +387,75 @@ describe("child result protocol", () => {
 	});
 });
 
-describe("isPrivateSqlitePath", () => {
-	it("recognises databases a child process cannot open", () => {
-		expect(isPrivateSqlitePath(":memory:")).toBe(true);
-		expect(isPrivateSqlitePath("")).toBe(true);
-		expect(isPrivateSqlitePath("file::memory:")).toBe(true);
-		expect(isPrivateSqlitePath("file:x.db?mode=memory&cache=shared")).toBe(
-			true,
-		);
-		expect(isPrivateSqlitePath("/var/db/clankermux.db")).toBe(false);
-		expect(isPrivateSqlitePath("relative.db")).toBe(false);
+describe("isInMemoryDbPath", () => {
+	it("matches only what bun:sqlite opens as a private in-memory database", () => {
+		expect(isInMemoryDbPath(":memory:")).toBe(true);
+		expect(isInMemoryDbPath("")).toBe(true);
+		// Opened without SQLITE_OPEN_URI: these are literal disk filenames.
+		expect(isInMemoryDbPath("file::memory:")).toBe(false);
+		expect(isInMemoryDbPath("file:x.db?mode=memory")).toBe(false);
+		expect(isInMemoryDbPath("/var/db/clankermux.db")).toBe(false);
 	});
+});
+
+describe("runIntegrityCheckInChild: lifecycle", () => {
+	it("watches the WAL of a symlink's target", async () => {
+		const { path, writer } = walDbWithWriter();
+		writer.exec("INSERT INTO t (v) VALUES (zeroblob(65536))");
+		const link = `${path}.link`;
+		symlinkSync(path, link);
+
+		const result = await runIntegrityCheckInChild(link, {
+			kind: "full",
+			capMs: 10_000,
+			walLimitBytes: 32 * 1024,
+			testOverrides: { scriptPath: fixture("hold") },
+		});
+
+		expect(result).toMatchObject({
+			ok: false,
+			verdict: "wal-pressure",
+			spawned: false,
+		});
+	});
+
+	it("kills a running child on shutdown, releasing its snapshot", async () => {
+		const { path, writer } = walDbWithWriter();
+		const run = runIntegrityCheckInChild(path, {
+			kind: "full",
+			capMs: 30_000,
+			testOverrides: { scriptPath: fixture("hold") },
+		});
+		await waitForFile(`${path}.ready`);
+		writer.exec("INSERT INTO t (v) VALUES (zeroblob(100))");
+
+		killActiveIntegrityChildren();
+		const result = await run;
+
+		expect(checkpoint(writer).busy).toBe(0);
+		expect(result).toMatchObject({ ok: false, exitSignal: "SIGKILL" });
+	}, 20_000);
+
+	it("gives up on a child that does not exit after SIGKILL", async () => {
+		const { path } = walDbWithWriter();
+		const run = runIntegrityCheckInChild(path, {
+			kind: "full",
+			capMs: 500,
+			testOverrides: {
+				scriptPath: fixture("hold"),
+				ignoreKill: true,
+				killGraceMs: 300,
+			},
+		});
+		await waitForFile(`${path}.ready`);
+
+		const result = await run;
+		killActiveIntegrityChildren();
+
+		expect(result).toMatchObject({ ok: false, verdict: "error" });
+		if (result.ok) return;
+		expect(result.error).toContain("did not exit");
+	}, 20_000);
 });
 
 describe("integrityCheckCapMs", () => {

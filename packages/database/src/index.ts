@@ -25,12 +25,12 @@ export type {
 export {
 	INTEGRITY_WAL_LIMIT_BYTES,
 	integrityCheckCapMs,
-	isPrivateSqlitePath,
+	killActiveIntegrityChildren,
 	runIntegrityCheckInChild,
 } from "./integrity-check-runner";
 export { MaintenanceGate } from "./maintenance-gate";
 export { ensureSchema, runMigrations } from "./migrations";
-export { resolveDbPath } from "./paths";
+export { isInMemoryDbPath, resolveDbPath } from "./paths";
 // Public encryption API — only init/status helpers are exported.
 // `encryptPayload`/`decryptPayload` are internal to the database package.
 export {
