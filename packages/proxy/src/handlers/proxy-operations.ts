@@ -117,6 +117,7 @@ import { excludeModelForRequest } from "../request-model-exclusions";
 import {
 	getAttemptTarget,
 	getResolvedRoute,
+	noteSerializedRequestBody,
 	RoutingPolicyError,
 	rejectModelSwitchFields,
 } from "../resolved-route";
@@ -1737,6 +1738,17 @@ export async function proxyWithAccount(
 		}
 
 		const providerRequest = new Request(targetUrl, requestInit);
+		// A translated body's bytes are this context serialized as it stands, so
+		// the parsed body can answer for them.
+		const serializedBody =
+			nativeBodyText === null &&
+			effectiveBodyBuffer &&
+			!effectiveBodyContext.isDirty &&
+			effectiveBodyContext.getBuffer() === effectiveBodyBuffer
+				? effectiveBodyContext.getParsedJson()
+				: null;
+		if (serializedBody)
+			noteSerializedRequestBody(providerRequest, serializedBody);
 		transferChatContext(requestMeta, providerRequest);
 		const attemptedDevinApiKey = account.api_key;
 		const attemptedDevinEndpoint = account.custom_endpoint ?? null;
@@ -1756,31 +1768,48 @@ export async function proxyWithAccount(
 			account.provider === "devin" &&
 			isDevinSubscriptionLapseFailure(transformedRequest);
 
-		// Pre-strip cache_control for (account, model) pairs known to reject it
-		// Binary transports may carry credentials in protobuf metadata. Never decode
-		// those bytes as loggable text; request recording retains canonical JSON.
-		const transformedBodyText = transformedRequest.headers
-			.get("content-type")
-			?.includes("application/json")
-			? await transformedRequest.clone().text()
-			: "";
-		let transformedBodyJson: Record<string, unknown> | null = null;
-		try {
-			transformedBodyJson = JSON.parse(transformedBodyText);
-		} catch {
-			// ignore
-		}
-
-		// ── Native Responses passthrough: capture the relay flag, strip the
-		// internal header ─────────────────────────────────────────────────────
+		// ── Native Responses passthrough: capture the relay flag ─────────────
 		// The TRANSFORMED request is authoritative for the native flag (the
 		// provider strips it in its parse-failure fallback, so reading it here —
 		// not the nativeBodyText decision above — can never mis-mark a fallback
-		// response as native). Capture it into a boolean for the response tag
-		// below, then DELETE the internal header so it never reaches the
-		// upstream Codex backend.
+		// response as native). Captured into a boolean for the response tag
+		// below; the internal header is deleted further down so it never reaches
+		// the upstream Codex backend.
 		const nativeUpstreamAttempt =
 			transformedRequest.headers.get(NATIVE_RESPONSES_REQUEST_HEADER) === "1";
+
+		// Pre-strip cache_control for (account, model) pairs known to reject it
+		// Binary transports may carry credentials in protobuf metadata. Never decode
+		// those bytes as loggable text; request recording retains canonical JSON.
+		const jsonBody =
+			transformedRequest.headers
+				.get("content-type")
+				?.includes("application/json") ?? false;
+		// Sent as the provider was given it: read the body it was serialized
+		// from instead of parsing those bytes again. Shared with the attempt's
+		// body context, so never edited in place.
+		const untransformedBody =
+			jsonBody &&
+			!nativeUpstreamAttempt &&
+			transformedRequest === providerRequest
+				? serializedBody
+				: null;
+		const transformedBodyText =
+			jsonBody && !untransformedBody
+				? await transformedRequest.clone().text()
+				: "";
+		let transformedBodyJson = untransformedBody as Record<
+			string,
+			unknown
+		> | null;
+		if (!untransformedBody) {
+			try {
+				transformedBodyJson = JSON.parse(transformedBodyText);
+			} catch {
+				// ignore
+			}
+		}
+
 		if (nativeUpstreamAttempt) {
 			const outboundHeaders = new Headers(transformedRequest.headers);
 			outboundHeaders.delete(NATIVE_RESPONSES_REQUEST_HEADER);
@@ -1811,6 +1840,8 @@ export async function proxyWithAccount(
 			) &&
 			transformedBodyJson
 		) {
+			if (untransformedBody)
+				transformedBodyJson = structuredClone(transformedBodyJson);
 			stripCacheControlFromOpenAIRequest(
 				transformedBodyJson as unknown as Parameters<
 					typeof stripCacheControlFromOpenAIRequest

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
 	type Account,
 	type ChatField,
@@ -11,6 +11,7 @@ import {
 	enforceOutgoingModel,
 	getAttemptTarget,
 	installResolvedRoute,
+	noteSerializedRequestBody,
 } from "../resolved-route";
 
 const account = (id: string, provider: string) =>
@@ -130,6 +131,72 @@ describe("resolved route authority", () => {
 					"gpt-6-astra",
 				),
 			).rejects.toThrow();
+	});
+});
+
+describe("enforceOutgoingModel on a body noted as the request's serialization", () => {
+	const request = (body: unknown) =>
+		new Request("https://example.test/v1/messages", {
+			method: "POST",
+			body: JSON.stringify(body),
+		});
+
+	it("checks the noted body without cloning or parsing the bytes", async () => {
+		const body = { model: "gpt-6-astra", messages: [] };
+		const sent = request(body);
+		noteSerializedRequestBody(sent, body);
+		const clone = spyOn(Request.prototype, "clone");
+		const parse = spyOn(JSON, "parse");
+		try {
+			expect(await enforceOutgoingModel(sent, "gpt-6-astra")).toBe(
+				"gpt-6-astra",
+			);
+			expect(clone).not.toHaveBeenCalled();
+			expect(parse).not.toHaveBeenCalled();
+		} finally {
+			clone.mockRestore();
+			parse.mockRestore();
+		}
+		expect(sent.bodyUsed).toBe(false);
+	});
+
+	it("rejects a noted body whose model or switch fields fail the check", async () => {
+		for (const body of [
+			{ model: "other" },
+			{ model: "gpt-6-astra", fallbacks: ["other"] },
+			{ model: "gpt-6-astra", extra_body: { model: "other" } },
+		]) {
+			const sent = request(body);
+			noteSerializedRequestBody(sent, body);
+			await expect(enforceOutgoingModel(sent, "gpt-6-astra")).rejects.toThrow();
+		}
+	});
+
+	it("keeps the facts the bytes were serialized from, not later edits", async () => {
+		const body: Record<string, unknown> = { model: "gpt-6-astra" };
+		const sent = request(body);
+		noteSerializedRequestBody(sent, body);
+		body.model = "other";
+		body.route = "fallback";
+		expect(await enforceOutgoingModel(sent, "gpt-6-astra")).toBe("gpt-6-astra");
+	});
+
+	it("checks the bytes of a clone or a rebuilt request, which carry no note", async () => {
+		// The note deliberately disagrees with the bytes, so only a byte check
+		// rejects.
+		const sent = request({ model: "other" });
+		noteSerializedRequestBody(sent, { model: "gpt-6-astra" });
+		await expect(
+			enforceOutgoingModel(sent.clone(), "gpt-6-astra"),
+		).rejects.toThrow();
+		const rebuilt = new Request(sent.url, {
+			method: sent.method,
+			headers: sent.headers,
+			body: await sent.clone().text(),
+		});
+		await expect(
+			enforceOutgoingModel(rebuilt, "gpt-6-astra"),
+		).rejects.toThrow();
 	});
 });
 
