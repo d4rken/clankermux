@@ -1019,6 +1019,28 @@ describe("measureBodyForEstimate (semantic-position payload stripping)", () => {
 
 	test("a stringify failure still propagates", () => {
 		expect(() => measureBodyForEstimate({ messages: [], extra: 1n })).toThrow();
+		// The same through the stripped copy, which only a payload causes.
+		expect(() =>
+			measureBodyForEstimate({
+				extra: 1n,
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: {
+									type: "base64",
+									media_type: "image/png",
+									data: "QQ==",
+								},
+								extra: 2n,
+							},
+						],
+					},
+				],
+			}),
+		).toThrow();
 	});
 });
 

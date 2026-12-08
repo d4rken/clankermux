@@ -290,7 +290,10 @@ describe("outgoing body on the attempt path", () => {
 		// identity and the body context stays clean.
 		const from = new TextEncoder().encode(MODEL);
 		const to = new TextEncoder().encode("claude-sonnet-4-6");
+		// One-shot: the hook removes itself, so only what ran on this attempt's
+		// buffer can decide whether the note is trusted.
 		provider.prepareRequest = (_req, buffer) => {
+			delete provider.prepareRequest;
 			if (!buffer) return;
 			const bytes = new Uint8Array(buffer);
 			outer: for (let i = 0; i <= bytes.length - from.length; i++) {

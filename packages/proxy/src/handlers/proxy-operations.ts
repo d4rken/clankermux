@@ -1669,7 +1669,9 @@ export async function proxyWithAccount(
 			: await getValidAccessToken(account, ctx);
 
 		// Pre-process request if provider supports it (e.g., to extract model for URL)
+		let bodyBufferExposed = false;
 		if (provider.prepareRequest) {
+			bodyBufferExposed = true;
 			provider.prepareRequest(req, effectiveBodyBuffer, account);
 		}
 
@@ -1749,10 +1751,10 @@ export async function proxyWithAccount(
 		const providerRequest = new Request(targetUrl, requestInit);
 		// A translated body's bytes are this context serialized as it stands, so
 		// the parsed body can answer for them. Not after a prepareRequest hook:
-		// it gets the buffer itself and may have edited it in place.
+		// it got the buffer itself and may have edited it in place.
 		const serializedBody =
 			nativeBodyText === null &&
-			!provider.prepareRequest &&
+			!bodyBufferExposed &&
 			effectiveBodyBuffer &&
 			!effectiveBodyContext.isDirty &&
 			effectiveBodyContext.getBuffer() === effectiveBodyBuffer

@@ -379,7 +379,8 @@ function countImageBlocks(block: unknown): number {
  * touched.
  *
  * A body with no `messages` array is its plain stringify length with zero
- * tallies. Stringify throws propagate to the caller — no fail-open zero.
+ * tallies. Stringify throws propagate to the caller — no fail-open zero. The
+ * body is parsed JSON: a copied object drops a non-enumerable `toJSON`.
  */
 export function measureBodyForEstimate(
 	parsedBody: Record<string, unknown>,
