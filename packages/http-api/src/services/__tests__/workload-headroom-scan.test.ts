@@ -24,6 +24,7 @@ const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const ACCOUNTS = ["cold-1", "cold-2"];
+const RETENTION_CONFIG = { getPayloadRetentionMs: () => DAY_MS };
 
 function makeAccount(partial: Partial<Account>): Account {
 	return {
@@ -171,6 +172,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 				snapshots: [accountWide("cold-1"), accountWide("cold-2")],
 				scopedSnapshots: [scopedRow("cold-1"), scopedRow("cold-2")],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.filter((r) => r.dimensionKind === "family");
@@ -194,6 +196,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 				snapshots: [accountWide("cold-1"), accountWide("cold-2")],
 				scopedSnapshots: [scopedRow("cold-1")],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionKind === "family");
@@ -211,6 +214,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 				snapshots: [],
 				scopedSnapshots: [scopedRow("cold-1")],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionKind === "family");
@@ -236,6 +240,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 					scopedRow("cold-2", { sampledAt: BASE - MINUTE_MS, pct: 80 }),
 				],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionKind === "family");
@@ -287,6 +292,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 					makeAccount({ id: "cold-2", name: "Cold 2" }),
 				],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionKind === "family");
@@ -347,6 +353,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 					makeAccount({ id: "cold-2", name: "Cold 2" }),
 				],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionKind === "family");
@@ -375,6 +382,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 					}),
 				],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionId === "fable");
@@ -403,6 +411,7 @@ describe("computeWorkloadHeadroomScan from persisted rows only", () => {
 					}),
 				],
 			}),
+			RETENTION_CONFIG,
 		);
 
 		const family = scan.rows.find((r) => r.dimensionId === "fable");

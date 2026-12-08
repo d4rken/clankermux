@@ -144,6 +144,7 @@ function makeDbOps(
 const config = {
 	getUsageThrottlingFiveHourEnabled: () => false,
 	getUsageThrottlingWeeklyEnabled: () => false,
+	getPayloadRetentionMs: () => 24 * 60 * 60_000,
 } as unknown as Config;
 
 describe("accounts list provider overload state", () => {

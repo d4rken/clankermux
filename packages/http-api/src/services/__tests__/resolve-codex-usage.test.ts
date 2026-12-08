@@ -1,5 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import type { DatabaseOperations } from "@clankermux/database";
+import {
+	BunSqlAdapter,
+	type DatabaseOperations,
+	ensureSchema,
+	runMigrations,
+} from "@clankermux/database";
 import { usageCache } from "@clankermux/providers";
 import {
 	clearCodexPayloadScanMemo,
@@ -8,6 +14,8 @@ import {
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+/** Long enough that no fixture outside the retention tests nears the bound. */
+const RETENTION_MS = 30 * DAY_MS;
 
 /**
  * A stored `request_payloads` row, shaped the way the legacy recovery scan
@@ -59,6 +67,7 @@ function resolveFromPayloads(
 		null,
 		Date.now(),
 		{ seedCache: false },
+		RETENTION_MS,
 	);
 }
 
@@ -113,7 +122,7 @@ describe("getCachedOrPersistedCodexUsage — stored-payload recovery", () => {
 				const stored = await encryptPayload(body);
 				if (!stored.startsWith("enc:")) throw new Error("encryption premise failed");
 				const db = { query: async () => [{id:"row", timestamp:now}], get: async () => ({json:stored}) };
-				const result = await getCachedOrPersistedCodexUsage(db, String(compressed), "test", null, null, null, now, {seedCache:false});
+				const result = await getCachedOrPersistedCodexUsage(db, String(compressed), "test", null, null, null, now, {seedCache:false}, 86400000);
 				if (result.source !== "payload" || result.data?.seven_day?.utilization !== 37) throw new Error(JSON.stringify(result));
 			}
 		`,
@@ -293,6 +302,7 @@ describe("getCachedOrPersistedCodexUsage — remembered empty payload scans", ()
 			opts.persistedObservedAt ?? null,
 			opts.lastUsed ?? LAST_USED,
 			{ seedCache },
+			RETENTION_MS,
 		);
 	}
 
@@ -636,5 +646,119 @@ describe("getCachedOrPersistedCodexUsage — remembered empty payload scans", ()
 		expect(recovered.source).toBe("payload");
 		expect(weeklyUtilization(recovered.data)).toBe(77);
 		expect(fake.queries()).toBe(2);
+	});
+});
+
+describe("getCachedOrPersistedCodexUsage — payload scan bounded by retention", () => {
+	const RETENTION = 24 * HOUR_MS;
+	const MARGIN = 6 * HOUR_MS;
+	const ACCOUNT = "codex-retention";
+	let sqlite: Database;
+	let adapter: BunSqlAdapter;
+	let scans: Array<{ sql: string; params: unknown[] }>;
+	let now: number;
+	let seq = 0;
+
+	function insertRequest(timestampMs: number, accountId = ACCOUNT): string {
+		const id = `req-${++seq}`;
+		sqlite.run(
+			"INSERT INTO requests (id, timestamp, method, path, account_used) VALUES (?, ?, 'POST', '/v1/responses', ?)",
+			[id, timestampMs, accountId],
+		);
+		return id;
+	}
+
+	function insertPayload(requestId: string, timestampMs: number, pct: number) {
+		const row = payloadRow(weeklyHeaders(pct, now), 200, timestampMs);
+		sqlite.run(
+			"INSERT INTO request_payloads (id, json, timestamp) VALUES (?, ?, ?)",
+			[requestId, row.json, row.timestamp],
+		);
+	}
+
+	function resolve(accountId = ACCOUNT) {
+		return getCachedOrPersistedCodexUsage(
+			adapter as unknown as ReturnType<DatabaseOperations["getAdapter"]>,
+			accountId,
+			"codex-account",
+			null,
+			null,
+			null,
+			now,
+			{ seedCache: false },
+			RETENTION,
+		);
+	}
+
+	beforeEach(() => {
+		clearCodexPayloadScanMemo();
+		now = Date.now();
+		spyOn(Date, "now").mockReturnValue(now);
+		sqlite = new Database(":memory:");
+		ensureSchema(sqlite);
+		runMigrations(sqlite);
+		adapter = new BunSqlAdapter(sqlite);
+		scans = [];
+		const query = adapter.query.bind(adapter);
+		spyOn(adapter, "query").mockImplementation(((
+			sql: string,
+			params: unknown[] = [],
+		) => {
+			if (sql.includes("FROM request_payloads rp")) scans.push({ sql, params });
+			return query(sql, params);
+		}) as typeof adapter.query);
+	});
+
+	afterEach(() => {
+		clearCodexPayloadScanMemo();
+		(Date.now as unknown as { mockRestore(): void }).mockRestore();
+		sqlite.close();
+	});
+
+	it("bounds the scan of a payload-less account to the retention window", async () => {
+		// A disabled account: weeks of request rows and no retained payload.
+		for (let i = 0; i < 200; i++) insertRequest(now - 20 * DAY_MS - i * 60_000);
+
+		const result = await resolve();
+
+		expect(result.source).toBeNull();
+		expect(scans).toHaveLength(1);
+		const [scan] = scans;
+		expect(scan?.params).toEqual([ACCOUNT, now - RETENTION - MARGIN]);
+		const plan = sqlite
+			.query(`EXPLAIN QUERY PLAN ${scan?.sql}`)
+			.all(...((scan?.params ?? []) as [string, number]))
+			.map((row) => (row as { detail: string }).detail)
+			.join("\n");
+		expect(plan).toContain(
+			"SEARCH r USING INDEX idx_requests_account_timestamp (account_used=? AND timestamp>?)",
+		);
+	});
+
+	it("recovers a payload inside the retention window", async () => {
+		insertRequest(now - 30 * DAY_MS);
+		insertPayload(insertRequest(now - 2 * HOUR_MS), now - 2 * HOUR_MS, 41);
+
+		const result = await resolve();
+
+		expect(result.source).toBe("payload");
+		expect(weeklyUtilization(result.data)).toBe(41);
+	});
+
+	it("still recovers a payload past retention that the cleanup has not reached, within the margin", async () => {
+		const at = now - RETENTION - MARGIN + HOUR_MS;
+		insertPayload(insertRequest(at), at, 52);
+
+		expect(weeklyUtilization((await resolve()).data)).toBe(52);
+	});
+
+	it("ignores a payload whose request is older than retention plus the margin", async () => {
+		const at = now - RETENTION - MARGIN - HOUR_MS;
+		insertPayload(insertRequest(at), at, 63);
+
+		const result = await resolve();
+
+		expect(result.source).toBeNull();
+		expect(result.data).toBeNull();
 	});
 });

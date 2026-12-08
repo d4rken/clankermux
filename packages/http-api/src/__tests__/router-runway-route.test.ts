@@ -56,6 +56,7 @@ function makeContext(): APIContext {
 	const config = {
 		getUsageThrottlingFiveHourEnabled: () => false,
 		getUsageThrottlingWeeklyEnabled: () => false,
+		getPayloadRetentionMs: () => 24 * 60 * 60_000,
 	} as unknown as Config;
 
 	return { db: adapter, config, dbOps } as APIContext;

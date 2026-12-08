@@ -111,6 +111,7 @@ describe("account fast-mode toggle", () => {
 		const config = {
 			getUsageThrottlingFiveHourEnabled: () => false,
 			getUsageThrottlingWeeklyEnabled: () => false,
+			getPayloadRetentionMs: () => 24 * 60 * 60_000,
 		} as unknown as Config;
 		const list = (await (
 			await createAccountsListHandler(db, config)()

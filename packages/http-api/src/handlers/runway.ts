@@ -1,3 +1,4 @@
+import type { Config } from "@clankermux/config";
 import { worstKeyRunway } from "@clankermux/core";
 import type { DatabaseOperations } from "@clankermux/database";
 import { jsonResponse } from "@clankermux/http-common";
@@ -28,9 +29,10 @@ import { computeRunwayScan } from "../services/runway-scan";
  */
 export function createRunwayHandler(
 	dbOps: DatabaseOperations,
+	config: Pick<Config, "getPayloadRetentionMs">,
 ): () => Promise<Response> {
 	return async (): Promise<Response> => {
-		const scan = await computeRunwayScan(dbOps);
+		const scan = await computeRunwayScan(dbOps, config);
 		const worst = worstKeyRunway(scan.keys, scan.generatedAt);
 
 		const response: RunwayResponse = {

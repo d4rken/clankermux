@@ -217,7 +217,7 @@ export class APIRouter {
 			config,
 			getStrategy,
 		);
-		const runwayHandler = createRunwayHandler(dbOps);
+		const runwayHandler = createRunwayHandler(dbOps, config);
 		const pacingHandler = createPacingHandler(dbOps, config, getStrategy);
 		const accountAddHandler = createAccountAddHandler(dbOps, config);
 		const devinHandlers = createDevinAccountHandlers(dbOps);

@@ -1,3 +1,4 @@
+import type { Config } from "@clankermux/config";
 import {
 	computeApiKeyRunways,
 	computeWindowStartMs,
@@ -521,7 +522,7 @@ export interface RunwayScan {
  */
 export async function computeRunwayScan(
 	dbOps: DatabaseOperations,
-	_now: number = Date.now(),
+	config: Pick<Config, "getPayloadRetentionMs">,
 ): Promise<RunwayScan> {
 	const now = Date.now();
 	// The database rows, not the `/api/api-keys` response shape: a runway reads
@@ -604,6 +605,7 @@ export async function computeRunwayScan(
 					// write is withheld — the same tier still wins, under the same
 					// source and the same stamp, so both responses are unchanged.
 					{ seedCache: false },
+					config.getPayloadRetentionMs(),
 				);
 				codexUsageByAccount.set(account.id, {
 					// Only two sources can honestly stamp a reading: the cache entry's

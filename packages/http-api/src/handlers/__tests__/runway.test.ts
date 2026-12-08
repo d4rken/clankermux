@@ -198,7 +198,9 @@ const SEEDED_IDS = [
 ];
 
 async function runway(dbOps: DatabaseOperations): Promise<RunwayResponse> {
-	const response = await createRunwayHandler(dbOps)();
+	const response = await createRunwayHandler(dbOps, {
+		getPayloadRetentionMs: () => DAY_MS,
+	})();
 	expect(response.status).toBe(200);
 	return (await response.json()) as RunwayResponse;
 }

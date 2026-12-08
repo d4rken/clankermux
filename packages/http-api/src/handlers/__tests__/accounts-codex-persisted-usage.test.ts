@@ -160,6 +160,7 @@ function makeConfig(usageThrottling = false): Config {
 	return {
 		getUsageThrottlingFiveHourEnabled: () => usageThrottling,
 		getUsageThrottlingWeeklyEnabled: () => usageThrottling,
+		getPayloadRetentionMs: () => 24 * 60 * 60_000,
 	} as unknown as Config;
 }
 

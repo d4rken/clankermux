@@ -63,7 +63,7 @@ export class PublicRouter {
 		);
 		const workloadsHandler = createPublicWorkloadsHandler(
 			readSnapshot,
-			createPublicWeeklyReader(dbOps),
+			createPublicWeeklyReader(dbOps, config),
 		);
 		const streamHandler = createPublicStreamHandler();
 
