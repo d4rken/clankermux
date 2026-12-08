@@ -283,6 +283,36 @@ describe("outgoing body on the attempt path", () => {
 		}
 	});
 
+	it("checks the bytes when a prepareRequest hook could have edited them", async () => {
+		const provider = getProvider("anthropic");
+		if (!provider) throw new Error("anthropic provider is not registered");
+		// Rewrites the model in place, same length, so the buffer keeps its
+		// identity and the body context stays clean.
+		const from = new TextEncoder().encode(MODEL);
+		const to = new TextEncoder().encode("claude-sonnet-4-6");
+		provider.prepareRequest = (_req, buffer) => {
+			if (!buffer) return;
+			const bytes = new Uint8Array(buffer);
+			outer: for (let i = 0; i <= bytes.length - from.length; i++) {
+				for (let j = 0; j < from.length; j++)
+					if (bytes[i + j] !== from[j]) continue outer;
+				bytes.set(to, i);
+				return;
+			}
+		};
+		try {
+			upstreamFetch(() => answer());
+			const res = await send(makeContext([makeAnthropicAccount()]));
+			expect(res.status).toBe(403);
+			expect(await res.text()).toContain(
+				"Upstream transformation changed the authorized model",
+			);
+			expect(globalThis.fetch).not.toHaveBeenCalled();
+		} finally {
+			delete provider.prepareRequest;
+		}
+	});
+
 	it("checks the bytes of a request rebuilt to strip cache_control", async () => {
 		const rejector = makeAnthropicAccount({ name: "Rejector", priority: 1 });
 		// The first request teaches the proxy that this account refuses
