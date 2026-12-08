@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
 	codexAccountFitsRequest,
 	codexAccountFitsRequestUnmargined,
@@ -774,6 +774,89 @@ describe("measureContentBlock (binary-payload aware block measurement)", () => {
 			imagePayloadChars: 0,
 			documentPayloadChars: 0,
 		});
+	});
+
+	test("a payload's JSON escapes (MIME line breaks) are payload, not chars", () => {
+		const data = `${"QUJD".repeat(19)}\n${"REVG".repeat(19)}\r\n`;
+		const image = (payload: string) => ({
+			type: "tool_result",
+			content: [
+				{
+					type: "image",
+					source: { type: "base64", media_type: "image/png", data: payload },
+				},
+			],
+		});
+		const measured = measureContentBlock(image(data));
+		expect(measured.imagePayloadChars).toBe(data.length);
+		expect(measured.chars).toBe(jsonLen(image("")));
+	});
+
+	test("a tool_result nested in a tool_result is still recognised", () => {
+		const data = "E".repeat(20_000);
+		const block = {
+			type: "tool_result",
+			content: [
+				{
+					type: "tool_result",
+					content: [
+						{ type: "image", source: { type: "url", url: "https://x.test" } },
+						{
+							type: "document",
+							source: { type: "base64", media_type: "application/pdf", data },
+						},
+					],
+				},
+			],
+		};
+		const measured = measureContentBlock(block);
+		expect(measured).toEqual({
+			chars: jsonLen(block) - data.length,
+			imageCount: 1,
+			imagePayloadChars: 0,
+			documentPayloadChars: data.length,
+		});
+	});
+
+	test("an unserialisable block measures 0 chars, as before", () => {
+		const block = {
+			type: "image",
+			source: { type: "base64", media_type: "image/png", data: "QUJD" },
+			extra: 1n,
+		};
+		expect(measureContentBlock(block).chars).toBe(0);
+	});
+
+	// The ingest walk runs this on every block of every request. Bodies carrying
+	// dozens of screenshots reach 20+ MB, and serialising the payloads only to
+	// subtract their length again blocked the event loop for ~75 ms per request.
+	test("never serialises a base64 payload", () => {
+		const data = "F".repeat(100_000);
+		const image = {
+			type: "image",
+			source: { type: "base64", media_type: "image/png", data },
+		};
+		const document = {
+			type: "document",
+			source: { type: "base64", media_type: "application/pdf", data },
+		};
+		const blocks = [
+			image,
+			document,
+			{ type: "tool_result", content: [{ type: "text", text: "s" }, image] },
+		];
+		const stringify = spyOn(JSON, "stringify");
+		try {
+			for (const block of blocks) measureContentBlock(block);
+			const longest = Math.max(
+				...stringify.mock.results.map((r) =>
+					typeof r.value === "string" ? r.value.length : 0,
+				),
+			);
+			expect(longest).toBeLessThan(data.length);
+		} finally {
+			stringify.mockRestore();
+		}
 	});
 });
 

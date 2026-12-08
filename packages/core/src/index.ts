@@ -196,6 +196,7 @@ export {
 export { refusesMessagesServerTools } from "./messages-server-tools";
 export { isModelAliasId, validateModelAlias } from "./model-alias";
 export {
+	type Base64PayloadKind,
 	type BodyMeasurement,
 	type ContentBlockMeasurement,
 	codexAccountFitsRequest,
@@ -218,6 +219,7 @@ export {
 	measureContentBlock,
 	PROTECTED_FAMILY,
 	parseCustomEndpointData,
+	replaceBase64Payloads,
 	resolveModelContextWindow,
 	resolveModelMaxContextWindow,
 	SAFETY_MARGIN,

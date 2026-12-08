@@ -290,61 +290,78 @@ const EMPTY_MEASUREMENT: ContentBlockMeasurement = {
 export function measureContentBlock(block: unknown): ContentBlockMeasurement {
 	if (!isBlockRecord(block)) return EMPTY_MEASUREMENT;
 
-	const fullChars = safeJsonLength(block);
+	let imagePayloadChars = 0;
+	let documentPayloadChars = 0;
+	const stripped = replaceBase64Payloads(block, (data, kind) => {
+		if (kind === "image") imagePayloadChars += data.length;
+		else documentPayloadChars += data.length;
+		return "";
+	});
+	return {
+		chars: safeJsonLength(stripped),
+		imageCount: countImageBlocks(block),
+		imagePayloadChars,
+		documentPayloadChars,
+	};
+}
 
-	if (block.type === "image" && isBlockRecord(block.source)) {
-		const source = block.source;
-		if (source.type === "base64" && typeof source.data === "string") {
-			return {
-				chars: Math.max(0, fullChars - source.data.length),
-				imageCount: 1,
-				imagePayloadChars: source.data.length,
-				documentPayloadChars: 0,
-			};
-		}
-		if (source.type === "url") {
-			return {
-				chars: fullChars,
-				imageCount: 1,
-				imagePayloadChars: 0,
-				documentPayloadChars: 0,
-			};
-		}
-		return { ...EMPTY_MEASUREMENT, chars: fullChars };
-	}
+/** What kind of attachment a base64 payload belongs to. */
+export type Base64PayloadKind = "image" | "document";
 
-	if (block.type === "document" && isBlockRecord(block.source)) {
-		const source = block.source;
-		if (source.type === "base64" && typeof source.data === "string") {
-			return {
-				chars: Math.max(0, fullChars - source.data.length),
-				imageCount: 0,
-				imagePayloadChars: 0,
-				documentPayloadChars: source.data.length,
-			};
-		}
-		return { ...EMPTY_MEASUREMENT, chars: fullChars };
-	}
-
-	if (block.type === "tool_result" && Array.isArray(block.content)) {
-		let imageCount = 0;
-		let imagePayloadChars = 0;
-		let documentPayloadChars = 0;
-		for (const nested of block.content) {
-			const measured = measureContentBlock(nested);
-			imageCount += measured.imageCount;
-			imagePayloadChars += measured.imagePayloadChars;
-			documentPayloadChars += measured.documentPayloadChars;
-		}
+/**
+ * `block` with each recognised base64 attachment payload (the shapes
+ * {@link measureContentBlock} lists) swapped for `replace(data, kind)`.
+ * Copies only the objects on the path to a replaced payload and returns
+ * `block` itself when there is none, so the caller's body is never mutated.
+ *
+ *   {type:"image", source:{type:"base64", media_type:"image/png", data:"iVBO…"}}
+ *   with replace = () => ""  becomes
+ *   {type:"image", source:{type:"base64", media_type:"image/png", data:""}}
+ */
+export function replaceBase64Payloads(
+	block: unknown,
+	replace: (data: string, kind: Base64PayloadKind) => string,
+): unknown {
+	if (!isBlockRecord(block)) return block;
+	if (
+		(block.type === "image" || block.type === "document") &&
+		isBlockRecord(block.source) &&
+		block.source.type === "base64" &&
+		typeof block.source.data === "string"
+	) {
 		return {
-			chars: Math.max(0, fullChars - imagePayloadChars - documentPayloadChars),
-			imageCount,
-			imagePayloadChars,
-			documentPayloadChars,
+			...block,
+			source: { ...block.source, data: replace(block.source.data, block.type) },
 		};
 	}
+	if (block.type === "tool_result" && Array.isArray(block.content)) {
+		let changed = false;
+		const content = block.content.map((nested) => {
+			const replaced = replaceBase64Payloads(nested, replace);
+			if (replaced !== nested) changed = true;
+			return replaced;
+		});
+		return changed ? { ...block, content } : block;
+	}
+	return block;
+}
 
-	return { ...EMPTY_MEASUREMENT, chars: fullChars };
+/** Image blocks (base64 or url source), including those nested in tool results. */
+function countImageBlocks(block: unknown): number {
+	if (!isBlockRecord(block)) return 0;
+	if (block.type === "image" && isBlockRecord(block.source)) {
+		const source = block.source;
+		return (source.type === "base64" && typeof source.data === "string") ||
+			source.type === "url"
+			? 1
+			: 0;
+	}
+	if (block.type === "tool_result" && Array.isArray(block.content)) {
+		let count = 0;
+		for (const nested of block.content) count += countImageBlocks(nested);
+		return count;
+	}
+	return 0;
 }
 
 /**
