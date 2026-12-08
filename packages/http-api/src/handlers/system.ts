@@ -57,6 +57,8 @@ type SdkBridgeStatusFn = () => SdkBridgeStatus | null;
 export interface SystemStatusHandlerOptions {
 	getAsyncWriterHealth?: AsyncWriterHealthFn;
 	getIntegrityStatus?: IntegrityStatusFn;
+	/** Whether no full integrity check has verified the DB for too long. */
+	getIntegrityOverdue?: () => boolean;
 	getEventLoopLag?: EventLoopLagFn;
 	getPricingGaps?: PricingGapsFn;
 	getProviderOverload?: ProviderOverloadFn;
@@ -71,6 +73,7 @@ export function createSystemStatusHandler(
 	const {
 		getAsyncWriterHealth,
 		getIntegrityStatus,
+		getIntegrityOverdue,
 		getEventLoopLag,
 		getPricingGaps: getPricingGapsFn,
 		getProviderOverload,
@@ -88,9 +91,9 @@ export function createSystemStatusHandler(
 			const asyncWriterHealthy = getAsyncWriterHealth
 				? getAsyncWriterHealth().healthy
 				: true;
-			const integrityStatus = getIntegrityStatus
-				? getIntegrityStatus().status
-				: "unchecked";
+			const integrity = getIntegrityStatus?.() ?? null;
+			const integrityStatus = integrity?.status ?? "unchecked";
+			const lastFullCheckAt = integrity?.lastFullCheckAt ?? null;
 
 			const runtimeHealthy = asyncWriterHealthy;
 			// Deliberately NOT part of `runtimeHealthy`: a pricing gap degrades
@@ -111,6 +114,11 @@ export function createSystemStatusHandler(
 				runtime: {
 					asyncWriterHealthy,
 					integrityStatus,
+					integrityOverdue: getIntegrityOverdue?.() ?? false,
+					lastFullCheckAt:
+						lastFullCheckAt !== null
+							? new Date(lastFullCheckAt).toISOString()
+							: null,
 					pricingGaps,
 				},
 				// Falls back to the process-wide monitor accessor, which reports

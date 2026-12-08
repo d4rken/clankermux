@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 // ---------------------------------------------------------------------------
 
 import { tempDbTracker } from "@clankermux/test-support";
-import { DatabaseOperations } from "../database-operations";
+import { DatabaseOperations, isFullCheckOverdue } from "../database-operations";
 import { StrategyRepository } from "../repositories/strategy.repository";
 
 const tmpDb = tempDbTracker("test-integrity");
@@ -390,6 +390,241 @@ describe("DatabaseOperations full integrity outcome across restarts", () => {
 		const s = (await restart()).getIntegrityStatus();
 		expect(s.lastFullAttemptAt).toBeNull();
 		expect(s.status).toBe("unchecked");
+	});
+
+	it("keeps the last five completed durations and the last skip cause", async () => {
+		for (const minutes of [10, 11, 12, 13, 14, 15]) {
+			await first.recordIntegrityResult("full", "ok", null, {
+				durationMs: minutes * 60_000,
+			});
+		}
+		await first.recordIntegrityResult("full", "skipped", "stopped", {
+			durationMs: 99 * 60_000,
+			skipCause: "timeout",
+		});
+
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual(
+			[11, 12, 13, 14, 15].map((m) => m * 60_000),
+		);
+		expect(history.lastSkipCause).toBe("timeout");
+	});
+
+	it("keeps a timeout through later skips until a check completes", async () => {
+		await first.recordIntegrityResult("full", "skipped", "x", {
+			skipCause: "timeout",
+		});
+		await first.recordIntegrityResult("full", "skipped", "y", {
+			skipCause: "wal-pressure",
+		});
+		expect(first.getFullCheckHistory().lastSkipCause).toBe("timeout");
+		await first.recordIntegrityResult("full", "ok", null, {
+			durationMs: 60_000,
+		});
+		await first.recordIntegrityResult("full", "skipped", "z", {
+			skipCause: "wal-pressure",
+		});
+		expect(first.getFullCheckHistory().lastSkipCause).toBe("wal-pressure");
+	});
+
+	it("a completed check clears the last skip cause", async () => {
+		await first.recordIntegrityResult("full", "skipped", "x", {
+			skipCause: "wal-pressure",
+		});
+		await first.recordIntegrityResult("full", "ok", null, {
+			durationMs: 60_000,
+		});
+		expect((await restart()).getFullCheckHistory().lastSkipCause).toBeNull();
+	});
+
+	it("stamps firstObservedAt once and keeps it across restarts", async () => {
+		const before = Date.now();
+		await first.restoreFullIntegrityStatus();
+		const stamped = first.getFullCheckHistory().firstObservedAt;
+		expect(stamped).toBeGreaterThanOrEqual(before);
+
+		const reopened = await restart();
+		expect(reopened.getFullCheckHistory().firstObservedAt).toBe(stamped);
+	});
+
+	it("reads a row written before history fields existed", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 1_000,
+			result: "ok",
+			error: null,
+			attemptAt: 1_000,
+			skipReason: null,
+		});
+
+		const reopened = await restart();
+		expect(reopened.getIntegrityStatus().lastFullResult).toBe("ok");
+		const history = reopened.getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual([]);
+		expect(history.lastSkipCause).toBeNull();
+		// The old row's last attempt proves the database was seen by then.
+		expect(history.firstObservedAt).toBe(1_000);
+	});
+
+	it("starts the overdue clock now for a row with no attempt either", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: null,
+			result: null,
+			error: null,
+			attemptAt: null,
+			skipReason: null,
+		});
+		const before = Date.now();
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBeGreaterThanOrEqual(before);
+	});
+
+	it("drops a firstObservedAt no Date can hold", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 3_000,
+			result: "ok",
+			error: null,
+			attemptAt: 3_000,
+			skipReason: null,
+			firstObservedAt: 1e100,
+		});
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBe(3_000);
+		expect(() =>
+			new Date(history.firstObservedAt ?? 0).toISOString(),
+		).not.toThrow();
+	});
+
+	it("applies a full result recorded during the restore after the stored row", async () => {
+		await first.recordIntegrityResult("full", "corrupt", "row 7 missing");
+		await first.dispose();
+
+		const realGet = StrategyRepository.prototype.getStrategy;
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockImplementation(async function (
+			this: StrategyRepository,
+			...args: Parameters<StrategyRepository["getStrategy"]>
+		) {
+			await Bun.sleep(30);
+			return realGet.apply(this, args);
+		});
+		second = new DatabaseOperations(path);
+		const restore = second.restoreFullIntegrityStatus();
+		const skip = second.recordIntegrityResult("full", "skipped", "too big", {
+			skipCause: "size",
+		});
+		await Promise.all([restore, skip]);
+		get.mockRestore();
+
+		const s = second.getIntegrityStatus();
+		expect(s.status).toBe("corrupt");
+		expect(s.lastFullError).toBe("row 7 missing");
+		expect(s.lastFullSkipReason).toBe("too big");
+
+		await second.dispose();
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		expect(second.getIntegrityStatus().lastFullResult).toBe("corrupt");
+	});
+
+	it("ignores an unrepresentable legacy attemptAt when seeding the clock", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: null,
+			result: null,
+			error: null,
+			attemptAt: 1e100,
+			skipReason: null,
+		});
+		const before = Date.now();
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBeGreaterThanOrEqual(before);
+		expect(history.firstObservedAt).toBeLessThan(before + 60_000);
+	});
+
+	it("does not write a skip over a stored row it could not read", async () => {
+		await first.recordIntegrityResult("full", "corrupt", "row 7 missing");
+		await first.dispose();
+
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockRejectedValue(new Error("database is locked"));
+		second = new DatabaseOperations(path);
+		const restore = second.restoreFullIntegrityStatus();
+		const skip = second.recordIntegrityResult("full", "skipped", "too big", {
+			skipCause: "size",
+		});
+		await Promise.all([restore, skip]);
+		get.mockRestore();
+
+		await second.dispose();
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		expect(second.getIntegrityStatus().lastFullResult).toBe("corrupt");
+	});
+
+	it("writes nothing when the stored row cannot be read", async () => {
+		await first.dispose();
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockRejectedValue(new Error("database is locked"));
+		const set = spyOn(StrategyRepository.prototype, "set");
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		get.mockRestore();
+		expect(set).not.toHaveBeenCalled();
+		set.mockRestore();
+	});
+
+	it("ignores malformed history fields without losing the verdict", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 2_000,
+			result: "corrupt",
+			error: "bad page",
+			attemptAt: 2_000,
+			skipReason: null,
+			recentDurationsMs: ["soon", -1],
+			lastSkipCause: "gremlins",
+			firstObservedAt: "yesterday",
+		});
+
+		const reopened = await restart();
+		expect(reopened.getIntegrityStatus().status).toBe("corrupt");
+		const history = reopened.getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual([]);
+		expect(history.lastSkipCause).toBeNull();
+		expect(typeof history.firstObservedAt).toBe("number");
+	});
+});
+
+describe("isFullCheckOverdue", () => {
+	const HOUR = 60 * 60 * 1000;
+	const now = 1_000 * HOUR;
+
+	it("is overdue 48 h after the last verified full check", () => {
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: now - 47 * HOUR }, null, now),
+		).toBe(false);
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: now - 49 * HOUR }, null, now),
+		).toBe(true);
+	});
+
+	it("is overdue 48 h after first observation when nothing ever completed", () => {
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: null }, now - 49 * HOUR, now),
+		).toBe(true);
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: null }, now - 2 * HOUR, now),
+		).toBe(false);
+	});
+
+	it("is not overdue before anything was observed", () => {
+		expect(isFullCheckOverdue({ lastFullCheckAt: null }, null, now)).toBe(
+			false,
+		);
 	});
 });
 

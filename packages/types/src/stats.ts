@@ -4,7 +4,7 @@ import type { CostCoverage } from "./request-cost";
 
 /** Whether a given integrity probe is a fast page-structure check or the
  *  slower full check (page structure + index/table cross-checks + foreign
- *  keys). The full check needs to run in a worker on large DBs. */
+ *  keys). */
 export type IntegrityCheckKind = "quick" | "full";
 
 /**
@@ -28,8 +28,8 @@ export type IntegrityCheckKind = "quick" | "full";
  * but is never assigned; consumers should test `runningKind` for in-flight.
  *
  * Status semantics:
- *  - `unchecked`: no probe has produced a verified verdict yet (fresh boot,
- *    scheduler still in its initial-delay window).
+ *  - `unchecked`: no probe has produced a verified verdict yet (fresh
+ *    database before its first daily check).
  *  - `running`: legacy/never-emitted — see the in-flight note above.
  *  - `ok`: the last-known quick and/or full *verified* result is "ok".
  *  - `corrupt`: at least one of the last-known *verified* probes returned

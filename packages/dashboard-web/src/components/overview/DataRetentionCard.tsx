@@ -1,3 +1,4 @@
+import { HttpError } from "@clankermux/http-common";
 import { formatBytes } from "@clankermux/ui-common";
 import { AlertCircle } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -21,6 +22,16 @@ import {
 	CardTitle,
 } from "../ui/card";
 import { Switch } from "../ui/switch";
+
+/** What a failed "Clean up now" tells the operator. */
+export function cleanupErrorMessage(error: unknown): string {
+	if (error instanceof HttpError && error.status === 409) {
+		return error.message === "integrity check running"
+			? "An integrity check is running. Try again once it has finished."
+			: "A database cleanup is already running. Try again once it has finished.";
+	}
+	return "Timed out — on a large database this can take several minutes. Check server logs.";
+}
 
 export function DataRetentionCard() {
 	const { data, isLoading } = useRetention();
@@ -354,8 +365,7 @@ export function DataRetentionCard() {
 					{cleanupNow.isError && (
 						<p className="flex items-center gap-tight text-xs text-destructive-strong">
 							<AlertCircle className="h-3.5 w-3.5 shrink-0" />
-							Timed out — on a large database this can take several minutes.
-							Check server logs.
+							{cleanupErrorMessage(cleanupNow.error)}
 						</p>
 					)}
 					{cleanupNow.data && (

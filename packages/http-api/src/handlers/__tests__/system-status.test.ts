@@ -65,6 +65,36 @@ describe("system status handler — eventLoop", () => {
 	});
 });
 
+describe("system status handler — integrity", () => {
+	it("surfaces the overdue flag and the last verified full check", async () => {
+		const lastFullCheckAt = Date.UTC(2026, 11, 1, 5, 30);
+		const handler = createSystemStatusHandler(makeDbOps(), makeConfig(), {
+			getAsyncWriterHealth: () => ({ healthy: true }),
+			getIntegrityStatus: () =>
+				({
+					status: "skipped",
+					lastFullCheckAt,
+				}) as unknown as import("@clankermux/types").IntegrityStatus,
+			getIntegrityOverdue: () => true,
+		});
+
+		const body = (await (await handler()).json()) as SystemStatusResponse;
+
+		expect(body.runtime.integrityStatus).toBe("skipped");
+		expect(body.runtime.integrityOverdue).toBe(true);
+		expect(body.runtime.lastFullCheckAt).toBe(
+			new Date(lastFullCheckAt).toISOString(),
+		);
+	});
+
+	it("reports not overdue and no full check when nothing is wired", async () => {
+		const handler = createSystemStatusHandler(makeDbOps(), makeConfig());
+		const body = (await (await handler()).json()) as SystemStatusResponse;
+		expect(body.runtime.integrityOverdue).toBe(false);
+		expect(body.runtime.lastFullCheckAt).toBeNull();
+	});
+});
+
 describe("system status handler — pricing gaps", () => {
 	const gap: PricingGap = {
 		key: "9".repeat(64),

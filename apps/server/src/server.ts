@@ -30,7 +30,6 @@ import {
 	AsyncDbWriter,
 	DatabaseFactory,
 	initPayloadEncryption,
-	UNIFIED_CLAIM_OBSERVATION_RETENTION_MS,
 } from "@clankermux/database";
 import {
 	APIRouter,
@@ -158,6 +157,10 @@ import { ModelCatalogService } from "./model-catalog-service";
 import { handleModelsRoute } from "./models-route";
 import { QuotaDriftScheduler } from "./quota-drift-scheduler";
 import { type RequestRouterDeps, routeRequest } from "./request-router";
+import {
+	runHourlyRetentionMaintenance,
+	runStartupRetentionCleanup,
+} from "./retention-maintenance";
 import { SubscriptionPaymentRecorder } from "./subscription-payment-recorder";
 import {
 	startUsagePollingFor,
@@ -343,48 +346,7 @@ async function runStartupMaintenance(
 	dbOps: DatabaseOperations,
 ): Promise<void> {
 	const log = new Logger("StartupMaintenance");
-	try {
-		const payloadHours = config.getPayloadRetentionHours();
-		const requestDays = config.getRequestRetentionDays();
-		const snapshotDays = config.getUsageSnapshotRetentionDays();
-		const memorySnapshotDays = config.getMemorySnapshotRetentionDays();
-		const headerDays = config.getHeaderRetentionDays();
-		const payloadMaxMb = config.getPayloadMaxMb();
-		const {
-			removedRequests,
-			removedPayloads,
-			removedPayloadsBySize,
-			removedSnapshots,
-			removedMemorySnapshots,
-			removedUnifiedClaimObservations,
-			removedHeaders,
-		} = await dbOps.cleanupOldRequests(
-			config.getPayloadRetentionMs(),
-			requestDays * 24 * 60 * 60 * 1000,
-			snapshotDays * 24 * 60 * 60 * 1000,
-			memorySnapshotDays * 24 * 60 * 60 * 1000,
-			config.getPayloadMaxBytes(),
-			headerDays * 24 * 60 * 60 * 1000,
-		);
-		log.info(
-			`Startup cleanup removed ${removedRequests} requests, ${removedPayloads} payloads (${removedPayloadsBySize} of them over the byte budget), ${removedSnapshots} usage snapshots, ${removedMemorySnapshots} memory snapshots, ${removedHeaders} header sets, and ${removedUnifiedClaimObservations} claim observations (payload=${payloadHours}h/${payloadMaxMb > 0 ? `${payloadMaxMb}MB` : "no byte budget"}, requests=${requestDays}d, headers=${headerDays}d, snapshots=${snapshotDays}d, memory=${memorySnapshotDays}d, claims=${UNIFIED_CLAIM_OBSERVATION_RETENTION_MS / TIME_CONSTANTS.DAY}d fixed)`,
-		);
-		// Prune the cache-keepalive economics time-series (separate table, separate
-		// retention). Mirrors the memory/usage snapshot cutoff math above.
-		const keepaliveSnapshotDays =
-			config.getCacheKeepaliveSnapshotRetentionDays();
-		const removedKeepaliveSnapshots =
-			await dbOps.deleteCacheKeepaliveSnapshotsOlderThan(
-				Date.now() - keepaliveSnapshotDays * 24 * 60 * 60 * 1000,
-			);
-		if (removedKeepaliveSnapshots > 0) {
-			log.info(
-				`Startup cleanup removed ${removedKeepaliveSnapshots} cache keepalive snapshots (keepalive=${keepaliveSnapshotDays}d)`,
-			);
-		}
-	} catch (err) {
-		log.error(`Startup cleanup error: ${err}`);
-	}
+	await runStartupRetentionCleanup(dbOps, config, log);
 	try {
 		// Clean up expired OAuth sessions
 		const removedSessions = await dbOps.cleanupExpiredOAuthSessions();
@@ -797,11 +759,7 @@ export default async function startServer(options?: {
 		throw err;
 	}
 
-	// Start periodic integrity scheduler. The startup `PRAGMA integrity_check`
-	// is intentionally gone — on multi-GB databases it blocked startup for
-	// tens of seconds. The scheduler runs `quick_check` every few hours and
-	// a full `integrity_check` + `foreign_key_check` daily (in a worker), and
-	// surfaces results via /api/storage and the dashboard.
+	// Daily full integrity check at 06:30 Europe/Berlin; nothing runs at startup.
 	stopIntegritySchedulerJob = startIntegrityScheduler(dbOps);
 
 	const db = dbOps.getAdapter();
@@ -1082,90 +1040,13 @@ export default async function startServer(options?: {
 
 	stopRateLimitCleanupJob = unregisterRateLimitCleanup;
 
-	// Max free pages the hourly tick reclaims to the OS. Sized to outpace normal
-	// hourly deletes AND steadily drain a pre-existing freelist backlog (a large
-	// DB can carry hundreds of thousands of freed pages). The worker reclaims
-	// this in small batches that release the writer slot between each, so a high
-	// budget drains fast without lengthening any single contended stall, and it
-	// early-breaks once the freelist is empty — so on a caught-up DB the budget
-	// costs nothing beyond that hour's actual deletes. 40000 pages × 4 KiB ≈
-	// 160 MiB/hr. See incremental-vacuum-worker.ts for the batching rationale.
-	const INCREMENTAL_VACUUM_PAGES_PER_TICK = 40000;
-
-	// Set up periodic data retention cleanup every 1 hour
-	const dataRetentionCleanup = async () => {
-		const startTime = Date.now();
-		try {
-			const requestDays = config.getRequestRetentionDays();
-			const snapshotDays = config.getUsageSnapshotRetentionDays();
-			const memorySnapshotDays = config.getMemorySnapshotRetentionDays();
-			const headerDays = config.getHeaderRetentionDays();
-			const {
-				removedRequests,
-				removedPayloads,
-				removedPayloadsBySize,
-				removedSnapshots,
-				removedMemorySnapshots,
-				removedUnifiedClaimObservations,
-				removedHeaders,
-			} = await dbOps.cleanupOldRequests(
-				config.getPayloadRetentionMs(),
-				requestDays * TIME_CONSTANTS.DAY,
-				snapshotDays * TIME_CONSTANTS.DAY,
-				memorySnapshotDays * TIME_CONSTANTS.DAY,
-				config.getPayloadMaxBytes(),
-				headerDays * TIME_CONSTANTS.DAY,
-			);
-			// Prune the cache-keepalive economics time-series (separate table,
-			// separate retention). Mirrors the memory/usage snapshot cutoff math.
-			const keepaliveSnapshotDays =
-				config.getCacheKeepaliveSnapshotRetentionDays();
-			const removedKeepaliveSnapshots =
-				await dbOps.deleteCacheKeepaliveSnapshotsOlderThan(
-					Date.now() - keepaliveSnapshotDays * TIME_CONSTANTS.DAY,
-				);
-			if (
-				removedRequests > 0 ||
-				removedPayloads > 0 ||
-				removedSnapshots > 0 ||
-				removedMemorySnapshots > 0 ||
-				removedKeepaliveSnapshots > 0 ||
-				removedUnifiedClaimObservations > 0 ||
-				removedHeaders > 0
-			) {
-				log.info(
-					// Payload removals are split so the age rule and the byte budget
-					// are distinguishable in the journal — they delete for different
-					// reasons and only one of them is operator-tunable by size.
-					`Periodic cleanup: removed ${removedRequests} requests, ${removedPayloads} payloads (${removedPayloadsBySize} of them over the byte budget), ${removedSnapshots} usage snapshots, ${removedMemorySnapshots} memory snapshots, ${removedKeepaliveSnapshots} cache keepalive snapshots, ${removedUnifiedClaimObservations} claim observations, ${removedHeaders} header sets in ${Date.now() - startTime}ms`,
-				);
-				// Reclaim freed pages to the OS, off-thread via the incremental-
-				// vacuum worker, which batches the budget into slot-releasing
-				// chunks so main-thread writes (rate-limit updates, OAuth refresh,
-				// post-processor inserts) don't pile up on busy_timeout during a
-				// long reclaim — see INCREMENTAL_VACUUM_PAGES_PER_TICK above and
-				// the batching rationale in incremental-vacuum-worker.ts. Pre-fix
-				// this path passed 200000 and silently fell back to a full main-
-				// thread VACUUM when auto_vacuum=NONE — see incrementalVacuum() in
-				// packages/database/src/database-operations.ts.
-				dbOps
-					.incrementalVacuum(INCREMENTAL_VACUUM_PAGES_PER_TICK)
-					.catch((err) => {
-						log.error(`Incremental vacuum error: ${err}`);
-					});
-			}
-		} catch (err) {
-			log.error(`Periodic data retention cleanup error: ${err}`);
-		}
-	};
-
 	// Periodic data retention cleanup every 1 hour (reduced from 6 hours for more aggressive cleanup).
 	// runStartupMaintenance() (called above) handles the initial cleanup on boot,
-	// so we don't fire dataRetentionCleanup() immediately to avoid concurrent
+	// so we don't fire the hourly job immediately to avoid concurrent
 	// large deletes that can spike WAL size and wedge the service.
 	const unregisterDataCleanup = registerCleanup({
 		id: "data-retention-cleanup",
-		callback: dataRetentionCleanup,
+		callback: () => runHourlyRetentionMaintenance(dbOps, config, log),
 		minutes: 60, // every 1 hour
 		maxConcurrent: 1,
 		description: "Periodic data retention cleanup and incremental vacuum",

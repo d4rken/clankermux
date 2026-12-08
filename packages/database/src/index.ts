@@ -8,14 +8,29 @@ export { AsyncDbWriter } from "./async-writer";
 export type {
 	DatabaseConfig,
 	DatabaseRetryConfig,
+	FullCheckHistory,
 	RetentionStorageUsage,
 } from "./database-operations";
-export { UNIFIED_CLAIM_OBSERVATION_RETENTION_MS } from "./database-operations";
+export {
+	FULL_CHECK_OVERDUE_MS,
+	isFullCheckOverdue,
+	UNIFIED_CLAIM_OBSERVATION_RETENTION_MS,
+} from "./database-operations";
 export { DatabaseFactory } from "./factory";
-export type { IntegrityCheckKind } from "./integrity-check-runner";
-export { runIntegrityCheckInWorker } from "./integrity-check-runner";
+export type {
+	IntegrityCheckKind,
+	IntegrityRunResult,
+	IntegritySkipCause,
+} from "./integrity-check-runner";
+export {
+	INTEGRITY_WAL_LIMIT_BYTES,
+	integrityCheckCapMs,
+	killActiveIntegrityChildren,
+	runIntegrityCheckInChild,
+} from "./integrity-check-runner";
+export { MaintenanceGate } from "./maintenance-gate";
 export { ensureSchema, runMigrations } from "./migrations";
-export { resolveDbPath } from "./paths";
+export { isInMemoryDbPath, resolveDbPath } from "./paths";
 // Public encryption API — only init/status helpers are exported.
 // `encryptPayload`/`decryptPayload` are internal to the database package.
 export {

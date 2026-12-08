@@ -48,6 +48,28 @@ export function statusTextClass(
 	}
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Whole days since an ISO timestamp; null without one. */
+export function daysSince(iso: string | null, now = Date.now()): number | null {
+	if (!iso) return null;
+	const at = Date.parse(iso);
+	return Number.isNaN(at) ? null : Math.max(0, Math.floor((now - at) / DAY_MS));
+}
+
+/**
+ * "DB integrity not verified for 3 days", or "DB integrity never verified"
+ * when no full check has completed.
+ */
+export function integrityNotVerifiedText(
+	lastFullCheckAt: string | null,
+	now = Date.now(),
+): string {
+	const days = daysSince(lastFullCheckAt, now);
+	if (days === null) return "DB integrity never verified";
+	return `DB integrity not verified for ${days} day${days === 1 ? "" : "s"}`;
+}
+
 /**
  * Human-readable reason for a non-ok status, derived from the runtime + pool
  * signals. Returns a short "all good" line when healthy. The checks mirror the
@@ -101,6 +123,8 @@ export function statusSummary(data: SystemStatusResponse): {
 	}
 	if (runtime.integrityStatus === "corrupt") {
 		description += " · DB integrity check failed";
+	} else if (runtime.integrityOverdue) {
+		description += ` · ${integrityNotVerifiedText(runtime.lastFullCheckAt)}`;
 	} else if (runtime.integrityStatus === "skipped") {
 		// Amber, not red: the check couldn't complete (timeout / size-skip),
 		// which is not proven corruption — note it without the "failed" wording.

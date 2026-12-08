@@ -23,10 +23,14 @@ const REPO_ROOT = join(import.meta.dir, "../../..");
 describe("worker manifest completeness", () => {
 	it.each(
 		WORKER_SRC_DIRS,
-	)("has an entry for every *-worker.ts source in %s", (dir) => {
-		/** Worker sources on disk: `<name>-worker.ts`, excluding generated inline outputs. */
+	)("has an entry for every *-worker.ts and *-child.ts source in %s", (dir) => {
+		/** Embedded sources on disk, excluding generated inline outputs. */
 		const sourcesOnDisk = readdirSync(join(REPO_ROOT, dir))
-			.filter((f) => f.endsWith("-worker.ts") && !f.startsWith("inline-"))
+			.filter(
+				(f) =>
+					(f.endsWith("-worker.ts") || f.endsWith("-child.ts")) &&
+					!f.startsWith("inline-"),
+			)
 			.sort();
 		const inManifest = WORKERS.filter((w) => w.dir === dir)
 			.map((w) => w.source)

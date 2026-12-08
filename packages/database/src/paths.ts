@@ -18,3 +18,15 @@ export function resolveDbPath(): string {
 	// - .env file: CLANKERMUX_DB_PATH=/path/to/dev.db
 	return join(configDir, "clankermux.db");
 }
+
+/**
+ * bun:sqlite treats exactly `":memory:"` and `""` as a private in-memory
+ * database. Another process or worker opening either gets its own unrelated
+ * empty DB, so callers that hand the path elsewhere must stay in process.
+ * Exact matches only: DatabaseOperations opens without SQLITE_OPEN_URI, so
+ * URI-looking strings (`file::memory:`) are LITERAL disk filenames and must be
+ * treated like any other file.
+ */
+export function isInMemoryDbPath(path: string): boolean {
+	return path === "" || path === ":memory:";
+}

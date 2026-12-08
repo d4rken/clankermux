@@ -306,6 +306,7 @@ export class APIRouter {
 		const systemStatusHandler = createSystemStatusHandler(dbOps, config, {
 			getAsyncWriterHealth,
 			getIntegrityStatus,
+			getIntegrityOverdue: () => dbOps.isFullCheckOverdue(),
 			getEventLoopLag,
 			getProviderOverload,
 			getSdkBridgeStatus,

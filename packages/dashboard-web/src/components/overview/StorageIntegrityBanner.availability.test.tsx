@@ -31,6 +31,8 @@ function storageInfo(
 		last_full_result: "ok",
 		last_full_attempt_at: null,
 		last_full_skip_reason: null,
+		full_check_overdue: false,
+		first_observed_at: null,
 		orphan_pages: null,
 		last_retention_sweep_at: null,
 		null_account_rows_24h: 0,

@@ -9,7 +9,7 @@
  * which only `worker.onerror` ever reports. Unit tests run from the checkout,
  * where every one of those paths resolves, so they cannot see any of it. This
  * script exercises the binary itself: the dashboard assets, both handler
- * workers and one database worker, then the first-run setup-code claim over
+ * workers and the integrity-check child process, then the first-run setup-code claim over
  * HTTP and the `auth password --status|--clear` subcommand. Compiled `--set`
  * is not covered because it needs a TTY; its logic is unit-tested in
  * packages/http-api/src/cli/auth-password.test.ts, and the HTTP claim runs the
@@ -51,6 +51,8 @@ const QUOTA_DRIFT_TIMEOUT_MS = 150_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Grace between SIGTERM and SIGKILL. Doubles as the shutdown assertion. */
 const SIGTERM_GRACE_MS = 30_000;
+/** How long a quick integrity check of the empty smoke DB may take. */
+const INTEGRITY_CHECK_TIMEOUT_MS = 30_000;
 /** Ceiling for one `auth password` run; it exits on its own well before this. */
 const CLI_TIMEOUT_MS = 30_000;
 /** How long the announced setup code gets to show up in the server output. */
@@ -450,29 +452,68 @@ async function assertQuotaDrift(server: Server): Promise<void> {
 	log(`/api/analytics/quota-drift: pass completed, status "${status}"`);
 }
 
+type StorageIntegrity = {
+	integrity_running_kind: string | null;
+	last_quick_check_at: string | null;
+	last_quick_attempt_at: string | null;
+	last_quick_result: string | null;
+	last_quick_skip_reason: string | null;
+};
+
+async function readStorage(server: Server): Promise<StorageIntegrity | null> {
+	const res = await get(server, "/api/storage");
+	if (res?.status !== 200) return null;
+	return (await res.json()) as StorageIntegrity;
+}
+
+/**
+ * A quick check through the compiled binary's child-process launch
+ * (`BUN_BE_BUN` + script on stdin). It must produce a NEW verified quick
+ * result; an attempt that was skipped fails at once with its reason.
+ */
 async function assertIntegrityCheck(server: Server): Promise<void> {
+	const before = await readStorage(server);
+	if (!before) fail(server, "GET /api/storage: no usable answer");
+
 	const res = await get(server, "/api/storage/integrity/check", {
 		method: "POST",
-		body: "",
+		body: JSON.stringify({ kind: "quick" }),
 	});
-	if (res?.status !== 200) {
+	if (res?.status !== 202) {
 		fail(
 			server,
-			`POST /api/storage/integrity/check: expected 200, got ${res?.status ?? "no response"}`,
+			`POST /api/storage/integrity/check: expected 202, got ${res?.status ?? "no response"}`,
 		);
 	}
-	const body = (await res.json()) as {
-		kind?: string;
-		result?: string;
-		error?: string | null;
-	};
-	if (body.kind !== "quick" || body.result !== "ok" || body.error !== null) {
+
+	const after = await poll(
+		server,
+		INTEGRITY_CHECK_TIMEOUT_MS,
+		"a new quick integrity check result",
+		async () => {
+			const s = await readStorage(server);
+			if (!s || s.integrity_running_kind !== null) return null;
+			return s.last_quick_attempt_at !== before.last_quick_attempt_at
+				? s
+				: null;
+		},
+	);
+	if (after.last_quick_skip_reason !== null) {
 		fail(
 			server,
-			`POST /api/storage/integrity/check: expected a healthy quick check, got ${JSON.stringify(body)}`,
+			`quick integrity check was skipped: ${after.last_quick_skip_reason}`,
 		);
 	}
-	log("/api/storage/integrity/check: quick check ok, via a database worker");
+	if (
+		after.last_quick_result !== "ok" ||
+		after.last_quick_check_at !== after.last_quick_attempt_at
+	) {
+		fail(
+			server,
+			`expected a new verified quick check, got ${JSON.stringify(after)}`,
+		);
+	}
+	log("/api/storage/integrity/check: quick check ok, via the child process");
 }
 
 /**

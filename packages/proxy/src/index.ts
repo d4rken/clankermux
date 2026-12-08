@@ -176,8 +176,7 @@ export {
 	isIdentityBoundPath,
 } from "./identity-bound-paths";
 export {
-	runIntegrityCheckOnDemand,
-	startFullIntegrityCheckBackground,
+	startIntegrityCheckBackground,
 	startIntegrityScheduler,
 } from "./integrity-scheduler";
 export {

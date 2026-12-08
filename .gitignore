@@ -28,6 +28,7 @@ packages/database/src/inline-vacuum-worker.ts
 packages/database/src/inline-incremental-vacuum-worker.ts
 packages/database/src/inline-payload-write-worker.ts
 packages/database/src/inline-storage-usage-worker.ts
+packages/database/src/inline-integrity-check-child.ts
 packages/http-api/src/handlers/inline-analytics-worker.ts
 packages/http-api/src/handlers/inline-quota-drift-worker.ts
 CLAUDE.md
@@ -55,4 +56,6 @@ test_*.sh
 *.db-shm
 .gitnexus
 .worktrees/
+# Retired: replaced by inline-integrity-check-child.ts. Older checkouts still
+# hold a generated copy.
 packages/database/src/inline-integrity-check-worker.ts

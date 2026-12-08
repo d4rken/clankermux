@@ -12,7 +12,7 @@ import { Database } from "bun:sqlite";
  * gap in the process log with Caddy timing out every API request in the
  * window.
  *
- * Mirrors `integrity-check-worker.ts`: the worker opens its own handle with
+ * The worker opens its own handle with
  * `readonly: true` — WAL mode supports concurrent readers alongside the
  * main-thread writer — runs the scans, posts one combined result, posts a
  * second message acknowledging that the handle closed, and is terminated by

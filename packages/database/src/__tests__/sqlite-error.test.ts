@@ -113,7 +113,7 @@ describe("isTransientLockError", () => {
 /**
  * Tests for `isCorruptionError` — the classifier that decides whether a THROWN
  * SQLite error proves corruption (SQLITE_CORRUPT / SQLITE_NOTADB). The
- * integrity worker uses it to post `verdict:"corrupt"` for such throws instead
+ * integrity check uses it to report `verdict:"corrupt"` for such throws instead
  * of the generic `error` → `skipped`, which would mask real corruption.
  */
 describe("isCorruptionError", () => {

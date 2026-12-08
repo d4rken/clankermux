@@ -8,6 +8,22 @@ export function createCleanupHandler(
 	config: Config,
 ) {
 	return async (): Promise<Response> => {
+		const release = dbOps.maintenanceGate.tryAcquire("retention");
+		if (!release) {
+			const error =
+				dbOps.maintenanceGate.holder() === "integrity"
+					? "integrity check running"
+					: "database cleanup already running";
+			return jsonResponse({ error }, 409);
+		}
+		try {
+			return await cleanup();
+		} finally {
+			release();
+		}
+	};
+
+	async function cleanup(): Promise<Response> {
 		const DAY_MS = 24 * 60 * 60 * 1000;
 		const requestDays = config.getRequestRetentionDays();
 		const requestMs = requestDays * DAY_MS;
@@ -62,5 +78,5 @@ export function createCleanupHandler(
 			requestCutoffIso: new Date(now - requestMs).toISOString(),
 		};
 		return jsonResponse(payload);
-	};
+	}
 }

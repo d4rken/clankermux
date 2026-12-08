@@ -95,26 +95,23 @@ export interface StorageInfoResponse {
 	last_full_result: "ok" | "corrupt" | null;
 	last_full_attempt_at: string | null;
 	last_full_skip_reason: string | null;
+	/** No verified full check for 48 h, or none since first observed that long ago. */
+	full_check_overdue: boolean;
+	first_observed_at: string | null;
 	orphan_pages: number | null;
 	last_retention_sweep_at: string | null;
 	null_account_rows_24h: number;
 }
 
 /**
- * Response from `POST /api/storage/integrity/check`.
- *
- * `quick` runs synchronously, so the response carries the verdict inline.
- * `full` is fire-and-forget — server returns 202 with `queued: true` and
- * the result lands in `/api/storage` once the worker completes. The
- * dashboard's storage poll picks it up on its next tick.
+ * Response from `POST /api/storage/integrity/check`: 202 for either kind. The
+ * check runs in the background and its result lands in `/api/storage`, which
+ * the dashboard polls while `integrity_running_kind` is set.
  */
-export type IntegrityCheckResponse =
-	| {
-			kind: "quick";
-			result: "ok" | "corrupt" | "skipped";
-			error: string | null;
-	  }
-	| { kind: "full"; queued: true };
+export type IntegrityCheckResponse = {
+	kind: "quick" | "full";
+	queued: true;
+};
 
 // Token health response interfaces
 export interface TokenHealthResponse {
@@ -2780,7 +2777,7 @@ class API extends HttpClient {
 		try {
 			const response = await this.post<IntegrityCheckResponse>(url, { kind });
 			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
+			this.logger.debug(`← POST ${url} - 202 (${duration}ms)`);
 			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;

@@ -337,9 +337,9 @@ async function awaitCloseAck(
 /**
  * Spawn `storage-usage-worker` against a DB file and return the per-table
  * measurement plus how certain the runner is that the worker let go of the
- * file. Mirrors `runIntegrityCheckInWorker` (inline blob URL when the compiled
- * worker is embedded, file URL when running source-mode from a checkout),
- * including the timeout race: on timeout the worker is terminated and an
+ * file. Uses the inline blob URL when the compiled worker is embedded and the
+ * file URL when running source-mode from a checkout, and races a timeout: on
+ * timeout the worker is terminated and an
  * `ok: false` result is returned, which the caller reports as
  * `available: false` rather than blocking or throwing.
  */

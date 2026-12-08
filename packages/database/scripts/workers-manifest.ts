@@ -1,6 +1,7 @@
 /**
- * workers-manifest.ts — the single source of truth for the Worker sources that
- * `bun run build:db-workers` embeds into gitignored `inline-*.ts` files.
+ * workers-manifest.ts — the single source of truth for the Worker and
+ * child-process sources that `bun run build:db-workers` embeds into
+ * gitignored `inline-*.ts` files.
  *
  * The list is not database-only: each entry names the directory its source
  * lives in, so a worker in any package can take the embedded path. The build
@@ -48,10 +49,10 @@ export const WORKERS: Worker[] = [
 	},
 	{
 		dir: "packages/database/src",
-		source: "integrity-check-worker.ts",
-		inline: "inline-integrity-check-worker.ts",
-		bundle: "integrity-check-worker.js",
-		constName: "EMBEDDED_INTEGRITY_CHECK_WORKER_CODE",
+		source: "integrity-check-child.ts",
+		inline: "inline-integrity-check-child.ts",
+		bundle: "integrity-check-child.js",
+		constName: "EMBEDDED_INTEGRITY_CHECK_CHILD_CODE",
 	},
 	{
 		dir: "packages/database/src",

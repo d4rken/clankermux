@@ -1,415 +1,438 @@
 import { statSync } from "node:fs";
-import { TIME_CONSTANTS } from "@clankermux/core";
-import type { DatabaseOperations } from "@clankermux/database";
+import type {
+	DatabaseOperations,
+	IntegrityRunResult,
+	IntegritySkipCause,
+} from "@clankermux/database";
 import {
+	integrityCheckCapMs,
 	isCorruptionError,
-	runIntegrityCheckInWorker,
+	isInMemoryDbPath,
+	killActiveIntegrityChildren,
+	runIntegrityCheckInChild,
 } from "@clankermux/database";
 import { Logger } from "@clankermux/logger";
 
 /**
- * Periodic integrity scheduler. Two probes run on independent timers:
+ * Integrity checks: one full check (`integrity_check` + `foreign_key_check`)
+ * every day at 06:30 Europe/Berlin, plus on-demand quick or full checks from
+ * the dashboard. Startup arms the timer and runs nothing; a day the service is
+ * down at 06:30 is skipped, not caught up.
  *
- *  - **quick** (`PRAGMA quick_check`) every `DEFAULT_QUICK_INTERVAL_HOURS`
- *    (6h). Catches page-structure corruption and most freelist issues.
- *  - **full** (`PRAGMA integrity_check` + `PRAGMA foreign_key_check`) every
- *    `DEFAULT_FULL_INTERVAL_HOURS` (24h). Catches the silent-wrong-results
- *    class that `quick_check` misses (index/table cross-checks, UNIQUE/CHECK,
- *    foreign-key violations). Both intervals are overridable per call via the
- *    `overrides` argument.
- *
- * Both probes run in a dedicated `bun:sqlite` worker (see
- * `integrity-check-worker.ts`) when a SQLite path is available. `bun:sqlite`
- * is synchronous, so even `PRAGMA quick_check` on a multi-GB DB blocks the
- * JS event loop for tens of seconds (~30 s observed on a 7.6 GiB DB),
- * during which the proxy can't accept connections or flush in-flight
- * streaming responses — downstream sockets get reset and clients see
- * "socket connection was closed unexpectedly". When no SQLite file path is
- * resolvable (e.g. an in-memory DB), the probe falls back to a direct
- * `DatabaseOperations` call.
- *
- * Mutex: only one probe runs at a time. If a probe is in flight, the next
- * tick logs and skips rather than queueing — checks are idempotent reads,
- * so dropping a tick is harmless.
- *
- * Setting either interval override to `0` disables that probe; the
- * corresponding status field stays at its last value (or `null` if never run).
+ * Every check holds the integrity mutex (`markIntegrityCheckRunning`) and the
+ * database maintenance gate, so it never overlaps another check or the
+ * retention cleanup. It runs in a child process that is killed at its time
+ * limit or when the WAL grows too large (see `runIntegrityCheckInChild`).
  */
 
-const DEFAULT_QUICK_INTERVAL_HOURS = 6;
-const DEFAULT_FULL_INTERVAL_HOURS = 24;
-const QUICK_INITIAL_DELAY_MS = 30 * TIME_CONSTANTS.SECOND;
-/** Delay full check past startup spike of disk I/O (dashboard build, schema
- *  migrations, performance index creation) so it doesn't compound with
- *  startup latency. */
-const FULL_INITIAL_DELAY_MS = 30 * TIME_CONSTANTS.MINUTE;
+export const INTEGRITY_SCHEDULE_TIME_ZONE = "Europe/Berlin";
+const SCHEDULE_HOUR = 6;
+const SCHEDULE_MINUTE = 30;
+/** Longest a check waits for a running cleanup before giving up. */
+const GATE_WAIT_MS = 15 * 60 * 1000;
+/** Quick checks scan less than full ones; their history is not kept. */
+const QUICK_CHECK_CAP_MS = 30 * 60 * 1000;
+/** How soon a daily run that found another check running tries again. */
+const BLOCKED_RETRY_MS = 15 * 60 * 1000;
 
 /**
- * When the first full check of this process runs: a full interval after the
- * last attempt (verified or skipped) of any earlier process, and never before
- * the startup delay. With no attempt on record, just the startup delay.
+ * Defensive ceiling on the DB size an AUTOMATIC integrity check will scan.
+ * Above it the scheduled check records `skipped` and scans nothing; on-demand
+ * checks ignore it, because an operator asking for a scan has chosen to pay
+ * for it.
  */
-export function fullCheckInitialDelayMs(
-	lastFullAttemptAt: number | null,
-	now: number,
-	fullIntervalMs: number,
+const AUTOMATIC_CHECK_MAX_DB_BYTES = 64 * 1024 ** 3;
+
+export interface IntegrityCheckDeps {
+	runChild: typeof runIntegrityCheckInChild;
+	/** Size of the DB file, or null when it can't be read. */
+	dbFileBytes: (path: string) => number | null;
+	gateWaitMs: number;
+}
+
+const defaultDeps: IntegrityCheckDeps = {
+	runChild: runIntegrityCheckInChild,
+	dbFileBytes: (path) => {
+		try {
+			return statSync(path).size;
+		} catch {
+			return null;
+		}
+	},
+	gateWaitMs: GATE_WAIT_MS,
+};
+
+const berlinParts = new Intl.DateTimeFormat("en-US", {
+	timeZone: INTEGRITY_SCHEDULE_TIME_ZONE,
+	year: "numeric",
+	month: "numeric",
+	day: "numeric",
+	hour: "numeric",
+	minute: "numeric",
+	second: "numeric",
+	hourCycle: "h23",
+});
+
+function wallClock(ms: number): {
+	year: number;
+	month: number;
+	day: number;
+	hour: number;
+	minute: number;
+	second: number;
+} {
+	const parts: Record<string, number> = {};
+	for (const part of berlinParts.formatToParts(ms)) {
+		if (part.type !== "literal") parts[part.type] = Number(part.value);
+	}
+	return parts as ReturnType<typeof wallClock>;
+}
+
+/** Berlin's offset from UTC at instant `ms`, in ms (3_600_000 in winter). */
+function berlinOffsetMs(ms: number): number {
+	const p = wallClock(ms);
+	const asUtc = Date.UTC(
+		p.year,
+		p.month - 1,
+		p.day,
+		p.hour,
+		p.minute,
+		p.second,
+	);
+	return asUtc - Math.floor(ms / 1000) * 1000;
+}
+
+function berlinWallTimeToUtc(
+	year: number,
+	month: number,
+	day: number,
+	hour: number,
+	minute: number,
 ): number {
-	return Math.max(
-		FULL_INITIAL_DELAY_MS,
-		fullCheckRemainingMs(lastFullAttemptAt, now, fullIntervalMs),
+	const guess = Date.UTC(year, month - 1, day, hour, minute);
+	const first = guess - berlinOffsetMs(guess);
+	return guess - berlinOffsetMs(first);
+}
+
+/**
+ * The next 06:30 in Europe/Berlin strictly after `nowMs`, whatever the
+ * process time zone.
+ *
+ *   2026-12-08T03:00Z (04:00 CET)  → 2026-12-08T05:30Z
+ *   2026-12-08T05:30Z (06:30 CET)  → 2026-12-09T05:30Z
+ *   2027-03-27T12:00Z (CET)        → 2027-03-28T04:30Z (CEST from that night)
+ */
+export function nextBerlinRunAt(
+	nowMs: number,
+	hour = SCHEDULE_HOUR,
+	minute = SCHEDULE_MINUTE,
+): number {
+	const today = wallClock(nowMs);
+	const at = berlinWallTimeToUtc(
+		today.year,
+		today.month,
+		today.day,
+		hour,
+		minute,
+	);
+	if (at > nowMs) return at;
+	const tomorrow = new Date(
+		Date.UTC(today.year, today.month - 1, today.day + 1),
+	);
+	return berlinWallTimeToUtc(
+		tomorrow.getUTCFullYear(),
+		tomorrow.getUTCMonth() + 1,
+		tomorrow.getUTCDate(),
+		hour,
+		minute,
 	);
 }
 
-/** Time until a full check is due: a full interval after the last attempt. */
-export function fullCheckRemainingMs(
-	lastFullAttemptAt: number | null,
-	now: number,
-	fullIntervalMs: number,
-): number {
-	if (lastFullAttemptAt === null) return 0;
-	return Math.max(0, lastFullAttemptAt + fullIntervalMs - now);
+export interface IntegritySchedulerOptions {
+	now?: () => number;
+	setTimer?: (run: () => void, delayMs: number) => unknown;
+	clearTimer?: (timer: unknown) => void;
+	deps?: IntegrityCheckDeps;
+	logger?: Logger;
 }
 
 export function startIntegrityScheduler(
 	dbOps: DatabaseOperations,
-	overrides?: { quickIntervalHours?: number; fullIntervalHours?: number },
+	options: IntegritySchedulerOptions = {},
 ): () => void {
-	const logger = new Logger("IntegrityScheduler");
+	const logger = options.logger ?? new Logger("IntegrityScheduler");
+	const now = options.now ?? Date.now;
+	const setTimer =
+		options.setTimer ??
+		((run: () => void, delayMs: number) => setTimeout(run, delayMs));
+	const clearTimer =
+		options.clearTimer ??
+		((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+	const deps = options.deps ?? defaultDeps;
 
-	// An explicit `0` override disables the probe. Without this branch, a `0`
-	// would multiply to 0ms and pass the `!== null` guard, scheduling
-	// `setInterval(runQuick, 0)` — a tight loop hammering the DB every tick.
-	// `undefined` falls back to the default interval.
-	const resolveInterval = (
-		override: number | undefined,
-		defaultHours: number,
-	): number | null => {
-		const hours = override ?? defaultHours;
-		if (hours === 0) return null;
-		return hours * TIME_CONSTANTS.HOUR;
-	};
-
-	const quickInterval = resolveInterval(
-		overrides?.quickIntervalHours,
-		DEFAULT_QUICK_INTERVAL_HOURS,
-	);
-
-	const fullInterval = resolveInterval(
-		overrides?.fullIntervalHours,
-		DEFAULT_FULL_INTERVAL_HOURS,
-	);
-
-	if (quickInterval === null && fullInterval === null) {
-		logger.info("Integrity scheduler fully disabled");
-		return () => {};
-	}
-
-	const runQuick = () => runScheduledIntegrityCheck(dbOps, "quick", logger);
-	const runFull = () => runScheduledIntegrityCheck(dbOps, "full", logger);
-
-	const handles: ReturnType<typeof setTimeout>[] = [];
-	const intervals: ReturnType<typeof setInterval>[] = [];
-
-	// Timers discard the promise an async callback returns, and nothing installs
-	// a process-level unhandledRejection handler, so an escaping rejection ends
-	// the process. A failed integrity check must not do that.
-	const guard = (run: () => Promise<void>, kind: string) => () => {
-		void run().catch((error) => {
-			logger.error(`${kind} integrity check threw`, error);
-		});
-	};
-	const tickQuick = guard(runQuick, "Quick");
-	const tickFull = guard(runFull, "Full");
-
-	if (quickInterval !== null) {
-		handles.push(setTimeout(tickQuick, QUICK_INITIAL_DELAY_MS));
-		intervals.push(setInterval(tickQuick, quickInterval));
-	} else {
-		logger.info("Quick integrity check disabled (interval override = 0)");
-	}
+	// Independent of the timer: the dashboard needs the stored verdict and the
+	// overdue clock even on a day the check never fires.
+	void dbOps.restoreFullIntegrityStatus().catch((error) => {
+		logger.warn("Could not restore the stored full integrity check", error);
+	});
 
 	let stopped = false;
-	let fullTimer: ReturnType<typeof setTimeout> | undefined;
-	if (fullInterval !== null) {
-		// Each timer re-reads when the last full check ran: one that ran since
-		// the timer was armed (an on-demand check) moves the next one out
-		// instead of being repeated.
-		const armFull = (delay: number) => {
-			if (stopped) return;
-			fullTimer = setTimeout(() => {
-				const remaining = fullCheckRemainingMs(
-					dbOps.getIntegrityStatus().lastFullAttemptAt,
-					Date.now(),
-					fullInterval,
+	let timer: unknown;
+	let retryTimer: unknown;
+	// Until the day's check gets the mutex, retry every 15 min, but never into
+	// the next day's slot.
+	const runDaily = (nextSlotAt: number) => {
+		// A retry that fires late (host asleep, stalled loop) leaves the next
+		// slot to the next day's own timer.
+		if (stopped || now() >= nextSlotAt) return;
+		void runScheduledIntegrityCheck(dbOps, logger, deps)
+			.then((ran) => {
+				if (ran || stopped || now() + BLOCKED_RETRY_MS >= nextSlotAt) return;
+				logger.warn(
+					`Daily full integrity check deferred: another check is running; retrying in ${minutes(BLOCKED_RETRY_MS)} min`,
 				);
-				if (remaining > 0) return armFull(remaining);
-				tickFull();
-				armFull(fullInterval);
-			}, delay);
-		};
-		// The daily cadence spans restarts: first learn when the last full check
-		// ran, so a restart doesn't rescan the whole file every time.
-		void dbOps
-			.restoreFullIntegrityStatus()
-			.catch(() => {})
-			.then(() =>
-				armFull(
-					fullCheckInitialDelayMs(
-						dbOps.getIntegrityStatus().lastFullAttemptAt,
-						Date.now(),
-						fullInterval,
-					),
-				),
-			);
-	} else {
-		logger.info("Full integrity check disabled (interval override = 0)");
-	}
+				retryTimer = setTimer(() => runDaily(nextSlotAt), BLOCKED_RETRY_MS);
+			})
+			.catch((error) => {
+				logger.error("Full integrity check threw", error);
+			});
+	};
+	const arm = (afterMs: number) => {
+		if (stopped) return;
+		const at = nextBerlinRunAt(afterMs);
+		logger.info(`Next full integrity check at ${new Date(at).toISOString()}`);
+		timer = setTimer(
+			() => {
+				// Base the next slot on this one, so a timer that fires a little
+				// early can't pick the same 06:30 again.
+				const nextFrom = Math.max(now(), at) + 60_000;
+				arm(nextFrom);
+				runDaily(nextBerlinRunAt(nextFrom));
+			},
+			Math.max(0, at - now()),
+		);
+	};
+	arm(now());
 
 	return () => {
 		stopped = true;
-		clearTimeout(fullTimer);
-		for (const h of handles) clearTimeout(h);
-		for (const i of intervals) clearInterval(i);
+		if (timer !== undefined) clearTimer(timer);
+		if (retryTimer !== undefined) clearTimer(retryTimer);
+		killActiveIntegrityChildren();
 		logger.info("Integrity scheduler stopped");
 	};
 }
 
-/**
- * Defensive ceiling on the DB size an AUTOMATIC integrity check will scan.
- * Measured on the live 17 GiB database (2026-09-24): quick ~15 s/GiB (4m17s),
- * full ~31 s/GiB (8m44s). At 64 GiB that is a ~16 min quick scan and a ~33 min
- * full scan, each holding a WAL reader the whole time. Set it too low and the
- * surface pins permanently amber, because a skip never clears to ok on its own.
- *
- * It governs BOTH timer-driven kinds. `quick_check` is cheaper per page than
- * `integrity_check`, but it still walks every b-tree page and the freelist, so
- * it reads essentially the whole file — substituting it above the ceiling
- * would only change which whole-file scan runs on a timer. Above the ceiling
- * the scheduled probe records `skipped` (amber "couldn't complete", never a
- * green verdict) and scans nothing.
- *
- * On-demand checks ignore it entirely: an operator asking for a scan has
- * chosen to pay for it, and leaving no way to check a large database would be
- * worse than the scan.
- *
- * Deliberately a fixed inline constant — no env var (single-operator
- * deploy-from-source).
- */
-const AUTOMATIC_CHECK_MAX_DB_BYTES = 64 * 1024 ** 3;
+type CheckOutcome = {
+	result: "ok" | "corrupt" | "skipped";
+	error: string | null;
+};
+
+const minutes = (ms: number) => Math.round(ms / 60_000);
+const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
 
 /**
- * Map a worker/runner result to the `(result, detail)` pair
- * `recordIntegrityResult` expects:
- *  - `{ ok: true }` → `ok` (no detail).
- *  - `verdict: "error" | "timeout"` → `skipped` (the check could not complete;
- *    an operational failure is NOT proven corruption).
- *  - anything else non-ok → `corrupt`.
- *
- * The default is DELIBERATELY `corrupt`, not `skipped`. Only an explicit
- * operational failure (`error`/`timeout`) downgrades to amber. A non-ok result
- * with a missing or unrecognized `verdict` — e.g. a stale embedded worker still
- * on the old `{ ok: false, error }` protocol during the brief window before
- * `build:db-workers` regenerates it — must fail safe toward red rather than
- * silently masking real corruption. `verdict?` is intentionally optional so
- * such a legacy shape type-checks and hits the safe default. (Masking real
- * corruption as `skipped` is the dangerous false-negative direction.)
+ * Turn a child-run result into what `recordIntegrityResult` stores. Only an
+ * explicit operational verdict becomes `skipped`; anything else non-ok,
+ * including an unrecognised verdict, is recorded as corrupt.
  */
-function mapVerdict(
-	r:
-		| { ok: true }
-		| { ok: false; verdict?: "corrupt" | "error" | "timeout"; error: string },
-): { result: "ok" | "corrupt" | "skipped"; detail: string | null } {
-	if (r.ok) return { result: "ok", detail: null };
-	if (r.verdict === "error" || r.verdict === "timeout") {
-		return { result: "skipped", detail: r.error };
+function describeRun(
+	run: IntegrityRunResult,
+	capMs: number,
+	/** Full-check durations, or null for a quick check. */
+	recentDurationsMs: readonly number[] | null,
+): CheckOutcome & { skipCause?: IntegritySkipCause } {
+	if (run.ok) return { result: "ok", error: null };
+	switch (run.verdict) {
+		case "timeout": {
+			const limit = `Stopped at the ${minutes(capMs)} min time limit`;
+			if (recentDurationsMs === null) {
+				return { result: "skipped", skipCause: "timeout", error: `${limit}.` };
+			}
+			const recent =
+				recentDurationsMs.length > 0
+					? `recent checks took ${minutes(Math.min(...recentDurationsMs))}–${minutes(Math.max(...recentDurationsMs))} min`
+					: "no completed check on record yet";
+			return {
+				result: "skipped",
+				skipCause: "timeout",
+				error: `${limit}; ${recent}.`,
+			};
+		}
+		case "wal-pressure":
+			return {
+				result: "skipped",
+				skipCause: "wal-pressure",
+				error: run.spawned
+					? `Stopped after ${minutes(run.durationMs)} min: the write-ahead log reached ${mib(run.walBytes ?? 0)} MiB while the check held its snapshot.`
+					: `Did not start: the write-ahead log was already ${mib(run.walBytes ?? 0)} MiB.`,
+			};
+		case "error":
+			return {
+				result: "skipped",
+				skipCause: "error",
+				error: `Could not run: ${run.error}`,
+			};
+		default:
+			return { result: "corrupt", error: run.error };
 	}
-	return { result: "corrupt", detail: r.error };
 }
 
 /**
- * Run a check (`quick` or `full`) once the caller has already claimed the
- * mutex via `markIntegrityCheckRunning(kind)`. Routes through the
- * `integrity-check-worker` when a SQLite path is resolvable so the
- * (synchronous) `bun:sqlite` pragma doesn't freeze the proxy event loop;
- * falls back to `DatabaseOperations.run{Quick,Full}IntegrityCheck` when no
- * file path is resolvable (e.g. an in-memory DB — lightweight there, so
- * blocking is fine).
- *
- * Verdict handling: a real PRAGMA verdict maps to `ok`/`corrupt`; a worker
- * timeout / worker exception / defensive size-skip maps to `skipped`, which
- * preserves the last verified verdict rather than falsely flagging corruption.
- *
- * `trigger` decides whether {@link AUTOMATIC_CHECK_MAX_DB_BYTES} applies: a
- * timer-driven check is skipped above it, an operator-triggered one is not.
- *
- * Records the result and (implicitly) releases the mutex via
- * `recordIntegrityResult`.
+ * Run a check once the caller holds the integrity mutex, record the outcome
+ * (which releases the mutex) and return it.
  */
 async function runCheckLocked(
 	dbOps: DatabaseOperations,
 	kind: "quick" | "full",
 	trigger: "scheduled" | "on-demand",
-): Promise<{ result: "ok" | "corrupt" | "skipped"; error: string | null }> {
+	deps: IntegrityCheckDeps,
+): Promise<CheckOutcome> {
+	const record = async (
+		outcome: CheckOutcome,
+		meta?: { durationMs?: number; skipCause?: IntegritySkipCause },
+	): Promise<CheckOutcome> => {
+		await dbOps.recordIntegrityResult(
+			kind,
+			outcome.result,
+			outcome.error,
+			meta,
+		);
+		return outcome;
+	};
+
 	try {
 		const dbPath = dbOps.getResolvedDbPath();
-		if (!dbPath) {
-			// In-memory / unresolvable-path fallback: a direct pragma that
-			// RETURNS a non-"ok" answer is a real verdict (corrupt). A THROW is
-			// classified: a SQLITE_CORRUPT/SQLITE_NOTADB throw IS a corruption
-			// verdict (record `corrupt`); any other throw propagates to the
-			// outer catch → `skipped` (couldn't complete).
-			let out: string;
-			try {
-				out =
-					kind === "quick"
-						? await dbOps.runQuickIntegrityCheck()
-						: await dbOps.runFullIntegrityCheck();
-			} catch (err) {
-				if (isCorruptionError(err)) {
-					const detail = err instanceof Error ? err.message : String(err);
-					dbOps.recordIntegrityResult(kind, "corrupt", detail);
-					return { result: "corrupt", error: detail };
-				}
-				throw err;
-			}
-			const result = out === "ok" ? "ok" : "corrupt";
-			dbOps.recordIntegrityResult(
-				kind,
-				result,
-				result === "corrupt" ? out : null,
-			);
-			return { result, error: result === "corrupt" ? out : null };
+		if (!dbPath || isInMemoryDbPath(dbPath)) {
+			return await record(await runInProcess(dbOps, kind));
 		}
 
-		// Size ceiling, timer-driven checks only: on a pathologically large DB a
-		// scan could exceed the worker timeout, and both kinds read essentially
-		// the whole file. Record `skipped` while still holding the mutex we
-		// already claimed (do NOT re-claim) and scan nothing. A `statSync`
-		// failure just falls through to the normal worker path.
 		if (trigger === "scheduled") {
-			let dbBytes: number | null = null;
-			try {
-				dbBytes = statSync(dbPath).size;
-			} catch {
-				dbBytes = null;
-			}
+			const dbBytes = deps.dbFileBytes(dbPath);
 			if (dbBytes !== null && dbBytes > AUTOMATIC_CHECK_MAX_DB_BYTES) {
 				const gib = (dbBytes / 1024 ** 3).toFixed(1);
-				const ceilingGiB = (AUTOMATIC_CHECK_MAX_DB_BYTES / 1024 ** 3).toFixed(
-					0,
+				const ceiling = (AUTOMATIC_CHECK_MAX_DB_BYTES / 1024 ** 3).toFixed(0);
+				return await record(
+					{
+						result: "skipped",
+						error: `DB ${gib}GiB exceeds the automatic-check ceiling ${ceiling}GiB — trigger a check from the dashboard to scan anyway`,
+					},
+					{ skipCause: "size" },
 				);
-				const skipReason = `DB ${gib}GiB exceeds the automatic-check ceiling ${ceilingGiB}GiB — trigger a check from the dashboard to scan anyway`;
-				dbOps.recordIntegrityResult(kind, "skipped", skipReason);
-				return { result: "skipped", error: skipReason };
 			}
 		}
 
-		const workerResult = await runIntegrityCheckInWorker(dbPath, { kind });
-		const mapped = mapVerdict(workerResult);
-		dbOps.recordIntegrityResult(kind, mapped.result, mapped.detail);
-		return { result: mapped.result, error: mapped.detail };
+		const release = await dbOps.maintenanceGate.acquire("integrity", {
+			timeoutMs: deps.gateWaitMs,
+		});
+		if (!release) {
+			return await record(
+				{
+					result: "skipped",
+					error: `Did not start: database cleanup was still running after ${minutes(deps.gateWaitMs)} min.`,
+				},
+				{ skipCause: "cleanup-wait" },
+			);
+		}
+		try {
+			const history = dbOps.getFullCheckHistory();
+			const capMs =
+				kind === "quick" ? QUICK_CHECK_CAP_MS : integrityCheckCapMs(history);
+			const run = await deps.runChild(dbPath, { kind, capMs });
+			const outcome = describeRun(
+				run,
+				capMs,
+				kind === "quick" ? null : history.recentDurationsMs,
+			);
+			return await record(
+				{ result: outcome.result, error: outcome.error },
+				outcome.result === "skipped"
+					? { skipCause: outcome.skipCause }
+					: { durationMs: run.durationMs },
+			);
+		} finally {
+			release();
+		}
 	} catch (error) {
-		// A worker onerror / stat throw / unexpected exception is an
-		// operational failure — NOT proven corruption. Record it as skipped so
-		// the last verified verdict is preserved and the next tick retries.
-		const msg = String(error);
-		dbOps.recordIntegrityResult(kind, "skipped", msg);
-		return { result: "skipped", error: msg };
+		// An operational failure, not proven corruption.
+		return await record(
+			{
+				result: "skipped",
+				error: `Could not run: ${error instanceof Error ? error.message : String(error)}`,
+			},
+			{ skipCause: "error" },
+		);
 	}
 }
 
+/** For a database only this connection can see (`:memory:`). */
+async function runInProcess(
+	dbOps: DatabaseOperations,
+	kind: "quick" | "full",
+): Promise<CheckOutcome> {
+	let out: string;
+	try {
+		out =
+			kind === "quick"
+				? await dbOps.runQuickIntegrityCheck()
+				: await dbOps.runFullIntegrityCheck();
+	} catch (err) {
+		if (isCorruptionError(err)) {
+			return {
+				result: "corrupt",
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+		throw err;
+	}
+	return out === "ok"
+		? { result: "ok", error: null }
+		: { result: "corrupt", error: out };
+}
+
 /**
- * Run one TIMER-driven probe: claim the mutex, run the check, log the outcome.
- *
- * Separate entry point from {@link runIntegrityCheckOnDemand} because the two
- * triggers differ on {@link AUTOMATIC_CHECK_MAX_DB_BYTES}: this one is skipped
- * above the ceiling, an operator-triggered one is not.
+ * The daily timer's check: a full check that honours the size ceiling.
+ * Resolves false, having done nothing, when another check holds the mutex.
  */
 export async function runScheduledIntegrityCheck(
 	dbOps: DatabaseOperations,
-	kind: "quick" | "full",
 	logger: Logger = new Logger("IntegrityScheduler"),
-): Promise<void> {
-	const label = kind === "quick" ? "Quick" : "Full";
-	if (!dbOps.markIntegrityCheckRunning(kind)) {
-		logger.debug(`Skipping ${kind} check — another check is already running`);
-		return;
-	}
-	// A full check is rare and slow enough to be worth an info line; a quick
-	// one runs four times as often and stays at debug.
-	const announce = (message: string) => {
-		if (kind === "quick") logger.debug(message);
-		else logger.info(message);
-	};
-	announce(`Running ${kind} integrity check...`);
-	const { result, error } = await runCheckLocked(dbOps, kind, "scheduled");
+	deps: IntegrityCheckDeps = defaultDeps,
+): Promise<boolean> {
+	if (!dbOps.markIntegrityCheckRunning("full")) return false;
+	logger.info("Running full integrity check...");
+	const { result, error } = await runCheckLocked(
+		dbOps,
+		"full",
+		"scheduled",
+		deps,
+	);
 	if (result === "ok") {
-		announce(`${label} integrity check passed`);
+		logger.info("Full integrity check passed");
 	} else if (result === "skipped") {
-		logger.warn(
-			`${label} integrity check skipped: ${error}; will retry next tick`,
-		);
+		logger.warn(`Full integrity check skipped: ${error}`);
 	} else {
-		logger.error(`${label} integrity check FAILED: ${error}`);
+		logger.error(`Full integrity check FAILED: ${error}`);
 		logger.error(
-			"Database corruption detected. Check database integrity from the dashboard (Overview → Storage / Integrity) or review these server logs for details.",
+			"Database corruption detected. Check database integrity from the dashboard (System → Storage / Integrity) or review these server logs for details.",
 		);
 	}
+	return true;
 }
 
 /**
- * Trigger an on-demand integrity probe. Used by the
- * `POST /api/storage/integrity/check` endpoint. Returns
- * `{ ok: false, reason: "already-running" }` if the mutex is held.
- *
- * Both kinds are awaited end-to-end here. The full check can take up to
- * the worker timeout (10 min by default). For HTTP handlers that sit
- * behind a reverse proxy with a short read_timeout, use
- * {@link startFullIntegrityCheckBackground} for the full kind to return
- * 202 immediately.
+ * Claim the mutex and start a check without waiting for it, for the HTTP
+ * handler. `done` settles once the outcome is recorded.
  */
-export async function runIntegrityCheckOnDemand(
+export function startIntegrityCheckBackground(
 	dbOps: DatabaseOperations,
 	kind: "quick" | "full",
-): Promise<
-	| { ok: true; result: "ok" | "corrupt" | "skipped"; error: string | null }
-	| { ok: false; reason: "already-running" }
-> {
+	deps: IntegrityCheckDeps = defaultDeps,
+):
+	| { ok: true; done: Promise<CheckOutcome> }
+	| { ok: false; reason: "already-running" } {
 	if (!dbOps.markIntegrityCheckRunning(kind)) {
 		return { ok: false, reason: "already-running" };
 	}
-	const { result, error } = await runCheckLocked(dbOps, kind, "on-demand");
-	return { ok: true, result, error };
-}
-
-/**
- * Claim the mutex for a full integrity check and kick off the worker
- * **without awaiting**. Intended for HTTP handlers — returning 202
- * immediately means a reverse proxy (nginx, Caddy, ALB) with a short
- * `proxy_read_timeout` won't drop the connection before the worker
- * finishes, which would otherwise make the dashboard show a false-
- * negative "Could not trigger check" even though the check is in
- * progress and will land in `/api/storage` once the worker completes.
- *
- * Returns synchronously:
- *  - `{ok: true}` — mutex claimed, worker kicked off in background. The
- *    eventual result is visible via `/api/storage` and `/health` once
- *    `recordIntegrityResult` releases the mutex.
- *  - `{ok: false, reason: "already-running"}` — another probe is in
- *    flight; nothing was started.
- *
- * Errors inside the background coroutine are recorded as
- * `skipped` with the message (an operational failure is not proven
- * corruption) — same handling as the awaited path.
- */
-export function startFullIntegrityCheckBackground(
-	dbOps: DatabaseOperations,
-): { ok: true } | { ok: false; reason: "already-running" } {
-	if (!dbOps.markIntegrityCheckRunning("full")) {
-		return { ok: false, reason: "already-running" };
-	}
-	// Fire-and-forget. `runCheckLocked` catches its own errors and
-	// always calls `recordIntegrityResult` to release the mutex.
-	void runCheckLocked(dbOps, "full", "on-demand");
-	return { ok: true };
+	return { ok: true, done: runCheckLocked(dbOps, kind, "on-demand", deps) };
 }

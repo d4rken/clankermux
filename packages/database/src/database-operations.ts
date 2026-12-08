@@ -44,8 +44,10 @@ import { runOneShotBackfills } from "./backfills";
 import type { CleanupCounts } from "./incremental-vacuum-worker";
 import { EMBEDDED_INCREMENTAL_VACUUM_WORKER_CODE } from "./inline-incremental-vacuum-worker";
 import { EMBEDDED_VACUUM_WORKER_CODE } from "./inline-vacuum-worker";
+import type { IntegritySkipCause } from "./integrity-check-runner";
+import { MaintenanceGate } from "./maintenance-gate";
 import { runMigrations } from "./migrations";
-import { resolveDbPath } from "./paths";
+import { isInMemoryDbPath, resolveDbPath } from "./paths";
 import {
 	PayloadWriteClient,
 	type PayloadWriterFactory,
@@ -172,7 +174,7 @@ export interface DatabaseRetryConfig {
  * it only re-routes writer-slot collisions from the C layer to the JS layer.
  *
  * The separate `dbConfig.busyTimeoutMs` (default 10 000) is still passed to
- * WORKER connections (vacuum / integrity-check / dashboard workers), where
+ * WORKER connections (vacuum / dashboard workers), where
  * long C-level blocking is fine — workers have no event loop to protect.
  */
 export const MAIN_CONNECTION_BUSY_TIMEOUT_MS = 0;
@@ -201,12 +203,8 @@ export const STARTUP_BUSY_TIMEOUT_MS = 10_000;
  * handle: `journal_mode = WAL` needs a lock, and on a rollback-journal database
  * a concurrent writer blocks it.
  *
- * Note: `PRAGMA integrity_check` is NOT run here. The check is moved to a
- * background worker (see `packages/proxy/src/integrity-scheduler.ts`) so it
- * doesn't gate startup — on a multi-GB DB it can block the event loop for
- * tens of seconds. The scheduler runs `quick_check` every few hours and a
- * full `integrity_check` daily, surfacing corruption through `/api/storage`
- * and the dashboard "Storage Integrity" card.
+ * Note: `PRAGMA integrity_check` is NOT run here: on a multi-GB DB it would
+ * gate startup. See `packages/proxy/src/integrity-scheduler.ts`.
  */
 function configureSqlite(db: Database, config: DatabaseConfig): void {
 	try {
@@ -431,19 +429,6 @@ const RETENTION_USAGE_TABLES: ReadonlyArray<{
 ];
 
 /**
- * bun:sqlite treats exactly `":memory:"` and `""` as a private in-memory
- * database. Neither can be opened by the scan worker — it would get its own
- * unrelated empty DB and report confident zeros — so both route to the inline
- * scan path. Exact matches only: the constructor opens without SQLITE_OPEN_URI,
- * so URI-looking strings (`file::memory:`) are LITERAL disk filenames here and
- * must go through the worker like any other file, not get substring-matched
- * into the inline path where a real multi-GB file would block the loop again.
- */
-function isInMemoryDbPath(path: string): boolean {
-	return path === "" || path === ":memory:";
-}
-
-/**
  * Approximate per-data-type storage usage. `measuredAt` is epoch ms (the
  * http-api handler converts to ISO for the wire). See `StorageUsageResponse`
  * for the meaning of `approxBytes` (logical content bytes, not on-disk pages).
@@ -460,7 +445,40 @@ export interface RetentionStorageUsage {
 /** `strategies` row holding the last full integrity check's outcome. */
 const FULL_INTEGRITY_STRATEGY = "integrity:full";
 
-interface StoredFullIntegrity {
+/** How many completed full-check durations size the next check's time limit. */
+const FULL_CHECK_DURATIONS_KEPT = 5;
+
+/** A finite epoch-ms value that a Date can hold (toISOString won't throw). */
+function isValidDate(v: unknown): v is number {
+	return (
+		typeof v === "number" &&
+		Number.isFinite(v) &&
+		!Number.isNaN(new Date(v).getTime())
+	);
+}
+
+/** A full check older than this, or none this long after first boot, is overdue. */
+export const FULL_CHECK_OVERDUE_MS = 48 * 60 * 60 * 1000;
+
+const SKIP_CAUSES: readonly IntegritySkipCause[] = [
+	"timeout",
+	"wal-pressure",
+	"error",
+	"cleanup-wait",
+	"size",
+];
+
+/** What sizes and schedules the next full check, kept across restarts. */
+export interface FullCheckHistory {
+	/** Durations of the last completed (ok or corrupt) full checks, oldest first. */
+	recentDurationsMs: number[];
+	/** Why the last attempt was skipped; a timeout is kept until a check completes. */
+	lastSkipCause: IntegritySkipCause | null;
+	/** When this database was first seen by an integrity scheduler. */
+	firstObservedAt: number | null;
+}
+
+interface StoredFullIntegrity extends FullCheckHistory {
 	checkAt: number | null;
 	result: "ok" | "corrupt" | null;
 	error: string | null;
@@ -468,12 +486,17 @@ interface StoredFullIntegrity {
 	skipReason: string | null;
 }
 
-/** A stored row with any field of the wrong type is ignored whole. */
+/**
+ * A row whose verdict fields have the wrong type is ignored whole. The history
+ * fields are optional: a missing or malformed one reads as empty and leaves
+ * the verdict alone.
+ */
 function parseStoredFullIntegrity(
 	config: Record<string, unknown>,
 ): StoredFullIntegrity | null {
-	const time = (v: unknown) =>
-		v === null || (typeof v === "number" && Number.isFinite(v));
+	const isTime = (v: unknown): v is number =>
+		typeof v === "number" && Number.isFinite(v);
+	const time = (v: unknown) => v === null || isTime(v);
 	const text = (v: unknown) => v === null || typeof v === "string";
 	const { checkAt, result, error, attemptAt, skipReason } = config;
 	if (
@@ -485,13 +508,39 @@ function parseStoredFullIntegrity(
 	) {
 		return null;
 	}
+	const durations = config.recentDurationsMs;
+	const cause = config.lastSkipCause;
 	return {
 		checkAt: checkAt as number | null,
 		result: result as "ok" | "corrupt" | null,
 		error: error as string | null,
 		attemptAt: attemptAt as number | null,
 		skipReason: skipReason as string | null,
+		recentDurationsMs:
+			Array.isArray(durations) && durations.every((d) => isTime(d) && d > 0)
+				? (durations as number[]).slice(-FULL_CHECK_DURATIONS_KEPT)
+				: [],
+		lastSkipCause: SKIP_CAUSES.includes(cause as IntegritySkipCause)
+			? (cause as IntegritySkipCause)
+			: null,
+		firstObservedAt: isValidDate(config.firstObservedAt)
+			? config.firstObservedAt
+			: null,
 	};
+}
+
+/**
+ * True when no full check has verified the database for
+ * {@link FULL_CHECK_OVERDUE_MS}: the last one is older than that, or none has
+ * completed and the database was first observed longer ago than that.
+ */
+export function isFullCheckOverdue(
+	status: Pick<IntegrityStatus, "lastFullCheckAt">,
+	firstObservedAt: number | null,
+	nowMs: number,
+): boolean {
+	const since = status.lastFullCheckAt ?? firstObservedAt;
+	return since !== null && nowMs - since > FULL_CHECK_OVERDUE_MS;
 }
 
 /**
@@ -577,6 +626,17 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	};
 	/** Tail of the queued full-integrity writes; see persistFullIntegrity(). */
 	private fullIntegrityWrites: Promise<void> = Promise.resolve();
+	private fullCheckHistory: FullCheckHistory = {
+		recentDurationsMs: [],
+		lastSkipCause: null,
+		firstObservedAt: null,
+	};
+	/** The startup restore while it runs; full results wait for it. */
+	private fullRestoreInFlight: Promise<void> | null = null;
+	/** False after the stored row failed to load: its verdict is unknown. */
+	private fullRowLoaded = true;
+	/** One maintenance operation at a time: retention cleanup or an integrity check. */
+	readonly maintenanceGate = new MaintenanceGate();
 	/**
 	 * Cached per-data-type storage-usage measurement, with the epoch ms it was
 	 * computed. Reused for {@link RETENTION_STORAGE_USAGE_TTL_MS}; invalidated by
@@ -838,8 +898,8 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 * description combining the failing reports.
 	 *
 	 * NOTE: blocking. On a multi-GB DB this can take tens of seconds. Callers
-	 * on the proxy hot path must invoke this via the integrity-check worker
-	 * to avoid freezing the event loop.
+	 * on the proxy hot path must run the check through
+	 * `runIntegrityCheckInChild` to avoid freezing the event loop.
 	 */
 	async runFullIntegrityCheck(): Promise<string> {
 		// integrity_check can return multiple rows for long error reports.
@@ -873,9 +933,25 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		return { ...this.integrityStatus };
 	}
 
+	getFullCheckHistory(): FullCheckHistory {
+		return {
+			...this.fullCheckHistory,
+			recentDurationsMs: [...this.fullCheckHistory.recentDurationsMs],
+		};
+	}
+
+	/** See {@link isFullCheckOverdue}. */
+	isFullCheckOverdue(nowMs = Date.now()): boolean {
+		return isFullCheckOverdue(
+			this.integrityStatus,
+			this.fullCheckHistory.firstObservedAt,
+			nowMs,
+		);
+	}
+
 	/**
-	 * Path to the live SQLite file. Used by the integrity-check worker to open
-	 * its own read-only handle.
+	 * Path to the live SQLite file as configured (possibly relative). Used by
+	 * the integrity-check child to open its own read-only handle.
 	 */
 	getResolvedDbPath(): string {
 		return this.resolvedDbPath;
@@ -912,7 +988,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 * In-flight state is tracked ONLY via `runningKind`, deliberately decoupled
 	 * from the collapsed `status`. Overwriting `status` with `"running"` here
 	 * would make an existing `corrupt` verdict (and its cross-dashboard banner)
-	 * vanish for up to the full worker timeout every time a recheck starts —
+	 * vanish for the whole run every time a recheck starts —
 	 * exactly when the operator most needs to keep seeing it. The last verified
 	 * `status` therefore persists across a running recheck; consumers detect
 	 * "in flight" from `runningKind != null`. (`"running"` remains in the
@@ -956,8 +1032,17 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		kind: "quick" | "full",
 		result: "ok" | "corrupt" | "skipped",
 		detail?: string | null,
+		meta?: { durationMs?: number; skipCause?: IntegritySkipCause },
 	): Promise<void> {
+		// Applied before the stored row is read, a full result would make the
+		// restore skip that row and then overwrite it, verdict included.
+		if (kind === "full" && this.fullRestoreInFlight) {
+			return this.fullRestoreInFlight.then(() =>
+				this.recordIntegrityResult(kind, result, detail, meta),
+			);
+		}
 		const now = Date.now();
+		if (kind === "full") this.recordFullCheckHistory(result, now, meta);
 		const next: IntegrityStatus = {
 			...this.integrityStatus,
 			runningKind: null,
@@ -1007,7 +1092,37 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		}
 
 		this.integrityStatus = collapseIntegrityStatus(next);
-		return kind === "full" ? this.persistFullIntegrity() : Promise.resolve();
+		if (kind !== "full") return Promise.resolve();
+		// A skip carries no verdict, so writing it over a row that could not be
+		// read would replace the stored verdict (corrupt included) with null.
+		if (result === "skipped" && !this.fullRowLoaded) return Promise.resolve();
+		this.fullRowLoaded = true;
+		return this.persistFullIntegrity();
+	}
+
+	private recordFullCheckHistory(
+		result: "ok" | "corrupt" | "skipped",
+		now: number,
+		meta: { durationMs?: number; skipCause?: IntegritySkipCause } | undefined,
+	): void {
+		const history = this.fullCheckHistory;
+		history.firstObservedAt ??= now;
+		if (result === "skipped") {
+			// A timeout stays until a check completes, so a different skip in
+			// between can't drop the next cap back to one that already failed.
+			if (history.lastSkipCause !== "timeout") {
+				history.lastSkipCause = meta?.skipCause ?? "error";
+			}
+			return;
+		}
+		history.lastSkipCause = null;
+		const duration = meta?.durationMs;
+		if (duration !== undefined && Number.isFinite(duration) && duration > 0) {
+			history.recentDurationsMs = [
+				...history.recentDurationsMs,
+				duration,
+			].slice(-FULL_CHECK_DURATIONS_KEPT);
+		}
 	}
 
 	/**
@@ -1025,6 +1140,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 				error: s.lastFullError,
 				attemptAt: s.lastFullAttemptAt,
 				skipReason: s.lastFullSkipReason,
+				...this.getFullCheckHistory(),
 			};
 			try {
 				await this.strategy.set(FULL_INTEGRITY_STRATEGY, { ...stored });
@@ -1041,17 +1157,54 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	/**
 	 * Load the last full check's outcome stored by a previous process. Leaves
 	 * the in-memory status alone when a full check already ran in this one.
+	 * The first call on a database with no `firstObservedAt` stamps and stores
+	 * it.
 	 */
-	async restoreFullIntegrityStatus(): Promise<void> {
+	restoreFullIntegrityStatus(): Promise<void> {
+		if (this.fullRestoreInFlight) return this.fullRestoreInFlight;
+		const restore = this.loadFullIntegrityStatus().finally(() => {
+			this.fullRestoreInFlight = null;
+		});
+		this.fullRestoreInFlight = restore;
+		return restore;
+	}
+
+	private async loadFullIntegrityStatus(): Promise<void> {
 		let stored: StoredFullIntegrity | null = null;
+		let loaded = false;
 		try {
 			const row = await this.strategy.getStrategy(FULL_INTEGRITY_STRATEGY);
 			stored = row ? parseStoredFullIntegrity(row.config) : null;
+			loaded = true;
+			this.fullRowLoaded = true;
 		} catch (error) {
 			console.warn("Could not load the stored full integrity check:", error);
+			this.fullRowLoaded = false;
 		}
-		if (!stored || this.integrityStatus.lastFullAttemptAt !== null) return;
 
+		const history = this.fullCheckHistory;
+		const ranHere = this.integrityStatus.lastFullAttemptAt !== null;
+		if (stored && !ranHere) {
+			history.recentDurationsMs = stored.recentDurationsMs;
+			history.lastSkipCause = stored.lastSkipCause;
+		}
+		const stamp = stored?.firstObservedAt == null;
+		// A row from before firstObservedAt existed still proves an attempt.
+		const legacyAttempt =
+			stamp && isValidDate(stored?.attemptAt) ? stored?.attemptAt : null;
+		history.firstObservedAt =
+			stored?.firstObservedAt ??
+			legacyAttempt ??
+			history.firstObservedAt ??
+			Date.now();
+
+		if (stored && !ranHere) this.applyStoredFullIntegrity(stored);
+		// Only write once the stored row was read: a write after a failed read
+		// would replace a verdict this process never saw.
+		if (loaded && stamp) await this.persistFullIntegrity();
+	}
+
+	private applyStoredFullIntegrity(stored: StoredFullIntegrity): void {
 		const next: IntegrityStatus = {
 			...this.integrityStatus,
 			lastFullCheckAt: stored.checkAt,

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import type { PoolStatus, SystemStatusResponse } from "@clankermux/types";
-import { statusSummary } from "../system-status-utils";
+import {
+	integrityNotVerifiedText,
+	statusSummary,
+} from "../system-status-utils";
 
 const RECOVERS_AT = "2026-07-26T15:40:00.000Z";
+const DAY = 24 * 60 * 60 * 1000;
 
 function makeStatus(
 	status: SystemStatusResponse["status"],
@@ -23,6 +27,8 @@ function makeStatus(
 		runtime: {
 			asyncWriterHealthy: true,
 			integrityStatus: "ok",
+			integrityOverdue: false,
+			lastFullCheckAt: null,
 			pricingGaps: [],
 		},
 		eventLoop: {
@@ -89,5 +95,54 @@ describe("statusSummary — degraded wording is quota-aware", () => {
 		expect(
 			statusSummary(makeStatus("unhealthy", { configured: 0 })).description,
 		).toBe("No accounts configured");
+	});
+});
+
+describe("statusSummary — integrity", () => {
+	const unhealthy = (runtime: Partial<SystemStatusResponse["runtime"]>) => {
+		const status = makeStatus("unhealthy", { configured: 0 });
+		return { ...status, runtime: { ...status.runtime, ...runtime } };
+	};
+
+	it("names how long the database has gone unverified when overdue", () => {
+		const lastFullCheckAt = new Date(Date.now() - 3.5 * DAY).toISOString();
+		expect(
+			statusSummary(
+				unhealthy({
+					integrityStatus: "skipped",
+					integrityOverdue: true,
+					lastFullCheckAt,
+				}),
+			).description,
+		).toBe("No accounts configured · DB integrity not verified for 3 days");
+	});
+
+	it("says never verified when no full check ever completed", () => {
+		expect(
+			statusSummary(
+				unhealthy({ integrityOverdue: true, lastFullCheckAt: null }),
+			).description,
+		).toBe("No accounts configured · DB integrity never verified");
+	});
+
+	it("keeps the skipped wording while not overdue", () => {
+		expect(
+			statusSummary(unhealthy({ integrityStatus: "skipped" })).description,
+		).toBe("No accounts configured · DB integrity check skipped");
+	});
+});
+
+describe("integrityNotVerifiedText", () => {
+	const now = Date.parse("2026-12-08T12:00:00Z");
+	it("counts whole days", () => {
+		expect(integrityNotVerifiedText("2026-12-07T11:00:00Z", now)).toBe(
+			"DB integrity not verified for 1 day",
+		);
+		expect(integrityNotVerifiedText("2026-12-05T13:00:00Z", now)).toBe(
+			"DB integrity not verified for 2 days",
+		);
+		expect(integrityNotVerifiedText(null, now)).toBe(
+			"DB integrity never verified",
+		);
 	});
 });

@@ -10,7 +10,12 @@ import type {
 	DatabaseOperations,
 	RetentionStorageUsage,
 } from "@clankermux/database";
-import { createStorageHandler, createStorageUsageHandler } from "../storage";
+import { DatabaseOperations as RealDatabaseOperations } from "@clankermux/database";
+import {
+	createIntegrityCheckHandler,
+	createStorageHandler,
+	createStorageUsageHandler,
+} from "../storage";
 
 // ---------------------------------------------------------------------------
 // Stubs
@@ -42,6 +47,10 @@ type StorageMetrics = {
 function makeDbOps(
 	metrics: Partial<StorageMetrics> = {},
 	integrity: Partial<IntegrityStatus> = {},
+	overdue: { overdue: boolean; firstObservedAt: number | null } = {
+		overdue: false,
+		firstObservedAt: null,
+	},
 ): DatabaseOperations {
 	const resolvedMetrics: StorageMetrics = {
 		dbBytes: 1024 * 1024, // 1 MB
@@ -71,6 +80,12 @@ function makeDbOps(
 	return {
 		getStorageMetrics: mock(async () => resolvedMetrics),
 		getIntegrityStatus: mock(() => resolvedIntegrity),
+		isFullCheckOverdue: mock(() => overdue.overdue),
+		getFullCheckHistory: mock(() => ({
+			recentDurationsMs: [],
+			lastSkipCause: null,
+			firstObservedAt: overdue.firstObservedAt,
+		})),
 	} as unknown as DatabaseOperations;
 }
 
@@ -107,6 +122,19 @@ describe("createStorageHandler", () => {
 			expect(body).toHaveProperty("last_quick_skip_reason");
 			expect(body).toHaveProperty("last_full_attempt_at");
 			expect(body).toHaveProperty("last_full_skip_reason");
+		});
+
+		it("reports whether the full check is overdue and since when it is tracked", async () => {
+			const firstObservedAt = Date.UTC(2026, 11, 1);
+			const handler = createStorageHandler(
+				makeDbOps({}, {}, { overdue: true, firstObservedAt }),
+			);
+			const body = (await (await handler()).json()) as Record<string, unknown>;
+
+			expect(body.full_check_overdue).toBe(true);
+			expect(body.first_observed_at).toBe(
+				new Date(firstObservedAt).toISOString(),
+			);
 		});
 
 		it("does NOT include snake_case keys that were renamed", async () => {
@@ -294,6 +322,50 @@ describe("createStorageHandler", () => {
 			const response = await handler();
 			expect(response.headers.get("content-type")).toMatch(/application\/json/);
 		});
+	});
+});
+
+// ---------------------------------------------------------------------------
+// createIntegrityCheckHandler (POST /api/storage/integrity/check)
+// ---------------------------------------------------------------------------
+
+describe("createIntegrityCheckHandler", () => {
+	const post = (body: unknown) =>
+		new Request("http://localhost/api/storage/integrity/check", {
+			method: "POST",
+			body: JSON.stringify(body),
+		});
+
+	it("starts either kind in the background and answers 202", async () => {
+		const dbOps = new RealDatabaseOperations(":memory:");
+		try {
+			for (const kind of ["quick", "full"] as const) {
+				const response = await createIntegrityCheckHandler(dbOps)(
+					post({ kind }),
+				);
+				expect(response.status).toBe(202);
+				expect(await response.json()).toEqual({ kind, queued: true });
+				while (dbOps.getIntegrityStatus().runningKind !== null) {
+					await Bun.sleep(5);
+				}
+			}
+			expect(dbOps.getIntegrityStatus().lastFullResult).toBe("ok");
+		} finally {
+			await dbOps.dispose();
+		}
+	});
+
+	it("answers 409 while another check runs", async () => {
+		const dbOps = new RealDatabaseOperations(":memory:");
+		try {
+			dbOps.markIntegrityCheckRunning("full");
+			const response = await createIntegrityCheckHandler(dbOps)(
+				post({ kind: "quick" }),
+			);
+			expect(response.status).toBe(409);
+		} finally {
+			await dbOps.dispose();
+		}
 	});
 });
 
