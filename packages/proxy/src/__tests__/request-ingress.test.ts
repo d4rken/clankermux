@@ -891,4 +891,50 @@ describe("ingestProxyRequest blocking-phase attribution", () => {
 			note.mockRestore();
 		}
 	});
+
+	it("notes it on a 400 rejection too, without a request id", async () => {
+		const rejected = [
+			() =>
+				new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ model: MODEL, event_type: "x" }),
+				}),
+			() => {
+				const req = new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						model: MODEL,
+						messages: [{ role: "user", content: "hi" }],
+					}),
+				});
+				setNativeResponsesRequestContext(req, {
+					nativeBody: JSON.stringify({ model: "", input: "hello" }),
+				});
+				return req;
+			},
+		];
+		for (const build of rejected) {
+			const note = spyOn(core, "noteBlockingPhase");
+			try {
+				const req = build();
+				const bytes = Buffer.byteLength(await req.clone().text());
+				const result = await ingestProxyRequest(
+					req,
+					urlFor("/v1/messages"),
+					makeCtx(),
+					null,
+					false,
+				);
+				expect(result.kind).toBe("response");
+				expect(note).toHaveBeenCalledTimes(1);
+				expect(note.mock.calls[0]?.[0]).toBe("ingest");
+				expect(note.mock.calls[0]?.[2]).toBe("-");
+				expect(note.mock.calls[0]?.[3]).toBe(bytes);
+			} finally {
+				note.mockRestore();
+			}
+		}
+	});
 });
