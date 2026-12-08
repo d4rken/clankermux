@@ -818,7 +818,7 @@ describe("measureContentBlock (binary-payload aware block measurement)", () => {
 		});
 	});
 
-	test("an unserialisable block measures 0 chars, as before", () => {
+	test("a block JSON.stringify cannot serialise measures 0 chars", () => {
 		const block = {
 			type: "image",
 			source: { type: "base64", media_type: "image/png", data: "QUJD" },
@@ -827,9 +827,7 @@ describe("measureContentBlock (binary-payload aware block measurement)", () => {
 		expect(measureContentBlock(block).chars).toBe(0);
 	});
 
-	// The ingest walk runs this on every block of every request. Bodies carrying
-	// dozens of screenshots reach 20+ MB, and serialising the payloads only to
-	// subtract their length again blocked the event loop for ~75 ms per request.
+	// The ingest walk runs this on every block of every request.
 	test("never serialises a base64 payload", () => {
 		const data = "F".repeat(100_000);
 		const image = {
@@ -848,6 +846,7 @@ describe("measureContentBlock (binary-payload aware block measurement)", () => {
 		const stringify = spyOn(JSON, "stringify");
 		try {
 			for (const block of blocks) measureContentBlock(block);
+			expect(stringify).toHaveBeenCalled();
 			const longest = Math.max(
 				...stringify.mock.results.map((r) =>
 					typeof r.value === "string" ? r.value.length : 0,
@@ -964,6 +963,62 @@ describe("measureBodyForEstimate (semantic-position payload stripping)", () => {
 		const before = structuredClone(body);
 		measureBodyForEstimate(body);
 		expect(body).toEqual(before);
+	});
+
+	test("agrees with measureContentBlock on a payload's JSON escapes", () => {
+		const withData = (data: string) => ({
+			model: "m",
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							content: [
+								{
+									type: "image",
+									source: { type: "base64", media_type: "image/png", data },
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		const data = `${"QUJD".repeat(19)}\n${"REVG".repeat(19)}\r\n`;
+		const measured = measureBodyForEstimate(withData(data));
+		expect(measured.imagePayloadChars).toBe(data.length);
+		expect(measured.textChars).toBe(jsonLen(withData("")));
+	});
+
+	test("never serialises a base64 payload", () => {
+		const data = "F".repeat(100_000);
+		const body = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "image",
+							source: { type: "base64", media_type: "image/png", data },
+						},
+					],
+				},
+			],
+		};
+		const stringify = spyOn(JSON, "stringify");
+		try {
+			measureBodyForEstimate(body);
+			expect(stringify).toHaveBeenCalled();
+			for (const result of stringify.mock.results)
+				expect(String(result.value).length).toBeLessThan(data.length);
+		} finally {
+			stringify.mockRestore();
+		}
+	});
+
+	test("a stringify failure still propagates", () => {
+		expect(() => measureBodyForEstimate({ messages: [], extra: 1n })).toThrow();
 	});
 });
 

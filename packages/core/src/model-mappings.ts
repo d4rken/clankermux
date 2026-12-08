@@ -369,53 +369,53 @@ function countImageBlocks(block: unknown): number {
  * available — e.g. /v1/messages/count_tokens, which ingress excludes from the
  * composition walk by exact-path match).
  *
- * `textChars` is the plain `JSON.stringify(body).length` MINUS the base64
- * payload chars found at SEMANTIC positions only: `messages[].content[]` blocks
- * and the blocks nested in a `tool_result.content[]`. Deliberately not a
- * JSON.stringify replacer — an image-shaped object sitting in a `tool_use.input`
- * or in a tool's JSON schema is model-visible text and must keep its full count.
+ * `textChars` is the `JSON.stringify` length of the body with the base64
+ * payloads emptied at SEMANTIC positions only — `messages[].content[]` blocks
+ * and the blocks nested in a `tool_result.content[]` — as
+ * {@link measureContentBlock} counts them. Deliberately not a JSON.stringify
+ * replacer — an image-shaped object sitting in a `tool_use.input` or in a
+ * tool's JSON schema is model-visible text and must keep its full count.
  * Base64-looking strings in ordinary text are prompt text too, and are never
  * touched.
  *
- * A body with no `messages` array is measured exactly as before (plain
- * stringify length, zero tallies). Stringify throws propagate to the caller,
- * as they always did — no fail-open zero.
+ * A body with no `messages` array is its plain stringify length with zero
+ * tallies. Stringify throws propagate to the caller — no fail-open zero.
  */
 export function measureBodyForEstimate(
 	parsedBody: Record<string, unknown>,
 ): BodyMeasurement {
-	const totalChars = JSON.stringify(parsedBody).length;
-	const messages = parsedBody.messages;
-	if (!Array.isArray(messages)) {
-		return {
-			textChars: totalChars,
-			imageCount: 0,
-			imagePayloadChars: 0,
-			documentPayloadChars: 0,
-		};
-	}
-
 	let imageCount = 0;
 	let imagePayloadChars = 0;
 	let documentPayloadChars = 0;
+	const empty = (data: string, kind: Base64PayloadKind): string => {
+		if (kind === "image") imagePayloadChars += data.length;
+		else documentPayloadChars += data.length;
+		return "";
+	};
 
-	for (const message of messages) {
-		if (!isBlockRecord(message)) continue;
-		const content = message.content;
-		if (!Array.isArray(content)) continue;
-		for (const block of content) {
-			const measured = measureContentBlock(block);
-			imageCount += measured.imageCount;
-			imagePayloadChars += measured.imagePayloadChars;
-			documentPayloadChars += measured.documentPayloadChars;
-		}
+	let stripped = parsedBody;
+	const messages = parsedBody.messages;
+	if (Array.isArray(messages)) {
+		let changed = false;
+		const strippedMessages = messages.map((message) => {
+			if (!isBlockRecord(message) || !Array.isArray(message.content))
+				return message;
+			let contentChanged = false;
+			const content = message.content.map((block) => {
+				imageCount += countImageBlocks(block);
+				const replaced = replaceBase64Payloads(block, empty);
+				if (replaced !== block) contentChanged = true;
+				return replaced;
+			});
+			if (!contentChanged) return message;
+			changed = true;
+			return { ...message, content };
+		});
+		if (changed) stripped = { ...parsedBody, messages: strippedMessages };
 	}
 
 	return {
-		textChars: Math.max(
-			0,
-			totalChars - imagePayloadChars - documentPayloadChars,
-		),
+		textChars: JSON.stringify(stripped).length,
 		imageCount,
 		imagePayloadChars,
 		documentPayloadChars,
