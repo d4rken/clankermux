@@ -5,6 +5,16 @@ import { MemoryRouter } from "react-router";
 import { TONE } from "../../test-utils/tone";
 import { SystemHealthStripView } from "./SystemHealthStrip";
 
+const DAY = 24 * 60 * 60 * 1000;
+
+const baseRuntime: SystemStatusResponse["runtime"] = {
+	asyncWriterHealthy: true,
+	integrityStatus: "ok",
+	integrityOverdue: false,
+	lastFullCheckAt: new Date(Date.now() - DAY / 2).toISOString(),
+	pricingGaps: [],
+};
+
 function makeStatus(
 	overrides: Partial<SystemStatusResponse> = {},
 ): SystemStatusResponse {
@@ -20,11 +30,7 @@ function makeStatus(
 			usage_exhausted: 0,
 			next_available_at: null,
 		},
-		runtime: {
-			asyncWriterHealthy: true,
-			integrityStatus: "ok",
-			pricingGaps: [],
-		},
+		runtime: { ...baseRuntime },
 		eventLoop: { lastLagMs: 0.8, maxLagMs: 12, maxRecentLagMs: 3 },
 		providerOverload: [],
 		strategy: "session",
@@ -111,6 +117,7 @@ describe("SystemHealthStripView", () => {
 			status: makeStatus({
 				status: "unhealthy",
 				runtime: {
+					...baseRuntime,
 					asyncWriterHealthy: false,
 					integrityStatus: "corrupt",
 					pricingGaps: [],
@@ -131,6 +138,7 @@ describe("SystemHealthStripView", () => {
 			status: makeStatus({
 				status: "ok",
 				runtime: {
+					...baseRuntime,
 					asyncWriterHealthy: true,
 					integrityStatus: "corrupt",
 					pricingGaps: [],
@@ -149,6 +157,7 @@ describe("SystemHealthStripView", () => {
 		const html = render({
 			status: makeStatus({
 				runtime: {
+					...baseRuntime,
 					asyncWriterHealthy: true,
 					integrityStatus: "skipped",
 					pricingGaps: [],
@@ -161,11 +170,76 @@ describe("SystemHealthStripView", () => {
 		expect(html).not.toContain(TONE.destructiveSurface);
 	});
 
+	it("turns an ok headline amber when the full check is overdue", () => {
+		const html = render({
+			status: makeStatus({
+				runtime: {
+					...baseRuntime,
+					integrityStatus: "skipped",
+					integrityOverdue: true,
+					lastFullCheckAt: new Date(Date.now() - 3.5 * DAY).toISOString(),
+				},
+			}),
+		});
+		const text = textOf(html);
+
+		expect(text).toContain("Database integrity not verified");
+		expect(text).toContain("Last verified full check 3 days ago.");
+		expect(text).toContain("DB not verified 3d");
+		expect(text).not.toContain("All Systems Operational");
+		expect(html).not.toContain(TONE.destructiveSurface);
+	});
+
+	it("says never verified when no full check ever completed", () => {
+		const text = textOf(
+			render({
+				status: makeStatus({
+					runtime: {
+						...baseRuntime,
+						integrityOverdue: true,
+						lastFullCheckAt: null,
+					},
+				}),
+			}),
+		);
+		expect(text).toContain("DB never verified");
+		expect(text).toContain("No full integrity check has completed yet.");
+	});
+
+	it("keeps corruption red over an overdue check", () => {
+		const text = textOf(
+			render({
+				status: makeStatus({
+					runtime: {
+						...baseRuntime,
+						integrityStatus: "corrupt",
+						integrityOverdue: true,
+					},
+				}),
+			}),
+		);
+		expect(text).toContain("Database corruption detected");
+		expect(text).toContain("DB corrupt");
+	});
+
+	it("never calls a quick-only success verified", () => {
+		const text = textOf(
+			render({
+				status: makeStatus({
+					runtime: { ...baseRuntime, lastFullCheckAt: null },
+				}),
+			}),
+		);
+		expect(text).toContain("DB quick check ok · full pending");
+		expect(text).not.toContain("DB verified");
+	});
+
 	it("does not repeat the integrity suffix when already unhealthy", () => {
 		const html = render({
 			status: makeStatus({
 				status: "unhealthy",
 				runtime: {
+					...baseRuntime,
 					asyncWriterHealthy: false,
 					integrityStatus: "corrupt",
 					pricingGaps: [],

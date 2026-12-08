@@ -1,15 +1,13 @@
 import type { DatabaseOperations } from "@clankermux/database";
 import { jsonResponse } from "@clankermux/http-common";
-import {
-	runIntegrityCheckOnDemand,
-	startFullIntegrityCheckBackground,
-} from "@clankermux/proxy";
+import { startIntegrityCheckBackground } from "@clankermux/proxy";
 import type { StorageUsageResponse } from "../types";
 
 export function createStorageHandler(dbOps: DatabaseOperations) {
 	return async (): Promise<Response> => {
 		const metrics = await dbOps.getStorageMetrics();
 		const integrity = dbOps.getIntegrityStatus();
+		const { firstObservedAt } = dbOps.getFullCheckHistory();
 
 		const response = {
 			db_bytes: metrics.dbBytes,
@@ -36,6 +34,11 @@ export function createStorageHandler(dbOps: DatabaseOperations) {
 				? new Date(integrity.lastFullAttemptAt).toISOString()
 				: null,
 			last_full_skip_reason: integrity.lastFullSkipReason,
+			full_check_overdue: dbOps.isFullCheckOverdue(),
+			first_observed_at:
+				firstObservedAt !== null
+					? new Date(firstObservedAt).toISOString()
+					: null,
 			orphan_pages: metrics.orphanPages,
 			last_retention_sweep_at: metrics.lastRetentionSweepAt
 				? new Date(metrics.lastRetentionSweepAt).toISOString()
@@ -72,29 +75,12 @@ export function createStorageUsageHandler(dbOps: DatabaseOperations) {
 }
 
 /**
- * On-demand integrity check trigger. Body: `{ kind: "quick" | "full" }`.
- *
- *  - **quick** runs synchronously and returns 200 with `{kind, result, error}`.
- *    A `quick_check` is fast enough (sub-second on most DBs, a few seconds
- *    on multi-GB ones) that holding the HTTP connection open is fine.
- *
- *  - **full** kicks off the integrity-check worker in the background and
- *    returns 202 with `{kind: "full", queued: true}` immediately. The
- *    full check (`integrity_check` + `foreign_key_check`) takes tens of
- *    seconds and could hit the worker timeout (10 min by default), which
- *    would exceed common reverse-proxy `proxy_read_timeout` values
- *    (nginx 60s, AWS ALB 60s, Caddy 5 min) — the proxy would drop the
- *    connection and the dashboard would surface a false-negative
- *    "Could not trigger check" even though the check is succeeding.
- *    Clients poll `/api/storage` (`runningKind === "full"` while
- *    in-flight, then `last_full_check_at` / `last_full_result` once
- *    complete) to discover the outcome.
- *
- * Both kinds return 409 if another probe is already in flight.
- *
- * Sits behind the existing `/api/*` API-key auth middleware. The
- * scheduler-tracked status visible at `/api/storage` and `/health` reflects
- * the result identically whether triggered by the scheduler or this route.
+ * On-demand integrity check trigger. Body: `{ kind: "quick" | "full" }`,
+ * default quick. Both kinds start in the background and return 202
+ * `{kind, queued: true}`; a check on a large database runs for tens of
+ * minutes, far past any HTTP timeout. Clients poll `/api/storage`
+ * (`integrity_running_kind` while it runs, then the `last_*` fields).
+ * Returns 409 while another check is in flight.
  */
 export function createIntegrityCheckHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
@@ -106,35 +92,13 @@ export function createIntegrityCheckHandler(dbOps: DatabaseOperations) {
 		}
 		const kind = body.kind === "full" ? "full" : "quick";
 
-		if (kind === "full") {
-			const started = startFullIntegrityCheckBackground(dbOps);
-			if (!started.ok) {
-				return jsonResponse(
-					{
-						error: "integrity check already running",
-						reason: started.reason,
-					},
-					409,
-				);
-			}
-			return jsonResponse({ kind: "full", queued: true }, 202);
-		}
-
-		const outcome = await runIntegrityCheckOnDemand(dbOps, "quick");
-		if (!outcome.ok) {
+		const started = startIntegrityCheckBackground(dbOps, kind);
+		if (!started.ok) {
 			return jsonResponse(
-				{
-					error: "integrity check already running",
-					reason: outcome.reason,
-				},
+				{ error: "integrity check already running", reason: started.reason },
 				409,
 			);
 		}
-
-		return jsonResponse({
-			kind: "quick",
-			result: outcome.result,
-			error: outcome.error,
-		});
+		return jsonResponse({ kind, queued: true }, 202);
 	};
 }

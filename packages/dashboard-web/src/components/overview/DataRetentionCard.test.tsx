@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { HttpError } from "@clankermux/http-common";
 import type { StorageUsageResponse } from "@clankermux/types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -22,7 +23,7 @@ import {
 	storageUsageRefetchInterval,
 } from "../../hooks/queries";
 import { queryKeys } from "../../lib/query-keys";
-import { DataRetentionCard } from "./DataRetentionCard";
+import { cleanupErrorMessage, DataRetentionCard } from "./DataRetentionCard";
 
 function client(): QueryClient {
 	return new QueryClient({
@@ -157,5 +158,17 @@ describe("storage usage polling", () => {
 
 	it("stops polling on success, so no full-table scan runs on a timer", () => {
 		expect(storageUsageRefetchInterval("success")).toBe(false);
+	});
+});
+
+describe("cleanupErrorMessage", () => {
+	it("says an integrity check is running for a 409", () => {
+		expect(cleanupErrorMessage(new HttpError(409, "conflict"))).toBe(
+			"An integrity check is running. Try again once it has finished.",
+		);
+	});
+
+	it("keeps the timeout wording for other failures", () => {
+		expect(cleanupErrorMessage(new Error("timeout"))).toContain("Timed out");
 	});
 });

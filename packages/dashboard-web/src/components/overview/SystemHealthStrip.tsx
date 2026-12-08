@@ -13,6 +13,7 @@ import { Badge } from "../ui/badge";
 import { Card } from "../ui/card";
 import { Sparkline } from "./Sparkline";
 import {
+	daysSince,
 	formatUptime,
 	statusColor,
 	statusSummary,
@@ -82,7 +83,9 @@ export function SystemHealthStripView({
 			: "Could not reach the proxy status endpoint.";
 
 	const lagTone = eventLoopTone(status?.eventLoop?.maxRecentLagMs);
-	const integrity = status?.runtime?.integrityStatus;
+	const integrity = status?.runtime?.integrityStatus
+		? integrityChip(status.runtime)
+		: null;
 
 	return (
 		// No aria-label: it would REPLACE the accessible name rather than extend
@@ -146,15 +149,15 @@ export function SystemHealthStripView({
 								<span className="flex items-center gap-item whitespace-nowrap text-muted-foreground">
 									<Database
 										className={`h-3.5 w-3.5 ${
-											integrity === "corrupt"
+											integrity.tone === "error"
 												? "text-destructive-strong"
-												: integrity === "ok"
+												: integrity.tone === "ok"
 													? ""
 													: "text-warning-strong"
 										}`}
 										aria-hidden="true"
 									/>
-									DB {integrityLabel(integrity)}
+									DB {integrity.label}
 								</span>
 							) : null}
 						</>
@@ -205,8 +208,9 @@ export function SystemHealthStripView({
  * so taking the rollup at face value would print a green "All Systems
  * Operational" next to "DB corrupt". Corruption escalates the headline here.
  *
- * `skipped` deliberately does not escalate: a check that couldn't finish is not
- * proven corruption, and its own chip already renders amber.
+ * A single `skipped` check does not escalate: it is not proven corruption, and
+ * its own chip already renders amber. An overdue full check (no verified full
+ * check for 48 h) turns an `ok` headline amber.
  */
 export function stripHeadline(status: SystemStatusResponse): {
 	label: string;
@@ -228,23 +232,48 @@ export function stripHeadline(status: SystemStatusResponse): {
 		};
 	}
 
+	if (status.runtime?.integrityOverdue && status.status === "ok") {
+		const days = daysSince(status.runtime.lastFullCheckAt ?? null);
+		return {
+			label: "Database integrity not verified",
+			description:
+				days === null
+					? "No full integrity check has completed yet."
+					: `Last verified full check ${days} day${days === 1 ? "" : "s"} ago.`,
+			tone: "degraded",
+		};
+	}
+
 	return { ...summary, tone: status.status };
 }
 
-function integrityLabel(
-	status: SystemStatusResponse["runtime"]["integrityStatus"],
-): string {
-	switch (status) {
+/** The strip's DB chip: its text and whether it reads as a warning. */
+export function integrityChip(runtime: SystemStatusResponse["runtime"]): {
+	label: string;
+	tone: "ok" | "warning" | "error";
+} {
+	if (runtime.integrityStatus === "corrupt") {
+		return { label: "corrupt", tone: "error" };
+	}
+	if (runtime.integrityOverdue) {
+		const days = daysSince(runtime.lastFullCheckAt ?? null);
+		return {
+			label: days === null ? "never verified" : `not verified ${days}d`,
+			tone: "warning",
+		};
+	}
+	switch (runtime.integrityStatus) {
 		case "ok":
-			return "verified";
-		case "corrupt":
-			return "corrupt";
+			// A quick check alone never counts as verified.
+			return runtime.lastFullCheckAt
+				? { label: "verified", tone: "ok" }
+				: { label: "quick check ok · full pending", tone: "ok" };
 		case "running":
-			return "checking";
+			return { label: "checking", tone: "ok" };
 		case "skipped":
-			return "check skipped";
+			return { label: "check skipped", tone: "warning" };
 		default:
-			return "unchecked";
+			return { label: "unchecked", tone: "warning" };
 	}
 }
 

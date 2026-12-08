@@ -95,6 +95,9 @@ export interface StorageInfoResponse {
 	last_full_result: "ok" | "corrupt" | null;
 	last_full_attempt_at: string | null;
 	last_full_skip_reason: string | null;
+	/** No verified full check for 48 h, or none since first observed that long ago. */
+	full_check_overdue: boolean;
+	first_observed_at: string | null;
 	orphan_pages: number | null;
 	last_retention_sweep_at: string | null;
 	null_account_rows_24h: number;
@@ -108,13 +111,10 @@ export interface StorageInfoResponse {
  * the result lands in `/api/storage` once the worker completes. The
  * dashboard's storage poll picks it up on its next tick.
  */
-export type IntegrityCheckResponse =
-	| {
-			kind: "quick";
-			result: "ok" | "corrupt" | "skipped";
-			error: string | null;
-	  }
-	| { kind: "full"; queued: true };
+export type IntegrityCheckResponse = {
+	kind: "quick" | "full";
+	queued: true;
+};
 
 // Token health response interfaces
 export interface TokenHealthResponse {

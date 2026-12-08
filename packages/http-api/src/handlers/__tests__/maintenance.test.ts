@@ -6,6 +6,7 @@
  *   - new: { removedRequests, removedPayloads, payloadCutoffIso, requestCutoffIso }
  */
 import { describe, expect, it, mock } from "bun:test";
+import { MaintenanceGate } from "@clankermux/database";
 import { createCleanupHandler } from "../maintenance";
 
 // ---------------------------------------------------------------------------
@@ -49,6 +50,7 @@ function makeDbOps(
 	return {
 		cleanupOldRequests: mock(async () => cleanupResult),
 		compact: mock(async () => compactResult),
+		maintenanceGate: new MaintenanceGate(),
 	} as unknown as import("@clankermux/database").DatabaseOperations;
 }
 
@@ -57,6 +59,34 @@ function makeDbOps(
 // ---------------------------------------------------------------------------
 
 describe("createCleanupHandler", () => {
+	describe("maintenance gate", () => {
+		it("answers 409 and deletes nothing while an integrity check runs", async () => {
+			const dbOps = makeDbOps();
+			dbOps.maintenanceGate.tryAcquire("integrity");
+			const response = await createCleanupHandler(dbOps, makeConfig())();
+			expect(response.status).toBe(409);
+			expect(await response.json()).toEqual({
+				error: "integrity check running",
+			});
+			expect(dbOps.cleanupOldRequests).not.toHaveBeenCalled();
+		});
+
+		it("holds the gate while it cleans and releases it after", async () => {
+			const dbOps = makeDbOps();
+			let holderDuring = null as string | null;
+			(dbOps.cleanupOldRequests as ReturnType<typeof mock>).mockImplementation(
+				async () => {
+					holderDuring = dbOps.maintenanceGate.holder();
+					return { removedRequests: 0, removedPayloads: 0 };
+				},
+			);
+			const response = await createCleanupHandler(dbOps, makeConfig())();
+			expect(response.status).toBe(200);
+			expect(holderDuring).toBe("retention");
+			expect(dbOps.maintenanceGate.holder()).toBeNull();
+		});
+	});
+
 	describe("CleanupResponse shape", () => {
 		it("includes payloadCutoffIso in the response body", async () => {
 			const handler = createCleanupHandler(makeDbOps(), makeConfig());

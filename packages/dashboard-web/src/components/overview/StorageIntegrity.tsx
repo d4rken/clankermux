@@ -13,6 +13,7 @@ import { ageLabel } from "../../lib/age-label";
 import { staleAgeLabel } from "../../lib/data-availability";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { daysSince } from "./system-status/system-status-utils";
 
 function formatRelative(iso: string | null): string {
 	if (!iso) return "never";
@@ -65,6 +66,23 @@ export function StorageIntegritySection() {
 		label = "Database corruption detected";
 		description = data?.last_integrity_error ?? "See server logs for details.";
 		badgeNode = <Badge variant="destructive">Corrupt</Badge>;
+	} else if (data?.full_check_overdue) {
+		// No verified full check for 48 h (or ever): louder than one skip.
+		tone = "warn";
+		icon = <AlertTriangle className="h-5 w-5 text-warning-strong" />;
+		const days = daysSince(data.last_full_check_at);
+		label =
+			days === null
+				? "Database integrity never verified"
+				: `Database integrity not verified for ${days} day${days === 1 ? "" : "s"}`;
+		const reason =
+			data.last_full_skip_reason ?? data.last_quick_skip_reason ?? null;
+		const verified =
+			data.last_full_check_at !== null
+				? `Last verified full check ${new Date(data.last_full_check_at).toLocaleString()}`
+				: "No full check has completed yet";
+		description = reason ? `${reason} · ${verified}` : verified;
+		badgeNode = <Badge variant="warning">Overdue</Badge>;
 	} else if (status === "skipped") {
 		// A check could not complete (worker timeout / error / defensive
 		// size-skip). This is NOT proven corruption — surface it amber and
@@ -93,7 +111,11 @@ export function StorageIntegritySection() {
 	} else if (status === "ok") {
 		tone = "ok";
 		icon = <CheckCircle className="h-5 w-5 text-success-strong" />;
-		label = "Database integrity verified";
+		// Only a full check verifies the database; a quick pass alone says so.
+		label =
+			data?.last_full_check_at != null
+				? "Database integrity verified"
+				: "Quick check passed";
 		description =
 			data?.last_full_check_at != null
 				? `Last full check ${formatRelative(data.last_full_check_at)}`
@@ -108,8 +130,7 @@ export function StorageIntegritySection() {
 		tone = "warn";
 		icon = <AlertTriangle className="h-5 w-5 text-warning-strong" />;
 		label = "Integrity not yet verified";
-		description =
-			"Scheduler runs the first quick check 30 s after startup and a full check 30 min after startup.";
+		description = "Daily full check runs at 06:30.";
 		badgeNode = <Badge variant="secondary">Unchecked</Badge>;
 	}
 
@@ -152,8 +173,11 @@ export function StorageIntegritySection() {
 				<div>
 					<dt className="text-muted-foreground">Last quick check</dt>
 					<dd>
-						{data?.last_quick_result !== "corrupt" &&
-						data?.last_quick_skip_reason ? (
+						{data?.last_quick_attempt_at == null &&
+						data?.last_quick_check_at == null ? (
+							"on demand only"
+						) : data?.last_quick_result !== "corrupt" &&
+							data?.last_quick_skip_reason ? (
 							<>
 								{/* Most recent attempt was a skip — show the ATTEMPT time so
 								    "(skipped)" doesn't sit next to a stale verified time. */}

@@ -1,134 +1,340 @@
-import { statSync } from "node:fs";
-import { EMBEDDED_INTEGRITY_CHECK_WORKER_CODE } from "./inline-integrity-check-worker";
-import type { IntegrityCheckKind } from "./integrity-check-worker";
-import { spawnEmbeddedWorker } from "./worker-spawn";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { EMBEDDED_INTEGRITY_CHECK_CHILD_CODE } from "./inline-integrity-check-child";
 
-export type { IntegrityCheckKind } from "./integrity-check-worker";
+export type IntegrityCheckKind = "quick" | "full";
 
-/**
- * Floor of the hard cap on a worker run. The cap exists to defend against the
- * worker hanging forever on a failing disk / unresponsive NFS / etc, which
- * would otherwise leave the scheduler mutex permanently set and silently
- * disable integrity checking for the lifetime of the process.
- */
-const DEFAULT_WORKER_TIMEOUT_MS = 10 * 60 * 1000;
-
-/**
- * Per-GiB budget for a full check, about twice the measured rate: the live
- * 17 GiB database took 8m44s idle (~31 s/GiB) and overran 10 min under load.
- */
-const FULL_CHECK_MS_PER_GIB = 60 * 1000;
-
-/**
- * Worker cap for one check. A full check on 17 GiB gets 17 min; quick checks
- * and anything under 10 GiB keep the 10-minute floor.
- */
-export function integrityWorkerTimeoutMs(
-	kind: IntegrityCheckKind,
-	dbBytes: number | null,
-): number {
-	if (kind !== "full" || dbBytes === null) return DEFAULT_WORKER_TIMEOUT_MS;
-	return Math.max(
-		DEFAULT_WORKER_TIMEOUT_MS,
-		Math.ceil((dbBytes / 1024 ** 3) * FULL_CHECK_MS_PER_GIB),
-	);
-}
-
-/**
- * Spawn the `integrity-check-worker` against a given DB file, return the
- * verdict. Mirrors `runVacuumInWorker` in `database-operations.ts` (inline
- * blob URL when the compiled worker is embedded, file URL when running
- * source-mode from a checkout).
- *
- * The worker opens its own `bun:sqlite` handle — required because
- * `bun:sqlite` is synchronous and even `PRAGMA quick_check` on a multi-GB
- * DB blocks the JS event loop for tens of seconds. We don't want the
- * proxy stalled during that window — at ~30 s of frozen event loop,
- * downstream sockets get reset by the OS and clients see "socket
- * connection was closed unexpectedly". Both `quick` and `full` route
- * through the worker.
- *
- * Race the worker promise against a timeout ({@link integrityWorkerTimeoutMs},
- * overridable per-call via the `timeoutMs` option). On timeout the
- * worker is terminated and the runner returns
- * `{ ok: false, verdict: "timeout", error: "worker timed out …" }` — callers
- * translate that to a `skipped` result (NOT corrupt: a timeout is an
- * operational failure, not proven corruption), which releases the scheduler
- * mutex and keeps the next tick eligible to run. Without this cap a stuck I/O
- * syscall in the worker would freeze integrity checking for the entire
- * process lifetime (potentially weeks between restarts).
- *
- * The `verdict` discriminates the three non-ok cases so callers can map a real
- * corruption verdict to `corrupt` while treating `error`/`timeout` as
- * `skipped`:
- *  - `"corrupt"` — a pragma ran and reported a problem (from the worker).
- *  - `"error"` — the worker caught an exception (DB open failure, etc.).
- *  - `"timeout"` — the worker did not respond within the cap (added here).
- */
-export async function runIntegrityCheckInWorker(
-	dbPath: string,
-	options: {
-		kind: IntegrityCheckKind;
-		busyTimeoutMs?: number;
-		timeoutMs?: number;
-	},
-): Promise<
+/** The one JSON line integrity-check-child.ts writes to stdout. */
+export type IntegrityCheckResult =
 	| { ok: true }
-	| { ok: false; verdict: "corrupt" | "error" | "timeout"; error: string }
-> {
-	const { worker, dispose } = spawnEmbeddedWorker(
-		EMBEDDED_INTEGRITY_CHECK_WORKER_CODE,
-		new URL("./integrity-check-worker.ts", import.meta.url).href,
+	| { ok: false; verdict: "corrupt" | "error"; error: string };
+
+/** Why an attempt ended without a verdict. */
+export type IntegritySkipCause =
+	| "timeout"
+	| "wal-pressure"
+	| "error"
+	| "cleanup-wait"
+	| "size";
+
+export type IntegrityRunResult = {
+	durationMs: number;
+	/** False when the check was refused before a child started. */
+	spawned: boolean;
+	exitSignal: string | null;
+} & (
+	| { ok: true }
+	| {
+			ok: false;
+			verdict: "corrupt" | "error" | "timeout" | "wal-pressure";
+			error: string;
+			/** WAL size that stopped the check (`wal-pressure` only). */
+			walBytes?: number;
+	  }
+);
+
+export const INTEGRITY_CAP_FLOOR_MS = 10 * 60 * 1000;
+export const INTEGRITY_CAP_CEILING_MS = 60 * 60 * 1000;
+/** A check holds a read snapshot, so the WAL grows until it ends. */
+export const INTEGRITY_WAL_LIMIT_BYTES = 512 * 1024 * 1024;
+const WAL_POLL_MS = 10_000;
+const STDOUT_KEEP_BYTES = 64 * 1024;
+const STDERR_KEEP_BYTES = 8 * 1024;
+
+/**
+ * Time limit for one check: twice the median of the last completed full
+ * checks, within [10 min, 60 min]. With no history, or right after a timeout,
+ * the ceiling.
+ *
+ *   []                 → 60 min
+ *   [21, 23, 22] min   → 44 min
+ *   [2] min            → 10 min
+ */
+export function integrityCheckCapMs(history: {
+	recentDurationsMs: readonly number[];
+	lastSkipCause: IntegritySkipCause | null;
+}): number {
+	const durations = history.recentDurationsMs;
+	if (durations.length === 0 || history.lastSkipCause === "timeout") {
+		return INTEGRITY_CAP_CEILING_MS;
+	}
+	const sorted = [...durations].sort((a, b) => a - b);
+	const mid = Math.floor(sorted.length / 2);
+	const median =
+		sorted.length % 2 === 1
+			? (sorted[mid] as number)
+			: ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
+	return Math.min(
+		INTEGRITY_CAP_CEILING_MS,
+		Math.max(INTEGRITY_CAP_FLOOR_MS, Math.round(2 * median)),
 	);
-
-	const timeoutMs = resolveTimeoutMs(options.timeoutMs, options.kind, dbPath);
-	let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-
-	try {
-		const result = await new Promise<
-			| { ok: true }
-			| { ok: false; verdict: "corrupt" | "error" | "timeout"; error: string }
-		>((resolve, reject) => {
-			worker.onmessage = (event: MessageEvent) => resolve(event.data);
-			worker.onerror = (event: ErrorEvent) =>
-				reject(new Error(event.message ?? "integrity worker error"));
-			timeoutHandle = setTimeout(() => {
-				// resolve (not reject) — we want this to look like any other
-				// "non-ok" result so callers (recordIntegrityResult, the
-				// on-demand endpoint) treat it uniformly and release the mutex.
-				// verdict:"timeout" tells callers this is NOT proven corruption.
-				resolve({
-					ok: false,
-					verdict: "timeout",
-					error: `worker timed out after ${timeoutMs}ms — the check did not finish within its cap (slow scan under load, or a hung disk)`,
-				});
-			}, timeoutMs);
-			worker.postMessage({
-				dbPath,
-				busyTimeoutMs: options.busyTimeoutMs ?? 10_000,
-				kind: options.kind,
-			});
-		});
-		return result;
-	} finally {
-		if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-		dispose();
-	}
 }
 
-function resolveTimeoutMs(
-	override: number | undefined,
-	kind: IntegrityCheckKind,
+/**
+ * True for a database only the opening connection can see (`:memory:`, an
+ * empty path, a memory URI). A child process would open its own empty copy
+ * and report it sound.
+ */
+export function isPrivateSqlitePath(dbPath: string): boolean {
+	if (dbPath === "" || dbPath === ":memory:") return true;
+	if (!dbPath.startsWith("file:")) return false;
+	return dbPath.includes(":memory:") || /[?&]mode=memory(&|$)/.test(dbPath);
+}
+
+type StopReason = "timeout" | "wal-pressure";
+
+/** First stop reason wins; later triggers can't relabel the result. */
+export function createStopLatch(): {
+	readonly reason: StopReason | null;
+	set(reason: StopReason): boolean;
+} {
+	let reason: StopReason | null = null;
+	return {
+		get reason() {
+			return reason;
+		},
+		set(next) {
+			if (reason !== null) return false;
+			reason = next;
+			return true;
+		},
+	};
+}
+
+export interface RunIntegrityCheckOptions {
+	kind: IntegrityCheckKind;
+	capMs: number;
+	walLimitBytes?: number;
+	walPollMs?: number;
+	/** Called once per run when the WAL size can't be read (not ENOENT). */
+	onWalStatError?: (error: unknown) => void;
+	testOverrides?: {
+		/** Run this file as the child instead of integrity-check-child.ts. */
+		scriptPath?: string;
+		/** Launch through stdin with this code, as the embedded bundle is. */
+		embeddedCode?: string;
+		/** Where the per-run empty working directory is created. */
+		runDirParent?: string;
+	};
+}
+
+/**
+ * Run one integrity check in a child process and SIGKILL it at `capMs`, or
+ * once the WAL passes `walLimitBytes`. Resolves only after the child has
+ * exited, so its read snapshot is gone by then.
+ */
+export async function runIntegrityCheckInChild(
 	dbPath: string,
-): number {
-	if (override !== undefined && Number.isInteger(override) && override > 0) {
-		return override;
+	options: RunIntegrityCheckOptions,
+): Promise<IntegrityRunResult> {
+	const absDbPath = resolve(dbPath);
+	const walPath = `${absDbPath}-wal`;
+	const walLimit = options.walLimitBytes ?? INTEGRITY_WAL_LIMIT_BYTES;
+	const started = Date.now();
+	let statErrorReported = false;
+	const reportStatError = (error: unknown) => {
+		if (statErrorReported) return;
+		statErrorReported = true;
+		(
+			options.onWalStatError ??
+			((e) => console.warn("Integrity check: cannot read WAL size:", e))
+		)(error);
+	};
+
+	const walBefore = await walSize(walPath, reportStatError);
+	if (walBefore !== null && walBefore > walLimit) {
+		return {
+			ok: false,
+			verdict: "wal-pressure",
+			error: `the write-ahead log was already ${mib(walBefore)} MiB`,
+			walBytes: walBefore,
+			durationMs: 0,
+			spawned: false,
+			exitSignal: null,
+		};
 	}
-	let dbBytes: number | null = null;
+
+	const runDir = await mkdtemp(
+		join(
+			options.testOverrides?.runDirParent ?? tmpdir(),
+			"clankermux-integrity-",
+		),
+	);
 	try {
-		dbBytes = statSync(dbPath).size;
-	} catch {
-		dbBytes = null;
+		const launch = launchCommand(absDbPath, options);
+		const proc = Bun.spawn(launch.cmd, {
+			cwd: runDir,
+			env: { ...process.env, BUN_BE_BUN: "1" },
+			stdin: launch.stdin,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const stdoutText = drain(proc.stdout, STDOUT_KEEP_BYTES, "head");
+		const stderrText = drain(proc.stderr, STDERR_KEEP_BYTES, "tail");
+
+		const latch = createStopLatch();
+		let walAtStop: number | undefined;
+		const capTimer = setTimeout(() => {
+			if (latch.set("timeout")) proc.kill("SIGKILL");
+		}, options.capMs);
+		let polling = true;
+		let pollTimer: ReturnType<typeof setTimeout> | undefined;
+		const poll = async () => {
+			const size = await walSize(walPath, reportStatError);
+			if (!polling) return;
+			if (size !== null && size > walLimit && latch.set("wal-pressure")) {
+				walAtStop = size;
+				proc.kill("SIGKILL");
+				return;
+			}
+			pollTimer = setTimeout(poll, options.walPollMs ?? WAL_POLL_MS);
+		};
+		pollTimer = setTimeout(poll, options.walPollMs ?? WAL_POLL_MS);
+
+		let exitCode: number;
+		try {
+			exitCode = await proc.exited;
+		} finally {
+			polling = false;
+			clearTimeout(capTimer);
+			clearTimeout(pollTimer);
+		}
+		const [out, err] = await Promise.all([stdoutText, stderrText]);
+		const base = {
+			durationMs: Date.now() - started,
+			spawned: true,
+			exitSignal: proc.signalCode ?? null,
+		};
+
+		const parsed = parseResult(out);
+		// A proven corruption is never downgraded by a later kill.
+		if (parsed && !parsed.ok && parsed.verdict === "corrupt") {
+			return { ...base, ...parsed };
+		}
+		if (latch.reason === "timeout") {
+			return {
+				...base,
+				ok: false,
+				verdict: "timeout",
+				error: `stopped at the ${minutes(options.capMs)} min time limit`,
+			};
+		}
+		if (latch.reason === "wal-pressure") {
+			return {
+				...base,
+				ok: false,
+				verdict: "wal-pressure",
+				error: `the write-ahead log reached ${mib(walAtStop ?? walLimit)} MiB`,
+				walBytes: walAtStop,
+			};
+		}
+		if (parsed) return { ...base, ...parsed };
+		const how =
+			base.exitSignal !== null
+				? `killed by ${base.exitSignal}`
+				: `exit code ${exitCode}`;
+		const tail = err.trim();
+		return {
+			...base,
+			ok: false,
+			verdict: "error",
+			error: `integrity check child gave no result (${how})${tail ? `: ${tail}` : ""}`,
+		};
+	} finally {
+		await rm(runDir, { recursive: true, force: true });
 	}
-	return integrityWorkerTimeoutMs(kind, dbBytes);
 }
+
+function launchCommand(
+	absDbPath: string,
+	options: RunIntegrityCheckOptions,
+): { cmd: string[]; stdin: Blob | "ignore" } {
+	const overrides = options.testOverrides;
+	const code =
+		overrides?.embeddedCode ??
+		(overrides?.scriptPath
+			? ""
+			: Buffer.from(EMBEDDED_INTEGRITY_CHECK_CHILD_CODE, "base64").toString(
+					"utf8",
+				));
+	if (code) {
+		return {
+			cmd: [process.execPath, "run", "-", absDbPath, options.kind],
+			stdin: new Blob([code]),
+		};
+	}
+	const script =
+		overrides?.scriptPath ??
+		fileURLToPath(new URL("./integrity-check-child.ts", import.meta.url));
+	return {
+		cmd: [process.execPath, script, absDbPath, options.kind],
+		stdin: "ignore",
+	};
+}
+
+/** WAL size in bytes; 0 when there is no WAL; null when unreadable. */
+async function walSize(
+	walPath: string,
+	onError: (error: unknown) => void,
+): Promise<number | null> {
+	try {
+		return (await stat(walPath)).size;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+		onError(error);
+		return null;
+	}
+}
+
+/** Read a stream to its end, keeping only `keep` bytes from its head or tail. */
+async function drain(
+	stream: ReadableStream<Uint8Array>,
+	keep: number,
+	end: "head" | "tail",
+): Promise<string> {
+	const chunks: Uint8Array[] = [];
+	let kept = 0;
+	for await (const chunk of stream) {
+		if (end === "head") {
+			if (kept >= keep) continue;
+			const part = chunk.subarray(0, keep - kept);
+			chunks.push(part);
+			kept += part.length;
+		} else {
+			chunks.push(chunk);
+			kept += chunk.length;
+			while (kept - (chunks[0]?.length ?? 0) >= keep && chunks.length > 1) {
+				kept -= (chunks.shift() as Uint8Array).length;
+			}
+		}
+	}
+	const text = Buffer.concat(chunks).toString("utf8");
+	return end === "tail" && text.length > keep ? text.slice(-keep) : text;
+}
+
+function parseResult(stdout: string): IntegrityCheckResult | null {
+	const line = stdout.trim().split("\n").pop();
+	if (!line) return null;
+	let value: unknown;
+	try {
+		value = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (typeof value !== "object" || value === null) return null;
+	const v = value as Record<string, unknown>;
+	if (v.ok === true) return { ok: true };
+	if (
+		v.ok === false &&
+		(v.verdict === "corrupt" || v.verdict === "error") &&
+		typeof v.error === "string"
+	) {
+		return { ok: false, verdict: v.verdict, error: v.error };
+	}
+	return null;
+}
+
+const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
+const minutes = (ms: number) => Math.round(ms / 60_000);

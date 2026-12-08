@@ -115,6 +115,10 @@ export interface SystemStatusResponse {
 	runtime: {
 		asyncWriterHealthy: boolean;
 		integrityStatus: "ok" | "corrupt" | "unchecked" | "running" | "skipped";
+		/** No full integrity check has verified the DB for 48 h (or since first boot). */
+		integrityOverdue: boolean;
+		/** Last VERIFIED full check, ISO; a quick check never sets it. */
+		lastFullCheckAt: string | null;
 		/**
 		 * Models whose cost could not be computed since this process started, so
 		 * their requests were recorded with a NULL cost. Deliberately does NOT

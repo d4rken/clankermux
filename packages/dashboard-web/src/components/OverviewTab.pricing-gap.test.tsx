@@ -44,6 +44,8 @@ function systemStatus(gaps: PricingGap[]): SystemStatusResponse {
 		runtime: {
 			asyncWriterHealthy: true,
 			integrityStatus: "ok",
+			integrityOverdue: false,
+			lastFullCheckAt: null,
 			pricingGaps: gaps,
 		},
 		eventLoop: { lastLagMs: 0, maxLagMs: 0, maxRecentLagMs: 0 },

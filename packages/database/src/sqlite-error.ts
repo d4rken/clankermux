@@ -63,7 +63,7 @@ export function isTransientLockError(err: unknown): boolean {
  * PRAGMA rows. `new Database(path)` on a malformed file, or the first query
  * against it, can raise `SQLITE_CORRUPT` ("database disk image is malformed")
  * or `SQLITE_NOTADB` ("file is not a database" / "file is encrypted"). The
- * integrity worker's `catch` must classify these as a real `corrupt` verdict —
+ * integrity check's `catch` must classify these as a real `corrupt` verdict —
  * treating them as a generic operational "error" (→ `skipped`, amber) would
  * mask genuine corruption, the dangerous false-negative direction.
  *

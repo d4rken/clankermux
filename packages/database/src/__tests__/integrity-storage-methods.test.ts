@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 // ---------------------------------------------------------------------------
 
 import { tempDbTracker } from "@clankermux/test-support";
-import { DatabaseOperations } from "../database-operations";
+import { DatabaseOperations, isFullCheckOverdue } from "../database-operations";
 import { StrategyRepository } from "../repositories/strategy.repository";
 
 const tmpDb = tempDbTracker("test-integrity");
@@ -390,6 +390,110 @@ describe("DatabaseOperations full integrity outcome across restarts", () => {
 		const s = (await restart()).getIntegrityStatus();
 		expect(s.lastFullAttemptAt).toBeNull();
 		expect(s.status).toBe("unchecked");
+	});
+
+	it("keeps the last five completed durations and the last skip cause", async () => {
+		for (const minutes of [10, 11, 12, 13, 14, 15]) {
+			await first.recordIntegrityResult("full", "ok", null, {
+				durationMs: minutes * 60_000,
+			});
+		}
+		await first.recordIntegrityResult("full", "skipped", "stopped", {
+			durationMs: 99 * 60_000,
+			skipCause: "timeout",
+		});
+
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual(
+			[11, 12, 13, 14, 15].map((m) => m * 60_000),
+		);
+		expect(history.lastSkipCause).toBe("timeout");
+	});
+
+	it("a completed check clears the last skip cause", async () => {
+		await first.recordIntegrityResult("full", "skipped", "x", {
+			skipCause: "wal-pressure",
+		});
+		await first.recordIntegrityResult("full", "ok", null, {
+			durationMs: 60_000,
+		});
+		expect((await restart()).getFullCheckHistory().lastSkipCause).toBeNull();
+	});
+
+	it("stamps firstObservedAt once and keeps it across restarts", async () => {
+		const before = Date.now();
+		await first.restoreFullIntegrityStatus();
+		const stamped = first.getFullCheckHistory().firstObservedAt;
+		expect(stamped).toBeGreaterThanOrEqual(before);
+
+		const reopened = await restart();
+		expect(reopened.getFullCheckHistory().firstObservedAt).toBe(stamped);
+	});
+
+	it("reads a row written before history fields existed", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 1_000,
+			result: "ok",
+			error: null,
+			attemptAt: 1_000,
+			skipReason: null,
+		});
+
+		const reopened = await restart();
+		expect(reopened.getIntegrityStatus().lastFullResult).toBe("ok");
+		const history = reopened.getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual([]);
+		expect(history.lastSkipCause).toBeNull();
+		expect(history.firstObservedAt).not.toBeNull();
+	});
+
+	it("ignores malformed history fields without losing the verdict", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 2_000,
+			result: "corrupt",
+			error: "bad page",
+			attemptAt: 2_000,
+			skipReason: null,
+			recentDurationsMs: ["soon", -1],
+			lastSkipCause: "gremlins",
+			firstObservedAt: "yesterday",
+		});
+
+		const reopened = await restart();
+		expect(reopened.getIntegrityStatus().status).toBe("corrupt");
+		const history = reopened.getFullCheckHistory();
+		expect(history.recentDurationsMs).toEqual([]);
+		expect(history.lastSkipCause).toBeNull();
+		expect(typeof history.firstObservedAt).toBe("number");
+	});
+});
+
+describe("isFullCheckOverdue", () => {
+	const HOUR = 60 * 60 * 1000;
+	const now = 1_000 * HOUR;
+
+	it("is overdue 48 h after the last verified full check", () => {
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: now - 47 * HOUR }, null, now),
+		).toBe(false);
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: now - 49 * HOUR }, null, now),
+		).toBe(true);
+	});
+
+	it("is overdue 48 h after first observation when nothing ever completed", () => {
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: null }, now - 49 * HOUR, now),
+		).toBe(true);
+		expect(
+			isFullCheckOverdue({ lastFullCheckAt: null }, now - 2 * HOUR, now),
+		).toBe(false);
+	});
+
+	it("is not overdue before anything was observed", () => {
+		expect(isFullCheckOverdue({ lastFullCheckAt: null }, null, now)).toBe(
+			false,
+		);
 	});
 });
 
