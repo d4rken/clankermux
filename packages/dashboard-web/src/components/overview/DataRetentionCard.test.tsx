@@ -162,9 +162,16 @@ describe("storage usage polling", () => {
 });
 
 describe("cleanupErrorMessage", () => {
-	it("says an integrity check is running for a 409", () => {
-		expect(cleanupErrorMessage(new HttpError(409, "conflict"))).toBe(
-			"An integrity check is running. Try again once it has finished.",
+	it("names what holds the database for a 409", () => {
+		expect(
+			cleanupErrorMessage(new HttpError(409, "integrity check running")),
+		).toBe("An integrity check is running. Try again once it has finished.");
+		expect(
+			cleanupErrorMessage(
+				new HttpError(409, "database cleanup already running"),
+			),
+		).toBe(
+			"A database cleanup is already running. Try again once it has finished.",
 		);
 	});
 

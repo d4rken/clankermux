@@ -210,6 +210,25 @@ describe("runIntegrityCheckInChild: protocol", () => {
 		if (result.ok) return;
 		expect(result.verdict).toBe("corrupt");
 		expect(result.error).not.toContain("foreign_key_check");
+
+		const quick = await runIntegrityCheckInChild(path, {
+			kind: "quick",
+			capMs: 30_000,
+		});
+		expect(quick).toMatchObject({ ok: false, verdict: "corrupt" });
+	});
+
+	it("reports a file that is not a database as corrupt, not as an error", async () => {
+		const path = tmpDb.next();
+		writeFileSync(path, Buffer.alloc(64 * 1024, 0x5a));
+
+		for (const kind of ["quick", "full"] as const) {
+			const result = await runIntegrityCheckInChild(path, {
+				kind,
+				capMs: 30_000,
+			});
+			expect(result).toMatchObject({ ok: false, verdict: "corrupt" });
+		}
 	});
 
 	it("describes FK violations from a bounded read", async () => {

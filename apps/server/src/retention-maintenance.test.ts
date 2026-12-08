@@ -106,6 +106,16 @@ describe("hourly retention maintenance and the gate", () => {
 		expect(db.maintenanceGate.holder()).toBe("integrity");
 	});
 
+	it("names another cleanup when retention already holds the gate", async () => {
+		const db = openDb();
+		db.maintenanceGate.tryAcquire("retention");
+		const log = fakeLog();
+		await runHourlyRetentionMaintenance(db, config, log as unknown as Logger);
+		expect(log.info).toHaveBeenCalledWith(
+			"Periodic cleanup deferred: another cleanup running",
+		);
+	});
+
 	it("releases the gate when nothing was removed, without vacuuming", async () => {
 		const db = openDb();
 		const vacuum = spyOn(db, "incrementalVacuum");

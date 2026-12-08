@@ -71,6 +71,17 @@ describe("createCleanupHandler", () => {
 			expect(dbOps.cleanupOldRequests).not.toHaveBeenCalled();
 		});
 
+		it("names another cleanup when retention already holds the gate", async () => {
+			const dbOps = makeDbOps();
+			dbOps.maintenanceGate.tryAcquire("retention");
+			const response = await createCleanupHandler(dbOps, makeConfig())();
+			expect(response.status).toBe(409);
+			expect(await response.json()).toEqual({
+				error: "database cleanup already running",
+			});
+			expect(dbOps.cleanupOldRequests).not.toHaveBeenCalled();
+		});
+
 		it("holds the gate while it cleans and releases it after", async () => {
 			const dbOps = makeDbOps();
 			let holderDuring = null as string | null;

@@ -37,6 +37,12 @@ export type RetentionConfig = Pick<
  */
 export const INCREMENTAL_VACUUM_PAGES_PER_TICK = 40000;
 
+function gateBusyReason(dbOps: DatabaseOperations): string {
+	return dbOps.maintenanceGate.holder() === "integrity"
+		? "integrity check running"
+		: "another cleanup running";
+}
+
 function retentionWindows(config: RetentionConfig) {
 	return {
 		requestDays: config.getRequestRetentionDays(),
@@ -73,7 +79,7 @@ export async function runHourlyRetentionMaintenance(
 ): Promise<void> {
 	const release = dbOps.maintenanceGate.tryAcquire("retention");
 	if (!release) {
-		log.info("Periodic cleanup deferred: integrity check running");
+		log.info(`Periodic cleanup deferred: ${gateBusyReason(dbOps)}`);
 		return;
 	}
 	const startTime = Date.now();
@@ -116,7 +122,7 @@ export async function runStartupRetentionCleanup(
 	const release = dbOps.maintenanceGate.tryAcquire("retention");
 	if (!release) {
 		log.info(
-			"Startup cleanup skipped: integrity check running; the hourly cleanup will catch up",
+			`Startup cleanup skipped: ${gateBusyReason(dbOps)}; the hourly cleanup will catch up`,
 		);
 		return;
 	}

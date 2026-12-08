@@ -26,7 +26,9 @@ import { Switch } from "../ui/switch";
 /** What a failed "Clean up now" tells the operator. */
 export function cleanupErrorMessage(error: unknown): string {
 	if (error instanceof HttpError && error.status === 409) {
-		return "An integrity check is running. Try again once it has finished.";
+		return error.message === "integrity check running"
+			? "An integrity check is running. Try again once it has finished."
+			: "A database cleanup is already running. Try again once it has finished.";
 	}
 	return "Timed out — on a large database this can take several minutes. Check server logs.";
 }

@@ -10,7 +10,11 @@ export function createCleanupHandler(
 	return async (): Promise<Response> => {
 		const release = dbOps.maintenanceGate.tryAcquire("retention");
 		if (!release) {
-			return jsonResponse({ error: "integrity check running" }, 409);
+			const error =
+				dbOps.maintenanceGate.holder() === "integrity"
+					? "integrity check running"
+					: "database cleanup already running";
+			return jsonResponse({ error }, 409);
 		}
 		try {
 			return await cleanup();
