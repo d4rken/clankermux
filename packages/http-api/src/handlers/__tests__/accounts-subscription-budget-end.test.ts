@@ -25,6 +25,7 @@ const temp = tempDbTracker("accounts-subscription-budget-end");
 const throttlingConfig = {
 	getUsageThrottlingFiveHourEnabled: () => true,
 	getUsageThrottlingWeeklyEnabled: () => true,
+	getPayloadRetentionMs: () => 24 * 60 * 60_000,
 } as unknown as Config;
 
 /** Ranks `order` first-to-last, using the candidate objects it was handed. */

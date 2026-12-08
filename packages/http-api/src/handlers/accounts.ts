@@ -980,6 +980,7 @@ export async function listAccountResponses(
 						// assembler is shared with read-only projections, so a hardcoded
 						// `true` here promised an invariant the code could not keep.
 						{ seedCache: !account.disabled && sideEffects === "management" },
+						config.getPayloadRetentionMs(),
 					);
 					usageData = resolved.data;
 					usageIsLiveCacheEntry = resolved.source === "cache";

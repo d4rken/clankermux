@@ -114,11 +114,13 @@ function makeDbOps(
 const config = {
 	getUsageThrottlingFiveHourEnabled: () => false,
 	getUsageThrottlingWeeklyEnabled: () => false,
+	getPayloadRetentionMs: () => 24 * 60 * 60_000,
 } as unknown as Config;
 
 const throttlingConfig = {
 	getUsageThrottlingFiveHourEnabled: () => true,
 	getUsageThrottlingWeeklyEnabled: () => true,
+	getPayloadRetentionMs: () => 24 * 60 * 60_000,
 } as unknown as Config;
 
 const ACCOUNT_ID = "acc-stale";

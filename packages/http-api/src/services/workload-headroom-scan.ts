@@ -1,3 +1,4 @@
+import type { Config } from "@clankermux/config";
 import {
 	computeWorkloadHeadroom,
 	type WorkloadHeadroomRow,
@@ -31,8 +32,9 @@ export interface WorkloadHeadroomSnapshot {
 
 export async function computeWorkloadHeadroomScan(
 	dbOps: DatabaseOperations,
+	config: Pick<Config, "getPayloadRetentionMs">,
 ): Promise<WorkloadHeadroomSnapshot> {
-	const scan = await computeRunwayScan(dbOps);
+	const scan = await computeRunwayScan(dbOps, config);
 	return {
 		generatedAtMs: scan.generatedAt,
 		horizonMs: scan.horizonMs,

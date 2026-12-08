@@ -87,15 +87,21 @@ async function scanCodexUsageFromPayloads(
 	db: ReturnType<DatabaseOperations["getAdapter"]>,
 	accountId: string,
 	accountName: string,
+	payloadRetentionMs: number,
 ): Promise<CodexPayloadScanOutcome> {
+	// Without the lower bound, an account with no retained payload walks every
+	// request row it ever made before the LIMIT can stop the join.
 	const rows = await db.query<{ id: string; timestamp: number | null }>(
 		`SELECT rp.id, COALESCE(rp.timestamp, r.timestamp) as timestamp
 		 FROM request_payloads rp
 		 JOIN requests r ON rp.id = r.id
-		 WHERE r.account_used = ?
+		 WHERE r.account_used = ? AND r.timestamp >= ?
 		 ORDER BY r.timestamp DESC
 		 LIMIT 20`,
-		[accountId],
+		[
+			accountId,
+			Date.now() - payloadRetentionMs - CODEX_PAYLOAD_SCAN_RETENTION_MARGIN_MS,
+		],
 	);
 
 	const requests = new RequestRepository(db);
@@ -172,6 +178,13 @@ const CODEX_PAYLOAD_SCAN_MEMO_TTL_MS = 10_000;
  */
 const CODEX_PAYLOAD_SCAN_EMPTY_TTL_MS = 10 * 60_000;
 
+/**
+ * Slack past the payload retention window, so a payload the periodic cleanup
+ * has not deleted yet is still found. Counterpart:
+ * `DatabaseOperations.cleanupOldRequests`.
+ */
+const CODEX_PAYLOAD_SCAN_RETENTION_MARGIN_MS = 6 * 60 * 60_000;
+
 interface CodexPayloadScanMemoEntry {
 	/** The evidence the remembered scan was run against. */
 	key: string;
@@ -226,6 +239,7 @@ function scanCodexUsageFromPayloadsMemoized(
 	accountId: string,
 	accountName: string,
 	key: string,
+	payloadRetentionMs: number,
 ): Promise<CodexPayloadScan> {
 	const now = Date.now();
 	sweepCodexPayloadScanMemo(now);
@@ -235,7 +249,12 @@ function scanCodexUsageFromPayloadsMemoized(
 		return memoized.scan.then((outcome) => outcome.found);
 	}
 
-	const scan = scanCodexUsageFromPayloads(db, accountId, accountName);
+	const scan = scanCodexUsageFromPayloads(
+		db,
+		accountId,
+		accountName,
+		payloadRetentionMs,
+	);
 	const entry: CodexPayloadScanMemoEntry = {
 		key,
 		expiresAtMs: now + CODEX_PAYLOAD_SCAN_MEMO_TTL_MS,
@@ -276,12 +295,18 @@ async function scanCodexUsageFromPayloadsForWriter(
 	accountId: string,
 	accountName: string,
 	key: string,
+	payloadRetentionMs: number,
 ): Promise<CodexPayloadScan> {
 	sweepCodexPayloadScanMemo(Date.now());
 	const before = codexPayloadScanMemo.get(accountId);
 	if (before?.empty && before.key === key) return null;
 
-	const outcome = await scanCodexUsageFromPayloads(db, accountId, accountName);
+	const outcome = await scanCodexUsageFromPayloads(
+		db,
+		accountId,
+		accountName,
+		payloadRetentionMs,
+	);
 	// Publish only if the memo entry is unchanged since this scan started; any
 	// replacement installed meanwhile stays.
 	if (
@@ -400,6 +425,9 @@ export interface CodexUsageResolutionPolicy {
  * remembered scans and never seed `usageCache`; writers reuse only
  * conclusively empty scans and run their own scan for any reading they may
  * seed.
+ *
+ * `payloadRetentionMs` is the configured payload retention: the scan only
+ * considers requests young enough to still own a stored payload.
  */
 export async function getCachedOrPersistedCodexUsage(
 	db: ReturnType<DatabaseOperations["getAdapter"]>,
@@ -410,6 +438,7 @@ export async function getCachedOrPersistedCodexUsage(
 	persistedObservedAt: number | null,
 	lastUsed: number | null,
 	policy: CodexUsageResolutionPolicy,
+	payloadRetentionMs: number,
 ): Promise<{
 	data: FullUsageData | null;
 	source: "cache" | "column" | "payload" | null;
@@ -469,12 +498,14 @@ export async function getCachedOrPersistedCodexUsage(
 				accountId,
 				accountName,
 				memoKey,
+				payloadRetentionMs,
 			)
 		: await scanCodexUsageFromPayloadsMemoized(
 				db,
 				accountId,
 				accountName,
 				memoKey,
+				payloadRetentionMs,
 			);
 
 	if (
