@@ -691,12 +691,17 @@ function outgoingBodyFacts(body: Record<string, unknown>): OutgoingBodyFacts {
 	return { model: body.model, switchFieldError: null };
 }
 
+/** False once anything has read or locked `request`'s body. */
+export function isRequestBodyUnread(request: Request): boolean {
+	return !request.bodyUsed && !request.body?.locked;
+}
+
 /**
  * Declares that `request`'s body bytes are exactly `body` serialized as it
  * stands at this call, so {@link enforceOutgoingModel} can check this request
  * without parsing its bytes again. The facts are read now, so a later edit of
  * `body` cannot reach them. A clone or a rebuilt request is a different object
- * and gets the byte check.
+ * and gets the byte check, and so does this one once its body was read.
  */
 export function noteSerializedRequestBody(
 	request: Request,
@@ -712,7 +717,9 @@ export async function enforceOutgoingModel(
 	request: Request,
 	expectedModel: string,
 ): Promise<string> {
-	let facts = serializedBodies.get(request);
+	let facts = isRequestBodyUnread(request)
+		? serializedBodies.get(request)
+		: undefined;
 	if (!facts) {
 		let body: unknown;
 		try {

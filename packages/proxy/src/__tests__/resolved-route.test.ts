@@ -181,6 +181,26 @@ describe("enforceOutgoingModel on a body noted as the request's serialization", 
 		expect(await enforceOutgoingModel(sent, "gpt-6-astra")).toBe("gpt-6-astra");
 	});
 
+	it("refuses a noted request whose body was read or locked since", async () => {
+		const body = { model: "gpt-6-astra" };
+		const read = request(body);
+		noteSerializedRequestBody(read, body);
+		await read.text();
+		await expect(enforceOutgoingModel(read, "gpt-6-astra")).rejects.toThrow(
+			"Cannot verify serialized upstream request model",
+		);
+		const locked = request(body);
+		noteSerializedRequestBody(locked, body);
+		const reader = locked.body?.getReader();
+		try {
+			await expect(enforceOutgoingModel(locked, "gpt-6-astra")).rejects.toThrow(
+				"Cannot verify serialized upstream request model",
+			);
+		} finally {
+			reader?.releaseLock();
+		}
+	});
+
 	it("checks the bytes of a clone or a rebuilt request, which carry no note", async () => {
 		// The note deliberately disagrees with the bytes, so only a byte check
 		// rejects.

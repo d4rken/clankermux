@@ -118,6 +118,7 @@ import { excludeModelForRequest } from "../request-model-exclusions";
 import {
 	getAttemptTarget,
 	getResolvedRoute,
+	isRequestBodyUnread,
 	noteSerializedRequestBody,
 	RoutingPolicyError,
 	rejectModelSwitchFields,
@@ -1799,7 +1800,8 @@ export async function proxyWithAccount(
 		const untransformedBody =
 			jsonBody &&
 			!nativeUpstreamAttempt &&
-			transformedRequest === providerRequest
+			transformedRequest === providerRequest &&
+			isRequestBodyUnread(transformedRequest)
 				? serializedBody
 				: null;
 		const transformedBodyText =

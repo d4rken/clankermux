@@ -257,6 +257,32 @@ describe("outgoing body on the attempt path", () => {
 		}
 	});
 
+	it("fails closed before dispatch when a transform consumed the body and returned the request", async () => {
+		const provider = getProvider("anthropic");
+		if (!provider) throw new Error("anthropic provider is not registered");
+		const transform = spyOn(
+			provider,
+			"transformRequestBody",
+		).mockImplementation(async (request: Request) => {
+			await request.json();
+			return request;
+		});
+		try {
+			upstreamFetch(() => answer());
+			const ctx = makeContext([makeAnthropicAccount()]);
+			// The give-up terminal throws; the dispatcher turns it into a 503.
+			await expect(send(ctx)).rejects.toThrow("All accounts failed");
+			const { routingAttempts } = await import("./fixtures/routing-harness");
+			expect(transform).toHaveBeenCalled();
+			expect(globalThis.fetch).not.toHaveBeenCalled();
+			expect(
+				routingAttempts(ctx).filter((a) => a.kind === "upstream_send"),
+			).toEqual([]);
+		} finally {
+			transform.mockRestore();
+		}
+	});
+
 	it("checks the bytes of a request rebuilt to strip cache_control", async () => {
 		const rejector = makeAnthropicAccount({ name: "Rejector", priority: 1 });
 		// The first request teaches the proxy that this account refuses
