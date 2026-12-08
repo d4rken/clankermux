@@ -672,23 +672,69 @@ export function rejectModelSwitchFields(body: Record<string, unknown>): void {
 		rejectModelSwitchFields(extra);
 	}
 }
+/** What {@link enforceOutgoingModel} needs from a body, taken when it was sent. */
+interface OutgoingBodyFacts {
+	model: unknown;
+	switchFieldError: RoutingPolicyError | null;
+}
+
+const serializedBodies = new WeakMap<Request, OutgoingBodyFacts>();
+
+function outgoingBodyFacts(body: Record<string, unknown>): OutgoingBodyFacts {
+	try {
+		rejectModelSwitchFields(body);
+	} catch (error) {
+		if (error instanceof RoutingPolicyError)
+			return { model: body.model, switchFieldError: error };
+		throw error;
+	}
+	return { model: body.model, switchFieldError: null };
+}
+
+/** False once anything has read or locked `request`'s body. */
+export function isRequestBodyUnread(request: Request): boolean {
+	return !request.bodyUsed && !request.body?.locked;
+}
+
+/**
+ * Declares that `request`'s body bytes are exactly `body` serialized as it
+ * stands at this call, so {@link enforceOutgoingModel} can check this request
+ * without parsing its bytes again. The facts are read now, so a later edit of
+ * `body` cannot reach them. A clone or a rebuilt request is a different object
+ * and gets the byte check, and so does this one once its body was read.
+ */
+export function noteSerializedRequestBody(
+	request: Request,
+	body: Readonly<Record<string, unknown>>,
+): void {
+	serializedBodies.set(
+		request,
+		outgoingBodyFacts(body as Record<string, unknown>),
+	);
+}
+
 export async function enforceOutgoingModel(
 	request: Request,
 	expectedModel: string,
 ): Promise<string> {
-	let body: unknown;
-	try {
-		body = await request.clone().json();
-	} catch {
-		throw new RoutingPolicyError(
-			"Cannot verify serialized upstream request model",
-		);
+	let facts = isRequestBodyUnread(request)
+		? serializedBodies.get(request)
+		: undefined;
+	if (!facts) {
+		let body: unknown;
+		try {
+			body = await request.clone().json();
+		} catch {
+			throw new RoutingPolicyError(
+				"Cannot verify serialized upstream request model",
+			);
+		}
+		if (!body || typeof body !== "object" || Array.isArray(body))
+			throw new RoutingPolicyError("Upstream request must be a JSON object");
+		facts = outgoingBodyFacts(body as Record<string, unknown>);
 	}
-	if (!body || typeof body !== "object" || Array.isArray(body))
-		throw new RoutingPolicyError("Upstream request must be a JSON object");
-	const object = body as Record<string, unknown>;
-	rejectModelSwitchFields(object);
-	if (object.model !== expectedModel)
+	if (facts.switchFieldError) throw facts.switchFieldError;
+	if (facts.model !== expectedModel)
 		throw new RoutingPolicyError(
 			`Upstream transformation changed the authorized model ${expectedModel}`,
 		);

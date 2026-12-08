@@ -29,6 +29,19 @@ export const EVENT_LOOP_WARN_THRESHOLD_MS = 250;
 export const EVENT_LOOP_ERROR_THRESHOLD_MS = 2000;
 /** Ticks kept in the rolling window (~1 minute at the 1s tick interval). */
 const RECENT_WINDOW_TICKS = 60;
+/** A noted phase shorter than this is never named on a lag line. */
+export const BLOCKING_PHASE_MIN_MS = 50;
+/** Noted phases kept for attribution. */
+const BLOCKING_PHASE_SLOTS = 8;
+
+/** One synchronous section a caller timed, kept to name it on a lag line. */
+interface BlockingPhase {
+	phase: string;
+	endedAt: number;
+	durationMs: number;
+	requestId: string;
+	bodyBytes: number | null;
+}
 
 /** Minimal log sink — injectable for tests; defaults to the real Logger. */
 interface LagLogSink {
@@ -70,6 +83,8 @@ export class EventLoopMonitor {
 	private maxLagMs = 0;
 	/** Max lag since the last drainSnapshotMaxLagMs() call. */
 	private snapshotMaxLagMs = 0;
+	/** The latest noted phases, oldest first. */
+	private readonly phases: BlockingPhase[] = [];
 
 	constructor(options: EventLoopMonitorOptions = {}) {
 		this.tickIntervalMs = options.tickIntervalMs ?? EVENT_LOOP_TICK_INTERVAL_MS;
@@ -126,7 +141,28 @@ export class EventLoopMonitor {
 		}
 		const lagMs = Math.max(0, nowMs - this.lastTickAt - this.tickIntervalMs);
 		this.lastTickAt = nowMs;
-		this.recordLag(lagMs);
+		this.recordLag(lagMs, nowMs);
+	}
+
+	/**
+	 * Record a synchronous section that started at `startedAtMs` (this
+	 * monitor's clock) and ends now. One at or above
+	 * {@link BLOCKING_PHASE_MIN_MS} that ends inside a later lag is named on
+	 * that lag's log line:
+	 *
+	 *   Event loop unresponsive for ~466ms [ingest 290ms req=f2105aae 22.6MB; attempt 180ms req=f2105aae]
+	 */
+	notePhase(
+		phase: string,
+		startedAtMs: number,
+		requestId: string,
+		bodyBytes: number | null,
+	): void {
+		const endedAt = this.now();
+		const durationMs = endedAt - startedAtMs;
+		if (durationMs < BLOCKING_PHASE_MIN_MS) return;
+		this.phases.push({ phase, endedAt, durationMs, requestId, bodyBytes });
+		if (this.phases.length > BLOCKING_PHASE_SLOTS) this.phases.shift();
 	}
 
 	/** Current lag stats (cheap; safe to call from a request handler). */
@@ -152,7 +188,22 @@ export class EventLoopMonitor {
 		return max;
 	}
 
-	private recordLag(lagMs: number): void {
+	/** " [phase …; …]" for the phases that ended inside this lag, or "". */
+	private phasesWithin(lagMs: number, nowMs: number): string {
+		const named = this.phases
+			.filter((entry) => entry.endedAt >= nowMs - lagMs)
+			.map(
+				(entry) =>
+					`${entry.phase} ${Math.round(entry.durationMs)}ms req=${entry.requestId.slice(0, 8)}${
+						entry.bodyBytes === null
+							? ""
+							: ` ${(entry.bodyBytes / 1e6).toFixed(1)}MB`
+					}`,
+			);
+		return named.length === 0 ? "" : ` [${named.join("; ")}]`;
+	}
+
+	private recordLag(lagMs: number, nowMs: number): void {
 		this.lastLagMs = lagMs;
 		if (lagMs > this.maxLagMs) this.maxLagMs = lagMs;
 		if (lagMs > this.snapshotMaxLagMs) this.snapshotMaxLagMs = lagMs;
@@ -167,10 +218,12 @@ export class EventLoopMonitor {
 			// whenever the process was merely descheduled or stopped inside the VM.
 			// CPU starvation produces bursts of these that no code change explains.
 			this.log.error(
-				`Event loop unresponsive for ~${Math.round(lagMs)}ms (>= ${this.errorThresholdMs}ms) — HTTP serving was frozen for that period`,
+				`Event loop unresponsive for ~${Math.round(lagMs)}ms (>= ${this.errorThresholdMs}ms) — HTTP serving was frozen for that period${this.phasesWithin(lagMs, nowMs)}`,
 			);
 		} else if (lagMs >= this.warnThresholdMs) {
-			this.log.warn(`Event loop unresponsive for ~${Math.round(lagMs)}ms`);
+			this.log.warn(
+				`Event loop unresponsive for ~${Math.round(lagMs)}ms${this.phasesWithin(lagMs, nowMs)}`,
+			);
 		}
 	}
 }
@@ -195,6 +248,20 @@ export function startEventLoopMonitor(): EventLoopMonitor {
 	}
 	activeMonitor.start();
 	return activeMonitor;
+}
+
+/**
+ * {@link EventLoopMonitor.notePhase} on the process-wide monitor; a no-op
+ * when it was never started. `startedAtMs` comes from `performance.now()`,
+ * the monitor's clock.
+ */
+export function noteBlockingPhase(
+	phase: string,
+	startedAtMs: number,
+	requestId: string,
+	bodyBytes: number | null,
+): void {
+	activeMonitor?.notePhase(phase, startedAtMs, requestId, bodyBytes);
 }
 
 /** Stop the process-wide monitor (no-op when never started). */

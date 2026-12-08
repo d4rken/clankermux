@@ -1892,7 +1892,7 @@ describe("RequestRecorder — cache-measurement threading", () => {
 			makeMeta({
 				sessionKey: "anon:11111111-2222-3333-4444-555555555555",
 				cachePrefixHashes: {
-					v: 2,
+					v: 3,
 					bp: ["aaaaaaaaaaaaaaaa"],
 					n: 2,
 					tail: ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"],
@@ -1906,7 +1906,7 @@ describe("RequestRecorder — cache-measurement threading", () => {
 		const call = h.dbOps.saveRequestCalls[0];
 		expect(call.sessionKey).toBe("anon:11111111-2222-3333-4444-555555555555");
 		expect(call.cachePrefixHashes).toEqual({
-			v: 2,
+			v: 3,
 			bp: ["aaaaaaaaaaaaaaaa"],
 			n: 2,
 			tail: ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"],

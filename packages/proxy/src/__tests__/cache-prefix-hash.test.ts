@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { Hash } from "node:crypto";
 import {
 	type CachePrefixCapture,
 	computeCachePrefixHashes,
@@ -61,7 +62,7 @@ function tailAt(c: CachePrefixCapture, i: number): string | null {
 describe("computeCachePrefixHashes", () => {
 	test("emits breakpoint digests in walk order and one tail digest per message", () => {
 		const c = capture(claudeCodeBody());
-		expect(c.v).toBe(2);
+		expect(c.v).toBe(3);
 		expect(c.bp).toHaveLength(3);
 		expect(c.n).toBe(2);
 		expect(c.tail).toHaveLength(2);
@@ -290,4 +291,115 @@ describe("computeCachePrefixHashes", () => {
 		};
 		expect(capture(a).bp).not.toEqual(capture(b).bp);
 	});
+	test("hashed-bytes guard: never serialises or hashes a base64 payload", () => {
+		const data = "G".repeat(500_000);
+		const body = screenshotBody([data, data, data, data], "document");
+		const update = spyOn(Hash.prototype, "update");
+		const stringify = spyOn(JSON, "stringify");
+		try {
+			capture(body);
+			expect(update).toHaveBeenCalled();
+			expect(stringify).toHaveBeenCalled();
+			let hashed = 0;
+			for (const [chunk] of update.mock.calls)
+				hashed +=
+					typeof chunk === "string"
+						? Buffer.byteLength(chunk)
+						: (chunk as Uint8Array).byteLength;
+			expect(hashed).toBeLessThan(data.length);
+			for (const result of stringify.mock.results)
+				expect(String(result.value).length).toBeLessThan(data.length);
+		} finally {
+			update.mockRestore();
+			stringify.mockRestore();
+		}
+	});
+
+	test("a screenshot's bytes still commit the digests", () => {
+		const one = "H".repeat(50_000);
+		const other = `${"H".repeat(49_999)}I`;
+		const a = capture(screenshotBody([one, one]));
+		expect(capture(screenshotBody([one, one]))).toEqual(a);
+		const b = capture(screenshotBody([one, other]));
+		expect(b.bp).not.toEqual(a.bp);
+		expect(b.tail[0]).toBe(a.tail[0]);
+		expect(b.tail[1]).not.toBe(a.tail[1]);
+		const c = capture(screenshotBody([one, `${one}H`]));
+		expect(c.tail[1]).not.toBe(a.tail[1]);
+	});
+
+	// Rows persist these digests and offline joins compare them across
+	// releases. If this fails after a Bun upgrade, Bun.hash changed: bump v.
+	test("v3 golden digests", () => {
+		const data = "iVBORw0KGgo=".repeat(64);
+		expect(Bun.hash(data).toString(16)).toBe("60b1f7fb7af14f04");
+		expect(
+			computeCachePrefixHashes({
+				model: "claude-opus-5-5",
+				system: [
+					{ type: "text", text: "s", cache_control: { type: "ephemeral" } },
+				],
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: { type: "base64", media_type: "image/png", data },
+							},
+							{
+								type: "text",
+								text: "what is this?",
+								cache_control: { type: "ephemeral" },
+							},
+						],
+					},
+				],
+			}),
+		).toEqual({
+			v: 3,
+			bp: ["e32e1c7bc4787701", "9ebda68a0131a585"],
+			n: 1,
+			tail: ["3cb20676ea8c45e0"],
+		});
+	});
+
+	test("a document payload is fingerprinted like an image", () => {
+		const one = "J".repeat(10_000);
+		const other = `K${"J".repeat(9_999)}`;
+		expect(capture(screenshotBody([one], "document")).tail).not.toEqual(
+			capture(screenshotBody([other], "document")).tail,
+		);
+	});
 });
+
+/** One user message per payload, each a tool_result carrying one attachment;
+ * the last message holds the only message breakpoint. */
+function screenshotBody(
+	payloads: string[],
+	kind: "image" | "document" = "image",
+): Record<string, unknown> {
+	return {
+		model: "m",
+		system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+		messages: payloads.map((data, i) => ({
+			role: "user",
+			content: [
+				{
+					type: "tool_result",
+					tool_use_id: `toolu_${i}`,
+					content: [
+						{ type: "text", text: "captured" },
+						{
+							type: kind,
+							source: { type: "base64", media_type: "image/png", data },
+						},
+					],
+					...(i === payloads.length - 1
+						? { cache_control: { type: "ephemeral" } }
+						: {}),
+				},
+			],
+		})),
+	};
+}

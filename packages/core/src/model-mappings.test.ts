@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
 	codexAccountFitsRequest,
 	codexAccountFitsRequestUnmargined,
@@ -775,6 +775,88 @@ describe("measureContentBlock (binary-payload aware block measurement)", () => {
 			documentPayloadChars: 0,
 		});
 	});
+
+	test("a payload's JSON escapes (MIME line breaks) are payload, not chars", () => {
+		const data = `${"QUJD".repeat(19)}\n${"REVG".repeat(19)}\r\n`;
+		const image = (payload: string) => ({
+			type: "tool_result",
+			content: [
+				{
+					type: "image",
+					source: { type: "base64", media_type: "image/png", data: payload },
+				},
+			],
+		});
+		const measured = measureContentBlock(image(data));
+		expect(measured.imagePayloadChars).toBe(data.length);
+		expect(measured.chars).toBe(jsonLen(image("")));
+	});
+
+	test("a tool_result nested in a tool_result is still recognised", () => {
+		const data = "E".repeat(20_000);
+		const block = {
+			type: "tool_result",
+			content: [
+				{
+					type: "tool_result",
+					content: [
+						{ type: "image", source: { type: "url", url: "https://x.test" } },
+						{
+							type: "document",
+							source: { type: "base64", media_type: "application/pdf", data },
+						},
+					],
+				},
+			],
+		};
+		const measured = measureContentBlock(block);
+		expect(measured).toEqual({
+			chars: jsonLen(block) - data.length,
+			imageCount: 1,
+			imagePayloadChars: 0,
+			documentPayloadChars: data.length,
+		});
+	});
+
+	test("a block JSON.stringify cannot serialise measures 0 chars", () => {
+		const block = {
+			type: "image",
+			source: { type: "base64", media_type: "image/png", data: "QUJD" },
+			extra: 1n,
+		};
+		expect(measureContentBlock(block).chars).toBe(0);
+	});
+
+	// The ingest walk runs this on every block of every request.
+	test("never serialises a base64 payload", () => {
+		const data = "F".repeat(100_000);
+		const image = {
+			type: "image",
+			source: { type: "base64", media_type: "image/png", data },
+		};
+		const document = {
+			type: "document",
+			source: { type: "base64", media_type: "application/pdf", data },
+		};
+		const blocks = [
+			image,
+			document,
+			{ type: "tool_result", content: [{ type: "text", text: "s" }, image] },
+		];
+		const stringify = spyOn(JSON, "stringify");
+		try {
+			for (const block of blocks) measureContentBlock(block);
+			expect(stringify).toHaveBeenCalled();
+			const longest = Math.max(
+				...stringify.mock.results.map((r) =>
+					typeof r.value === "string" ? r.value.length : 0,
+				),
+			);
+			expect(longest).toBeLessThan(data.length);
+		} finally {
+			stringify.mockRestore();
+		}
+	});
 });
 
 describe("measureBodyForEstimate (semantic-position payload stripping)", () => {
@@ -881,6 +963,84 @@ describe("measureBodyForEstimate (semantic-position payload stripping)", () => {
 		const before = structuredClone(body);
 		measureBodyForEstimate(body);
 		expect(body).toEqual(before);
+	});
+
+	test("agrees with measureContentBlock on a payload's JSON escapes", () => {
+		const withData = (data: string) => ({
+			model: "m",
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							content: [
+								{
+									type: "image",
+									source: { type: "base64", media_type: "image/png", data },
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		const data = `${"QUJD".repeat(19)}\n${"REVG".repeat(19)}\r\n`;
+		const measured = measureBodyForEstimate(withData(data));
+		expect(measured.imagePayloadChars).toBe(data.length);
+		expect(measured.textChars).toBe(jsonLen(withData("")));
+	});
+
+	test("never serialises a base64 payload", () => {
+		const data = "F".repeat(100_000);
+		const body = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "image",
+							source: { type: "base64", media_type: "image/png", data },
+						},
+					],
+				},
+			],
+		};
+		const stringify = spyOn(JSON, "stringify");
+		try {
+			measureBodyForEstimate(body);
+			expect(stringify).toHaveBeenCalled();
+			for (const result of stringify.mock.results)
+				expect(String(result.value).length).toBeLessThan(data.length);
+		} finally {
+			stringify.mockRestore();
+		}
+	});
+
+	test("a stringify failure still propagates", () => {
+		expect(() => measureBodyForEstimate({ messages: [], extra: 1n })).toThrow();
+		// The same through the stripped copy, which only a payload causes.
+		expect(() =>
+			measureBodyForEstimate({
+				extra: 1n,
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: {
+									type: "base64",
+									media_type: "image/png",
+									data: "QQ==",
+								},
+								extra: 2n,
+							},
+						],
+					},
+				],
+			}),
+		).toThrow();
 	});
 });
 

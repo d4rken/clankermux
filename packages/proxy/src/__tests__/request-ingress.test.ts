@@ -5,7 +5,16 @@
  * field is pinned independently of the proxy pipeline that consumes it.
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
+import * as core from "@clankermux/core";
 import {
 	GATE_CHARS_PER_TOKEN,
 	GATE_OUTPUT_RESERVE_CAP,
@@ -351,7 +360,7 @@ describe("ingestProxyRequest", () => {
 				"anon:11111111-2222-3333-4444-555555555555",
 			);
 			const capture = result.context.requestMeta.cachePrefixHashes;
-			expect(capture?.v).toBe(2);
+			expect(capture?.v).toBe(3);
 			expect(capture?.bp).toHaveLength(1);
 			expect(capture?.bp[0]).toMatch(/^[0-9a-f]{16}$/);
 			expect(capture?.n).toBe(1);
@@ -848,5 +857,84 @@ describe("ingestProxyRequest", () => {
 				result.context.bumpIdleTimeout();
 			}).not.toThrow();
 		});
+	});
+});
+
+describe("ingestProxyRequest blocking-phase attribution", () => {
+	it("notes its synchronous section with the request id and body size", async () => {
+		const note = spyOn(core, "noteBlockingPhase");
+		try {
+			const body = JSON.stringify({
+				model: MODEL,
+				max_tokens: 16,
+				messages: [{ role: "user", content: "hi" }],
+			});
+			const result = await ingestProxyRequest(
+				new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body,
+				}),
+				urlFor("/v1/messages"),
+				makeCtx(),
+				null,
+				false,
+			);
+			if (result.kind !== "context") throw new Error("expected a context");
+			expect(note).toHaveBeenCalledTimes(1);
+			const [phase, startedAt, requestId, bytes] = note.mock.calls[0] ?? [];
+			expect(phase).toBe("ingest");
+			expect(startedAt).toBeLessThanOrEqual(performance.now());
+			expect(requestId).toBe(result.context.requestMeta.id);
+			expect(bytes).toBe(Buffer.byteLength(body));
+		} finally {
+			note.mockRestore();
+		}
+	});
+
+	it("notes it on a 400 rejection too, without a request id", async () => {
+		const rejected = [
+			() =>
+				new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ model: MODEL, event_type: "x" }),
+				}),
+			() => {
+				const req = new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						model: MODEL,
+						messages: [{ role: "user", content: "hi" }],
+					}),
+				});
+				setNativeResponsesRequestContext(req, {
+					nativeBody: JSON.stringify({ model: "", input: "hello" }),
+				});
+				return req;
+			},
+		];
+		for (const build of rejected) {
+			const note = spyOn(core, "noteBlockingPhase");
+			try {
+				const req = build();
+				const bytes = Buffer.byteLength(await req.clone().text());
+				const result = await ingestProxyRequest(
+					req,
+					urlFor("/v1/messages"),
+					makeCtx(),
+					null,
+					false,
+				);
+				expect(result.kind).toBe("response");
+				expect(note).toHaveBeenCalledTimes(1);
+				expect(note.mock.calls[0]?.[0]).toBe("ingest");
+				expect(note.mock.calls[0]?.[2]).toBe("-");
+				expect(note.mock.calls[0]?.[3]).toBe(bytes);
+			} finally {
+				note.mockRestore();
+			}
+		}
 	});
 });

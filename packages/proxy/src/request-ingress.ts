@@ -3,6 +3,7 @@ import {
 	estimateContextWindowTokens,
 	estimateRequestTokens,
 	NETWORK,
+	noteBlockingPhase,
 	trackClaudeCliStainlessHeaders,
 	trackClientVersion,
 } from "@clankermux/core";
@@ -173,6 +174,8 @@ export async function ingestProxyRequest(
 
 	// 3. Prepare request body
 	const { buffer: requestBodyBuffer } = await prepareRequestBody(req);
+	// Synchronous from here to the return, so a stall inside it is this request's.
+	const syncStartedAt = performance.now();
 	const requestBodyContext = new RequestBodyContext(requestBodyBuffer);
 
 	// Extract model from request body for family detection (used by combo routing)
@@ -303,6 +306,7 @@ export async function ingestProxyRequest(
 						)?.event_name,
 					},
 				);
+				noteRejectedIngest(syncStartedAt, requestBodyBuffer);
 				return {
 					kind: "response",
 					response: new Response(
@@ -367,6 +371,7 @@ export async function ingestProxyRequest(
 				throw new Error("Missing native model");
 			effectiveRequestModel = native.model;
 		} catch {
+			noteRejectedIngest(syncStartedAt, requestBodyBuffer);
 			return {
 				kind: "response",
 				response: Response.json(
@@ -445,6 +450,12 @@ export async function ingestProxyRequest(
 		requestMeta.sdkBridgeLegId = sdkBridgeInner.legId;
 	}
 
+	noteBlockingPhase(
+		"ingest",
+		syncStartedAt,
+		requestMeta.id,
+		requestBodyBuffer?.byteLength ?? null,
+	);
 	return {
 		kind: "context",
 		context: {
@@ -463,6 +474,11 @@ export async function ingestProxyRequest(
 			canRearmIdleTimeout: nativeResponsesCtx === undefined,
 		},
 	};
+}
+
+/** The ingest phase of a request answered with a 400, which gets no row or id. */
+function noteRejectedIngest(startedAt: number, body: ArrayBuffer | null): void {
+	noteBlockingPhase("ingest", startedAt, "-", body?.byteLength ?? null);
 }
 
 /**

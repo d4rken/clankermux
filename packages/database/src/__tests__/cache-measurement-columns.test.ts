@@ -79,7 +79,7 @@ describe("requests cache-measurement columns", () => {
 			requestData({
 				sessionKey: "key1:abc-session",
 				cachePrefixHashes: {
-					v: 2,
+					v: 3,
 					bp: ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"],
 					n: 3,
 					tail: ["cccccccccccccccc"],
@@ -89,7 +89,7 @@ describe("requests cache-measurement columns", () => {
 		const row = readRow(db);
 		expect(row?.session_key).toBe("key1:abc-session");
 		expect(row?.cache_prefix_hashes).toBe(
-			'{"v":2,"bp":["aaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbb"],"n":3,"tail":["cccccccccccccccc"]}',
+			'{"v":3,"bp":["aaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbb"],"n":3,"tail":["cccccccccccccccc"]}',
 		);
 	});
 
@@ -105,7 +105,7 @@ describe("requests cache-measurement columns", () => {
 			requestData({
 				sessionKey: "anon:s1",
 				cachePrefixHashes: {
-					v: 2,
+					v: 3,
 					bp: ["cccccccccccccccc"],
 					n: 1,
 					tail: ["dddddddddddddddd"],
@@ -116,7 +116,7 @@ describe("requests cache-measurement columns", () => {
 		const row = readRow(db);
 		expect(row?.session_key).toBe("anon:s1");
 		expect(row?.cache_prefix_hashes).toBe(
-			'{"v":2,"bp":["cccccccccccccccc"],"n":1,"tail":["dddddddddddddddd"]}',
+			'{"v":3,"bp":["cccccccccccccccc"],"n":1,"tail":["dddddddddddddddd"]}',
 		);
 	});
 
@@ -128,7 +128,7 @@ describe("requests cache-measurement columns", () => {
 			requestData({
 				sessionKey: "anon:s1",
 				cachePrefixHashes: {
-					v: 2,
+					v: 3,
 					bp: ["aaaaaaaaaaaaaaaa"],
 					n: 20,
 					tail: ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"],
@@ -144,7 +144,7 @@ describe("requests cache-measurement columns", () => {
 				 FROM requests WHERE id = 'req-1'`,
 			)
 			.get() as { v: number; n: number; tail_len: number; last_tail: string };
-		expect(derived.v).toBe(2);
+		expect(derived.v).toBe(3);
 		expect(derived.n).toBe(20);
 		expect(derived.tail_len).toBe(2);
 		expect(derived.last_tail).toBe("cccccccccccccccc");

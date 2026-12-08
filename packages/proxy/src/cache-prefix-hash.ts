@@ -1,4 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
+import { replaceBase64Payloads } from "@clankermux/core";
 import type { CachePrefixCapture } from "@clankermux/types";
 
 /**
@@ -64,6 +65,15 @@ import type { CachePrefixCapture } from "@clankermux/types";
  * breakpoint block is hashed, in BOTH chains. The digests are therefore
  * invariant to `injectCacheTtl1h` and to ttl differences generally, and the
  * message chain is additionally invariant to where the markers sit at all.
+ * A base64 image or document payload is hashed as a short stand-in (v3), its
+ * length plus `Bun.hash` (wyhash as of Bun 1.4), never as its bytes:
+ *
+ *   data:"iVBORw0KGgo…" (350 KB)  is hashed as  data:"b64:350124:9f3c51e0a2b4d871"
+ *
+ * A digest still changes when any payload byte does, short of a hash
+ * collision. The "v3 golden digests" test pins the output, so a runtime whose
+ * `Bun.hash` differs fails there instead of silently breaking joins.
+ *
  * `tool_choice` and `thinking` are hashed between the system and message
  * sections because changing them invalidates MESSAGE-level cache breakpoints
  * only (Anthropic's documented invalidation scope; the keepalive scheduler
@@ -178,7 +188,8 @@ class PrefixHashWalk {
 	 * is a chain point for the breakpoint chain only (up to the cap — later
 	 * breakpoints still chain, they are just not stored).
 	 */
-	block(kind: string, blockValue: unknown): void {
+	block(kind: string, value: unknown): void {
+		const blockValue = replaceBase64Payloads(value, payloadStandIn);
 		if (isEphemeralBreakpoint(blockValue)) {
 			const { cache_control: _stripped, ...rest } = blockValue;
 			this.unit(kind, JSON.stringify(rest));
@@ -206,12 +217,16 @@ class PrefixHashWalk {
 	finish(): CachePrefixCapture | null {
 		if (this.breakpoints.length === 0) return null;
 		return {
-			v: 2,
+			v: 3,
 			bp: this.breakpoints,
 			n: this.messageCount,
 			tail: this.tail,
 		};
 	}
+}
+
+function payloadStandIn(data: string): string {
+	return `b64:${data.length}:${Bun.hash(data).toString(16)}`;
 }
 
 function seedHasher(seed: string, previousDigest: Buffer | null): Hash {
