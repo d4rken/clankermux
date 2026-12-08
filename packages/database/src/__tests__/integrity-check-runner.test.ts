@@ -8,7 +8,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	closeSync,
 	existsSync,
@@ -274,15 +274,22 @@ describe("runIntegrityCheckInChild: protocol", () => {
 	it("reports error when the child breaks the output protocol", async () => {
 		const path = tmpDb.next();
 		new Database(path).close();
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
 		const result = await runIntegrityCheckInChild(path, {
 			kind: "quick",
 			capMs: 30_000,
 			testOverrides: { scriptPath: fixture("junk") },
 		});
+		const logged = warn.mock.calls.map((call) => call.join(" ")).join("\n");
+		warn.mockRestore();
+		expect(logged).toContain("fixture: wrote junk");
 		expect(result.ok).toBe(false);
 		if (result.ok) return;
 		expect(result.verdict).toBe("error");
-		expect(result.error).toContain("fixture: wrote junk");
+		// stderr goes to the log, never into the recorded (and served) reason.
+		expect(result.error).toBe(
+			"integrity check child gave no result (exit code 0)",
+		);
 	});
 
 	it("drains a child that writes far past a pipe buffer to stderr", async () => {

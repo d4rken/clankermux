@@ -5,8 +5,8 @@
  *
  * Background: bun:sqlite's busy handler waits at the C level (usleep) — the
  * entire Bun event loop freezes for however long busy_timeout is whenever a
- * main-thread call hits SQLITE_BUSY (e.g. while the vacuum/integrity worker
- * holds the write lock). The async retry layer (BunSqlAdapter.withBusyRetry)
+ * main-thread call hits SQLITE_BUSY (e.g. while the vacuum worker holds the
+ * write lock). The async retry layer (BunSqlAdapter.withBusyRetry)
  * turns SQLITE_BUSY into non-blocking setTimeout retries, so the C-level wait
  * buys nothing the retry loop does not already do, without the freeze.
  *

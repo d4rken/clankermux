@@ -203,12 +203,8 @@ export const STARTUP_BUSY_TIMEOUT_MS = 10_000;
  * handle: `journal_mode = WAL` needs a lock, and on a rollback-journal database
  * a concurrent writer blocks it.
  *
- * Note: `PRAGMA integrity_check` is NOT run here. The check is moved to a
- * background worker (see `packages/proxy/src/integrity-scheduler.ts`) so it
- * doesn't gate startup — on a multi-GB DB it can block the event loop for
- * tens of seconds. The scheduler runs `quick_check` every few hours and a
- * full `integrity_check` daily, surfacing corruption through `/api/storage`
- * and the dashboard "Storage Integrity" card.
+ * Note: `PRAGMA integrity_check` is NOT run here: on a multi-GB DB it would
+ * gate startup. See `packages/proxy/src/integrity-scheduler.ts`.
  */
 function configureSqlite(db: Database, config: DatabaseConfig): void {
 	try {
@@ -467,6 +463,7 @@ const SKIP_CAUSES: readonly IntegritySkipCause[] = [
 export interface FullCheckHistory {
 	/** Durations of the last completed (ok or corrupt) full checks, oldest first. */
 	recentDurationsMs: number[];
+	/** Why the last attempt was skipped; a timeout is kept until a check completes. */
 	lastSkipCause: IntegritySkipCause | null;
 	/** When this database was first seen by an integrity scheduler. */
 	firstObservedAt: number | null;
@@ -982,7 +979,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 * In-flight state is tracked ONLY via `runningKind`, deliberately decoupled
 	 * from the collapsed `status`. Overwriting `status` with `"running"` here
 	 * would make an existing `corrupt` verdict (and its cross-dashboard banner)
-	 * vanish for up to the full worker timeout every time a recheck starts —
+	 * vanish for the whole run every time a recheck starts —
 	 * exactly when the operator most needs to keep seeing it. The last verified
 	 * `status` therefore persists across a running recheck; consumers detect
 	 * "in flight" from `runningKind != null`. (`"running"` remains in the
@@ -1097,7 +1094,11 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		const history = this.fullCheckHistory;
 		history.firstObservedAt ??= now;
 		if (result === "skipped") {
-			history.lastSkipCause = meta?.skipCause ?? "error";
+			// A timeout stays until a check completes, so a different skip in
+			// between can't drop the next cap back to one that already failed.
+			if (history.lastSkipCause !== "timeout") {
+				history.lastSkipCause = meta?.skipCause ?? "error";
+			}
 			return;
 		}
 		history.lastSkipCause = null;

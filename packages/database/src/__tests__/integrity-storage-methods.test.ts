@@ -410,6 +410,23 @@ describe("DatabaseOperations full integrity outcome across restarts", () => {
 		expect(history.lastSkipCause).toBe("timeout");
 	});
 
+	it("keeps a timeout through later skips until a check completes", async () => {
+		await first.recordIntegrityResult("full", "skipped", "x", {
+			skipCause: "timeout",
+		});
+		await first.recordIntegrityResult("full", "skipped", "y", {
+			skipCause: "wal-pressure",
+		});
+		expect(first.getFullCheckHistory().lastSkipCause).toBe("timeout");
+		await first.recordIntegrityResult("full", "ok", null, {
+			durationMs: 60_000,
+		});
+		await first.recordIntegrityResult("full", "skipped", "z", {
+			skipCause: "wal-pressure",
+		});
+		expect(first.getFullCheckHistory().lastSkipCause).toBe("wal-pressure");
+	});
+
 	it("a completed check clears the last skip cause", async () => {
 		await first.recordIntegrityResult("full", "skipped", "x", {
 			skipCause: "wal-pressure",

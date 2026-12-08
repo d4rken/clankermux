@@ -285,12 +285,15 @@ export async function runIntegrityCheckInChild(
 			base.exitSignal !== null
 				? `killed by ${base.exitSignal}`
 				: `exit code ${exitCode}`;
+		// stderr can carry paths and stack traces; the recorded reason is
+		// served by the unauthenticated /health, so it stays in the log.
 		const tail = err.trim();
+		if (tail) console.warn(`Integrity check child stderr (${how}):`, tail);
 		return {
 			...base,
 			ok: false,
 			verdict: "error",
-			error: `integrity check child gave no result (${how})${tail ? `: ${tail}` : ""}`,
+			error: `integrity check child gave no result (${how})`,
 		};
 	} finally {
 		// The verdict is known by now; a leftover empty directory must not

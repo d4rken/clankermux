@@ -30,6 +30,8 @@ const SCHEDULE_HOUR = 6;
 const SCHEDULE_MINUTE = 30;
 /** Longest a check waits for a running cleanup before giving up. */
 const GATE_WAIT_MS = 15 * 60 * 1000;
+/** Quick checks scan less than full ones; their history is not kept. */
+const QUICK_CHECK_CAP_MS = 30 * 60 * 1000;
 /** How soon a daily run that found another check running tries again. */
 const BLOCKED_RETRY_MS = 15 * 60 * 1000;
 
@@ -234,11 +236,16 @@ const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
 function describeRun(
 	run: IntegrityRunResult,
 	capMs: number,
-	recentDurationsMs: readonly number[],
+	/** Full-check durations, or null for a quick check. */
+	recentDurationsMs: readonly number[] | null,
 ): CheckOutcome & { skipCause?: IntegritySkipCause } {
 	if (run.ok) return { result: "ok", error: null };
 	switch (run.verdict) {
 		case "timeout": {
+			const limit = `Stopped at the ${minutes(capMs)} min time limit`;
+			if (recentDurationsMs === null) {
+				return { result: "skipped", skipCause: "timeout", error: `${limit}.` };
+			}
 			const recent =
 				recentDurationsMs.length > 0
 					? `recent checks took ${minutes(Math.min(...recentDurationsMs))}–${minutes(Math.max(...recentDurationsMs))} min`
@@ -246,7 +253,7 @@ function describeRun(
 			return {
 				result: "skipped",
 				skipCause: "timeout",
-				error: `Stopped at the ${minutes(capMs)} min time limit; ${recent}.`,
+				error: `${limit}; ${recent}.`,
 			};
 		}
 		case "wal-pressure":
@@ -326,9 +333,14 @@ async function runCheckLocked(
 		}
 		try {
 			const history = dbOps.getFullCheckHistory();
-			const capMs = integrityCheckCapMs(history);
+			const capMs =
+				kind === "quick" ? QUICK_CHECK_CAP_MS : integrityCheckCapMs(history);
 			const run = await deps.runChild(dbPath, { kind, capMs });
-			const outcome = describeRun(run, capMs, history.recentDurationsMs);
+			const outcome = describeRun(
+				run,
+				capMs,
+				kind === "quick" ? null : history.recentDurationsMs,
+			);
 			return await record(
 				{ result: outcome.result, error: outcome.error },
 				outcome.result === "skipped"

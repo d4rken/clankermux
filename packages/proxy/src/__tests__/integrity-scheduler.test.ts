@@ -311,6 +311,22 @@ describe("running a check", () => {
 		);
 	});
 
+	it("gives quick checks their own cap and a timeout message without full durations", async () => {
+		const db = openDb();
+		for (const minutes of [21, 23, 22]) {
+			await db.recordIntegrityResult("full", "ok", null, {
+				durationMs: minutes * MIN,
+			});
+		}
+		const runChild = mock<RunChild>(async () => failedRun("timeout"));
+
+		const outcome = await runOnDemand(db, "quick", deps(runChild));
+
+		expect(runChild.mock.calls[0]?.[1]).toMatchObject({ capMs: 30 * MIN });
+		expect(outcome.error).toBe("Stopped at the 30 min time limit.");
+		expect(db.getFullCheckHistory().recentDurationsMs).toHaveLength(3);
+	});
+
 	it("words WAL pressure differently before and after the child started", async () => {
 		const db = openDb();
 		const running = await runOnDemand(

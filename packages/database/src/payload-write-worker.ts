@@ -119,8 +119,8 @@ export type PayloadWriteResponse =
 export const PAYLOAD_WRITER_CACHE_SIZE_KIB = -65536;
 
 /**
- * Real busy timeout — unlike the vacuum/integrity workers (which use 0/200 ms
- * and simply skip a contended tick) a payload write MUST land, so this
+ * Real busy timeout — unlike the vacuum worker (which uses 0/200 ms and
+ * simply skips a contended tick) a payload write MUST land, so this
  * connection waits for the writer slot. Blocking here costs nothing: the worker
  * has no event loop to protect.
  */
