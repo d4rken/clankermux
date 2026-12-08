@@ -681,7 +681,7 @@ describe("handleProxy prologue wiring", () => {
 			expect(recorded[0].sessionKey).toBe(
 				`${CLAUDE_CODE_TEST_KEY}:${SESSION_ID}`,
 			);
-			expect(recorded[0].cachePrefixHashes?.v).toBe(2);
+			expect(recorded[0].cachePrefixHashes?.v).toBe(3);
 			expect(recorded[0].cachePrefixHashes?.bp).toHaveLength(1);
 			expect(recorded[0].cachePrefixHashes?.bp[0]).toMatch(/^[0-9a-f]{16}$/);
 			expect(recorded[0].cachePrefixHashes?.n).toBe(1);

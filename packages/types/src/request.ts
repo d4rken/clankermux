@@ -56,7 +56,7 @@ export type ProjectAttributionSource =
  */
 export interface CachePrefixCapture {
 	/** Shape version; bumped on any change to the hash layout. */
-	v: 2;
+	v: 3;
 	/** Breakpoint-chain digests (16-hex each), walk order, capped at 8. */
 	bp: string[];
 	/** Total number of messages walked. */

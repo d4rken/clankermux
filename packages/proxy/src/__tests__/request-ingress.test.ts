@@ -351,7 +351,7 @@ describe("ingestProxyRequest", () => {
 				"anon:11111111-2222-3333-4444-555555555555",
 			);
 			const capture = result.context.requestMeta.cachePrefixHashes;
-			expect(capture?.v).toBe(2);
+			expect(capture?.v).toBe(3);
 			expect(capture?.bp).toHaveLength(1);
 			expect(capture?.bp[0]).toMatch(/^[0-9a-f]{16}$/);
 			expect(capture?.n).toBe(1);
