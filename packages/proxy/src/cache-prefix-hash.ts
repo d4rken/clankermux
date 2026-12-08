@@ -65,14 +65,14 @@ import type { CachePrefixCapture } from "@clankermux/types";
  * breakpoint block is hashed, in BOTH chains. The digests are therefore
  * invariant to `injectCacheTtl1h` and to ttl differences generally, and the
  * message chain is additionally invariant to where the markers sit at all.
- * A base64 image or document payload is hashed as a fixed-size stand-in
- * (v3), its length plus a 64-bit wyhash, never as its bytes:
+ * A base64 image or document payload is hashed as a short stand-in (v3), its
+ * length plus `Bun.hash` (wyhash as of Bun 1.4), never as its bytes:
  *
  *   data:"iVBORw0KGgo…" (350 KB)  is hashed as  data:"b64:350124:9f3c51e0a2b4d871"
  *
- * Screenshots re-sent every turn otherwise put tens of MB through two
- * sha256 chains per request. A digest still changes when any payload byte
- * does, short of a wyhash collision, which a measurement can afford.
+ * A digest still changes when any payload byte does, short of a hash
+ * collision. The "v3 golden digests" test pins the output, so a runtime whose
+ * `Bun.hash` differs fails there instead of silently breaking joins.
  *
  * `tool_choice` and `thinking` are hashed between the system and message
  * sections because changing them invalidates MESSAGE-level cache breakpoints

@@ -298,6 +298,8 @@ describe("computeCachePrefixHashes", () => {
 		const stringify = spyOn(JSON, "stringify");
 		try {
 			capture(body);
+			expect(update).toHaveBeenCalled();
+			expect(stringify).toHaveBeenCalled();
 			let hashed = 0;
 			for (const [chunk] of update.mock.calls)
 				hashed +=
@@ -324,6 +326,42 @@ describe("computeCachePrefixHashes", () => {
 		expect(b.tail[1]).not.toBe(a.tail[1]);
 		const c = capture(screenshotBody([one, `${one}H`]));
 		expect(c.tail[1]).not.toBe(a.tail[1]);
+	});
+
+	// Rows persist these digests and offline joins compare them across
+	// releases. If this fails after a Bun upgrade, Bun.hash changed: bump v.
+	test("v3 golden digests", () => {
+		const data = "iVBORw0KGgo=".repeat(64);
+		expect(Bun.hash(data).toString(16)).toBe("60b1f7fb7af14f04");
+		expect(
+			computeCachePrefixHashes({
+				model: "claude-opus-5-5",
+				system: [
+					{ type: "text", text: "s", cache_control: { type: "ephemeral" } },
+				],
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "image",
+								source: { type: "base64", media_type: "image/png", data },
+							},
+							{
+								type: "text",
+								text: "what is this?",
+								cache_control: { type: "ephemeral" },
+							},
+						],
+					},
+				],
+			}),
+		).toEqual({
+			v: 3,
+			bp: ["e32e1c7bc4787701", "9ebda68a0131a585"],
+			n: 1,
+			tail: ["3cb20676ea8c45e0"],
+		});
 	});
 
 	test("a document payload is fingerprinted like an image", () => {
