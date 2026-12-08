@@ -185,7 +185,7 @@ export async function runIntegrityCheckInChild(
 			stderr: "pipe",
 		});
 		activeChildren.add(proc);
-		void proc.exited.finally(() => activeChildren.delete(proc));
+		const trackedExit = proc.exited.finally(() => activeChildren.delete(proc));
 		if (!exitHookInstalled) {
 			exitHookInstalled = true;
 			process.on("exit", killActiveIntegrityChildren);
@@ -229,7 +229,7 @@ export async function runIntegrityCheckInChild(
 
 		let exited: number | "gave-up";
 		try {
-			exited = await Promise.race([proc.exited, gaveUp]);
+			exited = await Promise.race([trackedExit, gaveUp]);
 		} finally {
 			polling = false;
 			clearTimeout(capTimer);
