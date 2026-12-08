@@ -444,7 +444,85 @@ describe("DatabaseOperations full integrity outcome across restarts", () => {
 		const history = reopened.getFullCheckHistory();
 		expect(history.recentDurationsMs).toEqual([]);
 		expect(history.lastSkipCause).toBeNull();
-		expect(history.firstObservedAt).not.toBeNull();
+		// The old row's last attempt proves the database was seen by then.
+		expect(history.firstObservedAt).toBe(1_000);
+	});
+
+	it("starts the overdue clock now for a row with no attempt either", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: null,
+			result: null,
+			error: null,
+			attemptAt: null,
+			skipReason: null,
+		});
+		const before = Date.now();
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBeGreaterThanOrEqual(before);
+	});
+
+	it("drops a firstObservedAt no Date can hold", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: 3_000,
+			result: "ok",
+			error: null,
+			attemptAt: 3_000,
+			skipReason: null,
+			firstObservedAt: 1e100,
+		});
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBe(3_000);
+		expect(() =>
+			new Date(history.firstObservedAt ?? 0).toISOString(),
+		).not.toThrow();
+	});
+
+	it("applies a full result recorded during the restore after the stored row", async () => {
+		await first.recordIntegrityResult("full", "corrupt", "row 7 missing");
+		await first.dispose();
+
+		const realGet = StrategyRepository.prototype.getStrategy;
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockImplementation(async function (
+			this: StrategyRepository,
+			...args: Parameters<StrategyRepository["getStrategy"]>
+		) {
+			await Bun.sleep(30);
+			return realGet.apply(this, args);
+		});
+		second = new DatabaseOperations(path);
+		const restore = second.restoreFullIntegrityStatus();
+		const skip = second.recordIntegrityResult("full", "skipped", "too big", {
+			skipCause: "size",
+		});
+		await Promise.all([restore, skip]);
+		get.mockRestore();
+
+		const s = second.getIntegrityStatus();
+		expect(s.status).toBe("corrupt");
+		expect(s.lastFullError).toBe("row 7 missing");
+		expect(s.lastFullSkipReason).toBe("too big");
+
+		await second.dispose();
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		expect(second.getIntegrityStatus().lastFullResult).toBe("corrupt");
+	});
+
+	it("writes nothing when the stored row cannot be read", async () => {
+		await first.dispose();
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockRejectedValue(new Error("database is locked"));
+		const set = spyOn(StrategyRepository.prototype, "set");
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		get.mockRestore();
+		expect(set).not.toHaveBeenCalled();
+		set.mockRestore();
 	});
 
 	it("ignores malformed history fields without losing the verdict", async () => {

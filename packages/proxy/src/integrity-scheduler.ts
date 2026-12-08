@@ -30,6 +30,8 @@ const SCHEDULE_HOUR = 6;
 const SCHEDULE_MINUTE = 30;
 /** Longest a check waits for a running cleanup before giving up. */
 const GATE_WAIT_MS = 15 * 60 * 1000;
+/** How soon a daily run that found another check running tries again. */
+const BLOCKED_RETRY_MS = 15 * 60 * 1000;
 
 /**
  * Defensive ceiling on the DB size an AUTOMATIC integrity check will scan.
@@ -174,6 +176,22 @@ export function startIntegrityScheduler(
 
 	let stopped = false;
 	let timer: unknown;
+	let retryTimer: unknown;
+	// Until the day's check gets the mutex, retry every 15 min, but never into
+	// the next day's slot.
+	const runDaily = (nextSlotAt: number) => {
+		void runScheduledIntegrityCheck(dbOps, logger, deps)
+			.then((ran) => {
+				if (ran || stopped || now() + BLOCKED_RETRY_MS >= nextSlotAt) return;
+				logger.warn(
+					`Daily full integrity check deferred: another check is running; retrying in ${minutes(BLOCKED_RETRY_MS)} min`,
+				);
+				retryTimer = setTimer(() => runDaily(nextSlotAt), BLOCKED_RETRY_MS);
+			})
+			.catch((error) => {
+				logger.error("Full integrity check threw", error);
+			});
+	};
 	const arm = (afterMs: number) => {
 		if (stopped) return;
 		const at = nextBerlinRunAt(afterMs);
@@ -182,10 +200,9 @@ export function startIntegrityScheduler(
 			() => {
 				// Base the next slot on this one, so a timer that fires a little
 				// early can't pick the same 06:30 again.
-				arm(Math.max(now(), at) + 60_000);
-				void runScheduledIntegrityCheck(dbOps, logger, deps).catch((error) => {
-					logger.error("Full integrity check threw", error);
-				});
+				const nextFrom = Math.max(now(), at) + 60_000;
+				arm(nextFrom);
+				runDaily(nextBerlinRunAt(nextFrom));
 			},
 			Math.max(0, at - now()),
 		);
@@ -195,6 +212,7 @@ export function startIntegrityScheduler(
 	return () => {
 		stopped = true;
 		if (timer !== undefined) clearTimer(timer);
+		if (retryTimer !== undefined) clearTimer(retryTimer);
 		killActiveIntegrityChildren();
 		logger.info("Integrity scheduler stopped");
 	};
@@ -357,16 +375,16 @@ async function runInProcess(
 		: { result: "corrupt", error: out };
 }
 
-/** The daily timer's check: a full check that honours the size ceiling. */
+/**
+ * The daily timer's check: a full check that honours the size ceiling.
+ * Resolves false, having done nothing, when another check holds the mutex.
+ */
 export async function runScheduledIntegrityCheck(
 	dbOps: DatabaseOperations,
 	logger: Logger = new Logger("IntegrityScheduler"),
 	deps: IntegrityCheckDeps = defaultDeps,
-): Promise<void> {
-	if (!dbOps.markIntegrityCheckRunning("full")) {
-		logger.info("Skipping the daily full check: another check is running");
-		return;
-	}
+): Promise<boolean> {
+	if (!dbOps.markIntegrityCheckRunning("full")) return false;
 	logger.info("Running full integrity check...");
 	const { result, error } = await runCheckLocked(
 		dbOps,
@@ -384,6 +402,7 @@ export async function runScheduledIntegrityCheck(
 			"Database corruption detected. Check database integrity from the dashboard (System → Storage / Integrity) or review these server logs for details.",
 		);
 	}
+	return true;
 }
 
 /**

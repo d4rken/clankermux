@@ -490,6 +490,8 @@ function parseStoredFullIntegrity(
 ): StoredFullIntegrity | null {
 	const isTime = (v: unknown): v is number =>
 		typeof v === "number" && Number.isFinite(v);
+	const isDate = (v: unknown): v is number =>
+		isTime(v) && !Number.isNaN(new Date(v).getTime());
 	const time = (v: unknown) => v === null || isTime(v);
 	const text = (v: unknown) => v === null || typeof v === "string";
 	const { checkAt, result, error, attemptAt, skipReason } = config;
@@ -517,7 +519,7 @@ function parseStoredFullIntegrity(
 		lastSkipCause: SKIP_CAUSES.includes(cause as IntegritySkipCause)
 			? (cause as IntegritySkipCause)
 			: null,
-		firstObservedAt: isTime(config.firstObservedAt)
+		firstObservedAt: isDate(config.firstObservedAt)
 			? config.firstObservedAt
 			: null,
 	};
@@ -625,6 +627,8 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		lastSkipCause: null,
 		firstObservedAt: null,
 	};
+	/** The startup restore while it runs; full results wait for it. */
+	private fullRestoreInFlight: Promise<void> | null = null;
 	/** One maintenance operation at a time: retention cleanup or an integrity check. */
 	readonly maintenanceGate = new MaintenanceGate();
 	/**
@@ -1024,6 +1028,13 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		detail?: string | null,
 		meta?: { durationMs?: number; skipCause?: IntegritySkipCause },
 	): Promise<void> {
+		// Applied before the stored row is read, a full result would make the
+		// restore skip that row and then overwrite it, verdict included.
+		if (kind === "full" && this.fullRestoreInFlight) {
+			return this.fullRestoreInFlight.then(() =>
+				this.recordIntegrityResult(kind, result, detail, meta),
+			);
+		}
 		const now = Date.now();
 		if (kind === "full") this.recordFullCheckHistory(result, now, meta);
 		const next: IntegrityStatus = {
@@ -1134,7 +1145,16 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 * The first call on a database with no `firstObservedAt` stamps and stores
 	 * it.
 	 */
-	async restoreFullIntegrityStatus(): Promise<void> {
+	restoreFullIntegrityStatus(): Promise<void> {
+		if (this.fullRestoreInFlight) return this.fullRestoreInFlight;
+		const restore = this.loadFullIntegrityStatus().finally(() => {
+			this.fullRestoreInFlight = null;
+		});
+		this.fullRestoreInFlight = restore;
+		return restore;
+	}
+
+	private async loadFullIntegrityStatus(): Promise<void> {
 		let stored: StoredFullIntegrity | null = null;
 		let loaded = false;
 		try {
@@ -1152,8 +1172,12 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			history.lastSkipCause = stored.lastSkipCause;
 		}
 		const stamp = stored?.firstObservedAt == null;
+		// A row from before firstObservedAt existed still proves an attempt.
 		history.firstObservedAt =
-			stored?.firstObservedAt ?? history.firstObservedAt ?? Date.now();
+			stored?.firstObservedAt ??
+			stored?.attemptAt ??
+			history.firstObservedAt ??
+			Date.now();
 
 		if (stored && !ranHere) this.applyStoredFullIntegrity(stored);
 		// Only write once the stored row was read: a write after a failed read

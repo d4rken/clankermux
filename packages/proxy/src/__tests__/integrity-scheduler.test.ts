@@ -205,6 +205,58 @@ describe("startIntegrityScheduler", () => {
 		expect(runChild.mock.calls[0]?.[1]).toMatchObject({ kind: "full" });
 		stop();
 	});
+
+	it("retries a daily run that found another check running", async () => {
+		const db = openDb();
+		const runChild = mock<RunChild>(async () => okRun());
+		const timers = fakeTimers();
+		let now = Date.parse("2026-12-08T05:30:00Z") - 1000;
+
+		const stop = startIntegrityScheduler(db, {
+			now: () => now,
+			...timers,
+			deps: deps(runChild),
+		});
+		db.markIntegrityCheckRunning("quick");
+		now += 1000;
+		timers.armed[0]?.run();
+		// armed[1] is tomorrow's slot; the retry follows once the run reports.
+		while (timers.armed.length < 3) await Bun.sleep(5);
+		expect(timers.armed[2]?.delayMs).toBe(15 * MIN);
+		expect(runChild).not.toHaveBeenCalled();
+
+		await db.recordIntegrityResult("quick", "ok");
+		now += 15 * MIN;
+		timers.armed[2]?.run();
+		while (db.getIntegrityStatus().lastFullResult === null) {
+			await Bun.sleep(5);
+		}
+		expect(runChild).toHaveBeenCalledTimes(1);
+		expect(timers.armed).toHaveLength(3);
+		stop();
+	});
+
+	it("stops retrying before the next day's slot", async () => {
+		const db = openDb();
+		const timers = fakeTimers();
+		let now = Date.parse("2026-12-08T05:30:00Z") - 1000;
+		const stop = startIntegrityScheduler(db, {
+			now: () => now,
+			...timers,
+			deps: deps(mock<RunChild>(async () => okRun())),
+		});
+		db.markIntegrityCheckRunning("quick");
+		now += 1000;
+		timers.armed[0]?.run();
+		while (timers.armed.length < 3) await Bun.sleep(5);
+
+		// Still blocked 10 min before tomorrow's slot: no further retry.
+		now = Date.parse("2026-12-09T05:20:00Z");
+		timers.armed[2]?.run();
+		await Bun.sleep(30);
+		expect(timers.armed).toHaveLength(3);
+		stop();
+	});
 });
 
 describe("running a check", () => {
@@ -473,7 +525,9 @@ describe("automatic-check size ceiling", () => {
 		const db = openDb();
 		db.markIntegrityCheckRunning("quick");
 		const runChild = mock<RunChild>(async () => okRun());
-		await runScheduledIntegrityCheck(db, undefined, deps(runChild));
+		expect(
+			await runScheduledIntegrityCheck(db, undefined, deps(runChild)),
+		).toBe(false);
 		expect(runChild).not.toHaveBeenCalled();
 		expect(db.getIntegrityStatus().runningKind).toBe("quick");
 	});
