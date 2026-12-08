@@ -13,6 +13,7 @@ import {
 	MODEL_SUBSTITUTION_SUPPRESSION_REASON,
 	NETWORK,
 	normalizeAnthropicUsage,
+	noteBlockingPhase,
 	PAUSE_REASON_NEEDS_REAUTH,
 	PAUSE_REASON_SUBSCRIPTION_EXPIRED,
 	resolveModelMaxContextWindow,
@@ -1524,6 +1525,7 @@ export async function proxyWithAccount(
 		}
 
 		// Patch the frozen routing target before provider conversion.
+		const bodyStartedAt = performance.now();
 		const baseBodyContext =
 			requestBodyContext ?? new RequestBodyContext(requestBodyBuffer);
 		const originalBody = baseBodyContext.getParsedJson();
@@ -1550,6 +1552,12 @@ export async function proxyWithAccount(
 			meta: requestMeta,
 		});
 		const effectiveBodyBuffer = effectiveBodyContext.getBuffer();
+		noteBlockingPhase(
+			"attempt",
+			bodyStartedAt,
+			requestMeta.id,
+			effectiveBodyBuffer?.byteLength ?? null,
+		);
 
 		// A distinct attempt mode, branched before anything below touches the
 		// account: the bridge's own model calls do the staging, token handling

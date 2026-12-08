@@ -7,6 +7,7 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
+import * as core from "@clankermux/core";
 import { getProvider } from "@clankermux/providers";
 import { makeAccount as canonicalAccount } from "@clankermux/test-support";
 import type { Account } from "@clankermux/types";
@@ -159,6 +160,7 @@ const cacheControlRejection = () =>
 
 /** Bodies that reached `fetch`, in order. Read without cloning. */
 let sent: Array<Record<string, unknown>> = [];
+let sentBytes: number[] = [];
 /** Upstream-bound requests something cloned before the send. */
 let upstreamClones = 0;
 let originalFetch: typeof globalThis.fetch;
@@ -166,8 +168,9 @@ let cloneSpy: ReturnType<typeof spyOn> | null = null;
 
 function upstreamFetch(...responses: Array<() => Response>) {
 	globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-		const request = input as Request;
-		sent.push(JSON.parse(await request.text()));
+		const text = await (input as Request).text();
+		sentBytes.push(Buffer.byteLength(text));
+		sent.push(JSON.parse(text));
 		const next = responses[Math.min(sent.length, responses.length) - 1];
 		return next ? next() : answer();
 	}) as never;
@@ -180,6 +183,7 @@ function hasCacheControl(body: Record<string, unknown>): boolean {
 beforeEach(() => {
 	originalFetch = globalThis.fetch;
 	sent = [];
+	sentBytes = [];
 	upstreamClones = 0;
 	const clone = Request.prototype.clone;
 	cloneSpy = spyOn(Request.prototype, "clone").mockImplementation(function (
@@ -204,6 +208,26 @@ describe("outgoing body on the attempt path", () => {
 		expect(sent).toHaveLength(1);
 		expect(sent[0]?.model).toBe(MODEL);
 		expect(upstreamClones).toBe(0);
+	});
+
+	it("notes the body preparation as an attempt phase", async () => {
+		const note = spyOn(core, "noteBlockingPhase");
+		try {
+			upstreamFetch(() => answer());
+			expect((await send(makeContext([makeAnthropicAccount()]))).status).toBe(
+				200,
+			);
+			const attempts = note.mock.calls.filter(([phase]) => phase === "attempt");
+			expect(attempts).toHaveLength(1);
+			const [, startedAt, requestId, bytes] = attempts[0] ?? [];
+			const ingest = note.mock.calls.find(([phase]) => phase === "ingest");
+			expect(startedAt).toBeLessThanOrEqual(performance.now());
+			expect(ingest).toBeDefined();
+			expect(requestId).toBe(ingest?.[2] ?? "");
+			expect(bytes).toBe(sentBytes[0]);
+		} finally {
+			note.mockRestore();
+		}
 	});
 
 	it("still refuses a provider transform that rewrites the model", async () => {

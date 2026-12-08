@@ -14,6 +14,7 @@ import {
 	EVENT_LOOP_WARN_THRESHOLD_MS,
 	EventLoopMonitor,
 	getEventLoopStats,
+	noteBlockingPhase,
 	startEventLoopMonitor,
 	stopEventLoopMonitor,
 } from "../event-loop-monitor";
@@ -39,6 +40,11 @@ function makeHarness(opts?: {
 		monitor,
 		warns,
 		errors,
+		now: () => nowMs,
+		/** Advance the clock without ticking (time spent inside a block). */
+		advance(elapsedMs: number) {
+			nowMs += elapsedMs;
+		},
 		/** Advance the clock and fire one tick. */
 		tickAfter(elapsedMs: number) {
 			nowMs += elapsedMs;
@@ -233,6 +239,70 @@ describe("EventLoopMonitor", () => {
 			} finally {
 				stopEventLoopMonitor();
 			}
+		});
+	});
+
+	describe("blocking-phase attribution", () => {
+		const REQ = "f2105aae-2086-4937-ac2f-dc19997caa78";
+
+		/** One stall: idle until the tick is due, then `phases` back to back. */
+		function stall(phases: Array<[string, number, number | null]>) {
+			const h = makeHarness();
+			h.tickAfter(0);
+			h.advance(1000);
+			for (const [phase, ms, bytes] of phases) {
+				const startedAt = h.now();
+				h.advance(ms);
+				h.monitor.notePhase(phase, startedAt, REQ, bytes);
+			}
+			h.monitor.tick();
+			return h;
+		}
+
+		it("names the phases that ran inside the stall", () => {
+			const h = stall([
+				["ingest", 290, 22_640_000],
+				["attempt", 180, null],
+			]);
+			expect(h.warns).toEqual([
+				"Event loop unresponsive for ~470ms [ingest 290ms req=f2105aae 22.6MB; attempt 180ms req=f2105aae]",
+			]);
+		});
+
+		it("leaves out phases under 50 ms and phases that ended before the stall", () => {
+			const h = makeHarness();
+			h.tickAfter(0);
+			const early = h.now();
+			h.advance(400);
+			h.monitor.notePhase("ingest", early, REQ, 1);
+			h.advance(600);
+			const short = h.now();
+			h.advance(49);
+			h.monitor.notePhase("attempt", short, REQ, null);
+			h.advance(300);
+			h.monitor.tick();
+			expect(h.warns).toEqual(["Event loop unresponsive for ~349ms"]);
+		});
+
+		it("keeps only the latest eight phases", () => {
+			const h = stall(
+				Array.from({ length: 10 }, (_, i) => [`p${i}`, 60, null]),
+			);
+			expect(h.warns[0]).not.toContain("p1 ");
+			expect(h.warns[0]).toContain("p2 60ms");
+			expect(h.warns[0]).toContain("p9 60ms");
+		});
+
+		it("appends to the error line too", () => {
+			const h = stall([["ingest", 2600, null]]);
+			expect(h.errors[0]).toContain("[ingest 2600ms req=f2105aae]");
+		});
+
+		it("noteBlockingPhase is a no-op without a started monitor", () => {
+			stopEventLoopMonitor();
+			expect(() =>
+				noteBlockingPhase("ingest", performance.now(), REQ, 1),
+			).not.toThrow();
 		});
 	});
 });

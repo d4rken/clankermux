@@ -151,6 +151,7 @@ export {
 	ValidationError,
 } from "./errors";
 export {
+	BLOCKING_PHASE_MIN_MS,
 	drainEventLoopSnapshotMaxLagMs,
 	EVENT_LOOP_ERROR_THRESHOLD_MS,
 	EVENT_LOOP_TICK_INTERVAL_MS,
@@ -158,6 +159,7 @@ export {
 	EventLoopMonitor,
 	type EventLoopMonitorOptions,
 	getEventLoopStats,
+	noteBlockingPhase,
 	startEventLoopMonitor,
 	stopEventLoopMonitor,
 } from "./event-loop-monitor";
