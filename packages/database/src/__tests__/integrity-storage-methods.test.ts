@@ -528,6 +528,42 @@ describe("DatabaseOperations full integrity outcome across restarts", () => {
 		expect(second.getIntegrityStatus().lastFullResult).toBe("corrupt");
 	});
 
+	it("ignores an unrepresentable legacy attemptAt when seeding the clock", async () => {
+		await first.setStrategy("integrity:full", {
+			checkAt: null,
+			result: null,
+			error: null,
+			attemptAt: 1e100,
+			skipReason: null,
+		});
+		const before = Date.now();
+		const history = (await restart()).getFullCheckHistory();
+		expect(history.firstObservedAt).toBeGreaterThanOrEqual(before);
+		expect(history.firstObservedAt).toBeLessThan(before + 60_000);
+	});
+
+	it("does not write a skip over a stored row it could not read", async () => {
+		await first.recordIntegrityResult("full", "corrupt", "row 7 missing");
+		await first.dispose();
+
+		const get = spyOn(
+			StrategyRepository.prototype,
+			"getStrategy",
+		).mockRejectedValue(new Error("database is locked"));
+		second = new DatabaseOperations(path);
+		const restore = second.restoreFullIntegrityStatus();
+		const skip = second.recordIntegrityResult("full", "skipped", "too big", {
+			skipCause: "size",
+		});
+		await Promise.all([restore, skip]);
+		get.mockRestore();
+
+		await second.dispose();
+		second = new DatabaseOperations(path);
+		await second.restoreFullIntegrityStatus();
+		expect(second.getIntegrityStatus().lastFullResult).toBe("corrupt");
+	});
+
 	it("writes nothing when the stored row cannot be read", async () => {
 		await first.dispose();
 		const get = spyOn(

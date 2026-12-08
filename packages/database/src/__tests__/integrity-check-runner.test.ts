@@ -26,6 +26,7 @@ import { join, relative } from "node:path";
 import { tempDbTracker } from "@clankermux/test-support";
 import {
 	boundReportedError,
+	MAX_REPORTED_ERROR_BYTES,
 	parseChildResult,
 } from "../integrity-check-protocol";
 import {
@@ -369,6 +370,9 @@ describe("child result protocol", () => {
 		for (const huge of ["\u0001".repeat(200_000), "é".repeat(200_000)]) {
 			const error = boundReportedError(huge);
 			expect(error.endsWith(" (truncated)")).toBe(true);
+			expect(Buffer.byteLength(JSON.stringify(error))).toBeLessThanOrEqual(
+				MAX_REPORTED_ERROR_BYTES,
+			);
 			const line = JSON.stringify({ ok: false, verdict: "corrupt", error });
 			expect(Buffer.byteLength(line)).toBeLessThan(64 * 1024);
 			expect(parseChildResult(line)).toMatchObject({ verdict: "corrupt" });

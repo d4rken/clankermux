@@ -257,6 +257,30 @@ describe("startIntegrityScheduler", () => {
 		expect(timers.armed).toHaveLength(3);
 		stop();
 	});
+
+	it("drops a retry that fires after the next day's slot", async () => {
+		const db = openDb();
+		const runChild = mock<RunChild>(async () => okRun());
+		const timers = fakeTimers();
+		let now = Date.parse("2026-12-08T05:30:00Z") - 1000;
+		const stop = startIntegrityScheduler(db, {
+			now: () => now,
+			...timers,
+			deps: deps(runChild),
+		});
+		db.markIntegrityCheckRunning("quick");
+		now += 1000;
+		timers.armed[0]?.run();
+		while (timers.armed.length < 3) await Bun.sleep(5);
+
+		// The host slept through the night; the mutex is free again.
+		await db.recordIntegrityResult("quick", "ok");
+		now = Date.parse("2026-12-09T05:31:00Z");
+		timers.armed[2]?.run();
+		await Bun.sleep(30);
+		expect(runChild).not.toHaveBeenCalled();
+		stop();
+	});
 });
 
 describe("running a check", () => {

@@ -182,6 +182,9 @@ export function startIntegrityScheduler(
 	// Until the day's check gets the mutex, retry every 15 min, but never into
 	// the next day's slot.
 	const runDaily = (nextSlotAt: number) => {
+		// A retry that fires late (host asleep, stalled loop) leaves the next
+		// slot to the next day's own timer.
+		if (stopped || now() >= nextSlotAt) return;
 		void runScheduledIntegrityCheck(dbOps, logger, deps)
 			.then((ran) => {
 				if (ran || stopped || now() + BLOCKED_RETRY_MS >= nextSlotAt) return;

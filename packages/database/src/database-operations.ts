@@ -448,6 +448,15 @@ const FULL_INTEGRITY_STRATEGY = "integrity:full";
 /** How many completed full-check durations size the next check's time limit. */
 const FULL_CHECK_DURATIONS_KEPT = 5;
 
+/** A finite epoch-ms value that a Date can hold (toISOString won't throw). */
+function isValidDate(v: unknown): v is number {
+	return (
+		typeof v === "number" &&
+		Number.isFinite(v) &&
+		!Number.isNaN(new Date(v).getTime())
+	);
+}
+
 /** A full check older than this, or none this long after first boot, is overdue. */
 export const FULL_CHECK_OVERDUE_MS = 48 * 60 * 60 * 1000;
 
@@ -487,8 +496,6 @@ function parseStoredFullIntegrity(
 ): StoredFullIntegrity | null {
 	const isTime = (v: unknown): v is number =>
 		typeof v === "number" && Number.isFinite(v);
-	const isDate = (v: unknown): v is number =>
-		isTime(v) && !Number.isNaN(new Date(v).getTime());
 	const time = (v: unknown) => v === null || isTime(v);
 	const text = (v: unknown) => v === null || typeof v === "string";
 	const { checkAt, result, error, attemptAt, skipReason } = config;
@@ -516,7 +523,7 @@ function parseStoredFullIntegrity(
 		lastSkipCause: SKIP_CAUSES.includes(cause as IntegritySkipCause)
 			? (cause as IntegritySkipCause)
 			: null,
-		firstObservedAt: isDate(config.firstObservedAt)
+		firstObservedAt: isValidDate(config.firstObservedAt)
 			? config.firstObservedAt
 			: null,
 	};
@@ -626,6 +633,8 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	};
 	/** The startup restore while it runs; full results wait for it. */
 	private fullRestoreInFlight: Promise<void> | null = null;
+	/** False after the stored row failed to load: its verdict is unknown. */
+	private fullRowLoaded = true;
 	/** One maintenance operation at a time: retention cleanup or an integrity check. */
 	readonly maintenanceGate = new MaintenanceGate();
 	/**
@@ -1083,7 +1092,12 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		}
 
 		this.integrityStatus = collapseIntegrityStatus(next);
-		return kind === "full" ? this.persistFullIntegrity() : Promise.resolve();
+		if (kind !== "full") return Promise.resolve();
+		// A skip carries no verdict, so writing it over a row that could not be
+		// read would replace the stored verdict (corrupt included) with null.
+		if (result === "skipped" && !this.fullRowLoaded) return Promise.resolve();
+		this.fullRowLoaded = true;
+		return this.persistFullIntegrity();
 	}
 
 	private recordFullCheckHistory(
@@ -1162,8 +1176,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			const row = await this.strategy.getStrategy(FULL_INTEGRITY_STRATEGY);
 			stored = row ? parseStoredFullIntegrity(row.config) : null;
 			loaded = true;
+			this.fullRowLoaded = true;
 		} catch (error) {
 			console.warn("Could not load the stored full integrity check:", error);
+			this.fullRowLoaded = false;
 		}
 
 		const history = this.fullCheckHistory;
@@ -1174,9 +1190,11 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		}
 		const stamp = stored?.firstObservedAt == null;
 		// A row from before firstObservedAt existed still proves an attempt.
+		const legacyAttempt =
+			stamp && isValidDate(stored?.attemptAt) ? stored?.attemptAt : null;
 		history.firstObservedAt =
 			stored?.firstObservedAt ??
-			stored?.attemptAt ??
+			legacyAttempt ??
 			history.firstObservedAt ??
 			Date.now();
 

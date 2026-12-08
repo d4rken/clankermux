@@ -1587,7 +1587,7 @@ class API extends HttpClient {
 				pollingRestarted: boolean;
 			}>(url);
 			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 202 (${duration}ms)`);
+			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
 			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;
@@ -2777,7 +2777,7 @@ class API extends HttpClient {
 		try {
 			const response = await this.post<IntegrityCheckResponse>(url, { kind });
 			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
+			this.logger.debug(`← POST ${url} - 202 (${duration}ms)`);
 			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;

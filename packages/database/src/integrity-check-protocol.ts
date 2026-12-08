@@ -17,8 +17,11 @@ const TRUNCATED = " (truncated)";
 export function boundReportedError(text: string): string {
 	const fits = (s: string) =>
 		Buffer.byteLength(JSON.stringify(s)) <= MAX_REPORTED_ERROR_BYTES;
-	if (fits(text)) return text;
-	let cut = text;
+	// Every character encodes to at least one byte, so nothing past the byte
+	// limit can survive; cut there before encoding anything.
+	const head = text.slice(0, MAX_REPORTED_ERROR_BYTES);
+	if (head.length === text.length && fits(text)) return text;
+	let cut = head;
 	do {
 		cut = cut.slice(0, Math.floor(cut.length * 0.75));
 	} while (!fits(cut + TRUNCATED));

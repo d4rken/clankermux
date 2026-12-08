@@ -129,8 +129,10 @@ export interface RunIntegrityCheckOptions {
 
 /**
  * Run one integrity check in a child process and SIGKILL it at `capMs`, or
- * once the WAL passes `walLimitBytes`. Resolves only after the child has
- * exited, so its read snapshot is gone by then.
+ * once the WAL passes `walLimitBytes`. Resolves after the child has exited,
+ * so its read snapshot is gone, except when a killed child has not exited
+ * within the kill grace: that run reports an error and the child stays
+ * tracked until it does.
  */
 export async function runIntegrityCheckInChild(
 	dbPath: string,
@@ -183,6 +185,7 @@ export async function runIntegrityCheckInChild(
 			stderr: "pipe",
 		});
 		activeChildren.add(proc);
+		void proc.exited.finally(() => activeChildren.delete(proc));
 		if (!exitHookInstalled) {
 			exitHookInstalled = true;
 			process.on("exit", killActiveIntegrityChildren);
@@ -245,7 +248,6 @@ export async function runIntegrityCheckInChild(
 				exitSignal: null,
 			};
 		}
-		activeChildren.delete(proc);
 		const exitCode = exited;
 		const [out, err] = await Promise.all([stdoutText, stderrText]);
 		const base = {
