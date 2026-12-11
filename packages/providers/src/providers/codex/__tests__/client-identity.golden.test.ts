@@ -69,8 +69,8 @@ const TOKEN_WITH_ACCOUNT = jwt({
 });
 
 const EXEC_UA =
-	"codex_exec/0.169.0 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.169.0)";
-const LOGIN_UA = "codex_cli_rs/0.169.0 (Debian 13.0.0; x86_64) xterm-256color";
+	"codex_exec/0.177.1 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.177.1)";
+const LOGIN_UA = "codex_cli_rs/0.177.1 (Debian 13.0.0; x86_64) xterm-256color";
 
 const BACKEND_CLIENT_WITH_ACCOUNT: Pairs = [
 	["accept", "*/*"],
@@ -88,7 +88,7 @@ const MODELS_WITH_ACCOUNT: Pairs = [
 	["chatgpt-account-id", "acct-123"],
 	["originator", "codex_exec"],
 	["user-agent", EXEC_UA],
-	["version", "0.169.0"],
+	["version", "0.177.1"],
 ];
 
 const MODELS_WITHOUT_ACCOUNT: Pairs = MODELS_WITH_ACCOUNT.filter(
@@ -102,7 +102,7 @@ const EXEC_BASE: Pairs = [
 	["content-type", "application/json"],
 	["originator", "codex_exec"],
 	["user-agent", EXEC_UA],
-	["version", "0.169.0"],
+	["version", "0.177.1"],
 ];
 
 /** What every translated request to chatgpt.com carries, before any session headers. */
@@ -110,6 +110,15 @@ const EXEC_INFERENCE: Pairs = sortedPairs([
 	...EXEC_BASE,
 	["chatgpt-account-id", "acct-from-jwt"],
 ]);
+
+/** Codex 0.177's default stream exclusions, on every request ClankerMux originates. */
+const EXEC_STREAM_EXCLUSIONS: Pairs = [
+	["x-codex-exclude", "tools,usage.attribution"],
+	[
+		"x-codex-exclude-stream-fields",
+		"delta.sequence_number,reasoning.added.encrypted_content",
+	],
+];
 
 function sortedPairs(pairs: Pairs): Pairs {
 	return [...pairs].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -168,6 +177,8 @@ const codexTuiInbound = () =>
 		version: "0.160.0",
 		"x-client-request-id": "0198a0b1-0000-7000-8000-000000000002",
 		"x-codex-beta-features": "feature_a",
+		"x-codex-exclude": "tools",
+		"x-codex-exclude-stream-fields": "delta.sequence_number",
 		"x-codex-installation-id": "inst-1",
 		"x-codex-parent-thread-id": "0198a0b1-0000-7000-8000-000000000003",
 		"x-codex-routing-hint": "hint-1",
@@ -187,6 +198,8 @@ const CODEX_TUI_CONTINUITY: Pairs = [
 	["thread-id", "0198a0b1-0000-7000-8000-000000000002"],
 	["x-client-request-id", "0198a0b1-0000-7000-8000-000000000002"],
 	["x-codex-beta-features", "feature_a"],
+	["x-codex-exclude", "tools"],
+	["x-codex-exclude-stream-fields", "delta.sequence_number"],
 	["x-codex-parent-thread-id", "0198a0b1-0000-7000-8000-000000000003"],
 	["x-codex-routing-hint", "hint-1"],
 	["x-codex-turn-metadata", '{"turn_id":"t-1"}'],
@@ -233,7 +246,7 @@ describe("Codex identity golden: inference headers (prepareHeaders)", () => {
 				...CODEX_TUI_CONTINUITY,
 				[
 					"x-clankermux-codex-client-user-agent",
-					"codex-tui/0.169.0 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.169.0)",
+					"codex-tui/0.177.1 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.177.1)",
 				],
 			]),
 		);
@@ -279,6 +292,7 @@ describe("Codex identity golden: translated request after body transform", () =>
 		expect(headerPairs(out.headers)).toEqual(
 			sortedPairs([
 				...EXEC_INFERENCE,
+				...EXEC_STREAM_EXCLUSIONS,
 				["session-id", derived],
 				["thread-id", derived],
 				["x-client-request-id", derived],
@@ -364,6 +378,7 @@ describe("Codex identity golden: translated request after body transform", () =>
 		expect(headerPairs(out.headers)).toEqual(
 			sortedPairs([
 				...EXEC_INFERENCE,
+				...EXEC_STREAM_EXCLUSIONS,
 				[
 					"x-clankermux-reasoning-effort",
 					"eyJyZXF1ZXN0ZWQiOm51bGwsImVmZmVjdGl2ZSI6Im1lZGl1bSIsInJlYXNvbiI6InByb3h5X2RlZmF1bHQifQ==",
@@ -409,9 +424,9 @@ describe("Codex identity golden: native Responses passthrough", () => {
 				["originator", "codex-tui"],
 				[
 					"user-agent",
-					"codex-tui/0.169.0 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.169.0)",
+					"codex-tui/0.177.1 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.177.1)",
 				],
-				["version", "0.169.0"],
+				["version", "0.177.1"],
 				...CODEX_TUI_CONTINUITY,
 				["x-clankermux-native-responses", "1"],
 				["x-clankermux-request-stream", "true"],
@@ -521,11 +536,11 @@ describe("Codex identity golden: side calls", () => {
 		});
 		expect(calls.map(({ url, method }) => [url, method])).toEqual([
 			[
-				"https://chatgpt.com/backend-api/codex/models?client_version=0.169.0",
+				"https://chatgpt.com/backend-api/codex/models?client_version=0.177.1",
 				"GET",
 			],
 			[
-				"https://chatgpt.com/backend-api/codex/models?client_version=0.169.0",
+				"https://chatgpt.com/backend-api/codex/models?client_version=0.177.1",
 				"GET",
 			],
 		]);
@@ -614,7 +629,9 @@ describe("Codex identity golden: native ping", () => {
 			"https://chatgpt.com/backend-api/codex/responses",
 		);
 		expect(calls[0].method).toBe("POST");
-		expect(calls[0].headers).toEqual(EXEC_INFERENCE);
+		expect(calls[0].headers).toEqual(
+			sortedPairs([...EXEC_INFERENCE, ...EXEC_STREAM_EXCLUSIONS]),
+		);
 	});
 
 	it("sends no ChatGPT-Account-ID to a custom endpoint", async () => {
@@ -622,7 +639,9 @@ describe("Codex identity golden: native ping", () => {
 			TOKEN_WITH_ACCOUNT,
 			"https://llm.example.com/v1/responses",
 		);
-		expect(calls[0].headers).toEqual(EXEC_BASE);
+		expect(calls[0].headers).toEqual(
+			sortedPairs([...EXEC_BASE, ...EXEC_STREAM_EXCLUSIONS]),
+		);
 	});
 });
 

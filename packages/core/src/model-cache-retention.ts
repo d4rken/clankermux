@@ -92,7 +92,7 @@ function routeRetention(
 	if (openai) {
 		const modern =
 			policy.defaultTtlMs === 1_800_000 ||
-			/^gpt-(?:5\.6|6-(?:astra|sol|luna)|6\.1-sol|6\.2-(?:astra|sol))(?:-|$)/.test(
+			/^gpt-(?:5\.6|6-(?:astra|sol|luna)|6\.1-sol|6\.2-(?:astra|sol)|6\.3-astra)(?:-|$)/.test(
 				model,
 			);
 		const note = modern

@@ -62,7 +62,7 @@ export const MODEL_COLOR_KEYS: Record<string, keyof typeof MODEL_PALETTE> = {
 	"gpt-5.5": "cornflower",
 	"gpt-5.4": "tan",
 	"gpt-5.4-mini": "sage",
-	"gpt-5.3-codex-spark": "plum",
+	// gpt-5.3-codex-spark has no entry: it draws in FALLBACK_HUES.
 	// Promoted out of FALLBACK_HUES when GPT-6 Astra became routable
 	// (2026-09-03): a registered model outranks an unknown-model bucket.
 	"gpt-6-astra": "leaf",
@@ -71,6 +71,7 @@ export const MODEL_COLOR_KEYS: Record<string, keyof typeof MODEL_PALETTE> = {
 	"gpt-6.1-sol": "pewter",
 	"gpt-6.2-astra": "basil",
 	"gpt-6.2-sol": "denim",
+	"gpt-6.3-astra": "plum",
 };
 
 /**

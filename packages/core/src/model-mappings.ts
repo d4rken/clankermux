@@ -150,6 +150,7 @@ export const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 	"gpt-5.6-sol": 272_000,
 	"gpt-5.6-terra": 272_000,
 	"gpt-5.6-luna": 272_000,
+	"gpt-6.3-astra": 272_000,
 	"gpt-6.2-astra": 272_000,
 	"gpt-6.2-sol": 500_000,
 	"gpt-6-astra": 272_000,
@@ -160,7 +161,7 @@ export const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 
 /**
  * Subscription routing ceilings: max_context_window from Codex's own
- * models.json (openai/codex 6c0cee50). Codex lets a user raise
+ * models.json (openai/codex 6c0cee50; gpt-6.3-astra from 219674a39). Codex lets a user raise
  * model_context_window up to this value; the client default above is where it
  * starts. gpt-6-astra was confirmed live on 2026-09-07 with 300,070 and 850,070
  * input tokens. The API window and pricing threshold do not define this limit.
@@ -169,6 +170,7 @@ const MODEL_MAX_CONTEXT_WINDOWS: Record<string, number> = {
 	"gpt-5.6-sol": 872_000,
 	"gpt-5.6-terra": 872_000,
 	"gpt-5.6-luna": 872_000,
+	"gpt-6.3-astra": 872_000,
 	"gpt-6.2-astra": 872_000,
 	"gpt-6.2-sol": 872_000,
 	"gpt-6-astra": 872_000,

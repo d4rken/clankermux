@@ -12,7 +12,7 @@ import { readChatgptAccountId } from "./identity";
  * minimum versions. Revisit it when requests fail a version gate or a model is
  * missing from every Codex account's discovered models.
  */
-export const CODEX_VERSION = "0.169.0";
+export const CODEX_VERSION = "0.177.1";
 
 /** The OS/arch segment of the User-Agent. Pinned, not read from the host. */
 export const CODEX_PLATFORM = "Debian 13.0.0; x86_64";
@@ -43,12 +43,12 @@ function userAgentPrefix(originator: string): string {
 }
 
 /**
- * `codex_exec/0.169.0 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.169.0)`.
+ * `codex_exec/0.177.1 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.177.1)`.
  * The trailing group names the client that initialized the session.
  */
 export const CODEX_USER_AGENT = `${userAgentPrefix(CODEX_EXEC_ORIGINATOR)} (${CODEX_EXEC_ORIGINATOR}; ${CODEX_VERSION})`;
 
-/** `codex_cli_rs/0.169.0 (Debian 13.0.0; x86_64) xterm-256color`: no client yet. */
+/** `codex_cli_rs/0.177.1 (Debian 13.0.0; x86_64) xterm-256color`: no client yet. */
 export const CODEX_LOGIN_USER_AGENT = userAgentPrefix(CODEX_LOGIN_ORIGINATOR);
 
 /**
@@ -81,6 +81,8 @@ const CODEX_CONTINUITY_HEADERS: readonly string[] = [
 	"thread-id",
 	"x-client-request-id",
 	"x-codex-beta-features",
+	"x-codex-exclude",
+	"x-codex-exclude-stream-fields",
 	"x-codex-parent-thread-id",
 	"x-codex-routing-hint",
 	"x-codex-turn-metadata",
@@ -118,7 +120,7 @@ function isCodexClientOriginator(originator: string): boolean {
  *
  *   originator "codex-tui",
  *   "codex-tui/0.160.0 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.160.0)"
- *   → "codex-tui/0.169.0 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.169.0)"
+ *   → "codex-tui/0.177.1 (Mac OS 15.5.0; arm64) iTerm.app/3.5.14 (codex-tui; 0.177.1)"
  *
  * The trailing group is only rewritten when it repeats the build version: a
  * client like the VS Code extension reports its own version there.
@@ -244,6 +246,26 @@ function alignThreadHeadersToSession(headers: Headers): void {
 	}
 }
 
+const CODEX_STREAM_EXCLUSION_HEADERS = [
+	"x-codex-exclude",
+	"x-codex-exclude-stream-fields",
+] as const;
+
+/**
+ * The response fields `codex_exec` tells the backend to leave out of the
+ * stream (openai/codex rust-v0.177.1, codex-rs/core/src/client.rs
+ * build_responses_headers and with_default_stream_exclusions). ClankerMux sets
+ * these defaults on translated Responses requests and native pings; it does
+ * not add them on native passthrough.
+ */
+function setCodexExecStreamExclusions(headers: Headers): void {
+	headers.set("x-codex-exclude", "tools,usage.attribution");
+	headers.set(
+		"x-codex-exclude-stream-fields",
+		"delta.sequence_number,reasoning.added.encrypted_content",
+	);
+}
+
 /**
  * A request ClankerMux translated into Codex format: always the `codex_exec`
  * persona, never the client's. On the ChatGPT backend `session-id`,
@@ -260,6 +282,7 @@ export function applyCodexTranslatedProfile(
 	for (const name of CODEX_CONTINUITY_HEADERS) headers.delete(name);
 	headers.set("User-Agent", CODEX_USER_AGENT);
 	headers.set("originator", CODEX_EXEC_ORIGINATOR);
+	setCodexExecStreamExclusions(headers);
 	applyChatGptAccountId(headers, chatGptBackend);
 	const id = chatGptBackend ? usableHeaderValue(sessionId) : undefined;
 	if (id) headers.set("session-id", id);
@@ -291,6 +314,9 @@ export function applyCodexNativeProfile(
 	} else {
 		headers.set("User-Agent", CODEX_USER_AGENT);
 		headers.set("originator", CODEX_EXEC_ORIGINATOR);
+		// Only a Codex client's own exclusions are forwarded: these change what
+		// the backend streams back, including fields the usage capture reads.
+		for (const name of CODEX_STREAM_EXCLUSION_HEADERS) headers.delete(name);
 	}
 	for (const name of CODEX_CONTINUITY_HEADERS) {
 		const value = headers.get(name);
@@ -344,6 +370,7 @@ export function codexNativePingHeaders(
 	chatGptBackend: boolean,
 ): Headers {
 	const headers = codexExecInferenceHeaders(accessToken);
+	setCodexExecStreamExclusions(headers);
 	applyChatGptAccountId(headers, chatGptBackend);
 	return headers;
 }

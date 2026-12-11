@@ -678,6 +678,8 @@ describe("bundled catalogue coverage", () => {
 
 	it.each([
 		// Base card up to 272K prompt tokens, the long-context card above it.
+		["gpt-6.3-astra", 272_000, 2.176 + 40],
+		["gpt-6.3-astra", 272_001, 4.352016 + 60],
 		["gpt-6.2-astra", 272_000, 2.176 + 40],
 		["gpt-6.2-astra", 272_001, 4.352016 + 60],
 		["gpt-6.2-sol", 272_000, 0.544 + 10],

@@ -474,8 +474,28 @@ BUNDLED_PRICING.mimo = {
  */
 BUNDLED_PRICING.openai = {
 	models: {
-		// Mirrors models.dev on 2026-11-17, launch day. Above 272K prompt
-		// tokens OpenAI charges 2x input and cache, 1.5x output.
+		// Mirror models.dev on each model's launch day: 6.3 Astra 2026-12-11,
+		// 6.2 Astra/Sol 2026-11-17. Above 272K prompt tokens OpenAI charges 2x
+		// input and cache, 1.5x output.
+		"gpt-6.3-astra": {
+			id: "gpt-6.3-astra",
+			name: "GPT-6.3 Astra",
+			cost: {
+				input: 8,
+				output: 40,
+				cache_read: 0.4,
+				cache_write: 10,
+				tiers: [
+					{
+						input: 16,
+						output: 60,
+						cache_read: 0.8,
+						cache_write: 20,
+						tier: { type: "context", size: 272_000 },
+					},
+				],
+			},
+		},
 		"gpt-6.2-astra": {
 			id: "gpt-6.2-astra",
 			name: "GPT-6.2 Astra",

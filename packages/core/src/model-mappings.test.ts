@@ -108,6 +108,7 @@ describe("MODEL_CONTEXT_WINDOWS", () => {
 		expect(MODEL_CONTEXT_WINDOWS["gpt-5.3-codex-spark"]).toBe(128_000);
 		// Astra's client default stays at 272K even though routing allows 872K.
 		expect(MODEL_CONTEXT_WINDOWS["gpt-6-astra"]).toBe(272_000);
+		expect(MODEL_CONTEXT_WINDOWS["gpt-6.3-astra"]).toBe(272_000);
 		expect(MODEL_CONTEXT_WINDOWS["gpt-6.2-astra"]).toBe(272_000);
 		expect(MODEL_CONTEXT_WINDOWS["gpt-6.2-sol"]).toBe(500_000);
 		expect(MODEL_CONTEXT_WINDOWS["gpt-6.1-sol"]).toBe(500_000);
@@ -155,9 +156,11 @@ describe("resolveModelContextWindow", () => {
 });
 
 describe("resolveModelMaxContextWindow", () => {
-	// Codex models.json (openai/codex 6c0cee50) lists max_context_window 872000
-	// for each of these, separate from its context_window default.
+	// Codex models.json (openai/codex 6c0cee50; gpt-6.3-astra from 219674a39)
+	// lists max_context_window 872000 for each of these, separate from its
+	// context_window default.
 	const CATALOGUE_872K = [
+		"gpt-6.3-astra",
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
 		"gpt-6.1-sol",
@@ -177,6 +180,7 @@ describe("resolveModelMaxContextWindow", () => {
 				MODEL_CONTEXT_WINDOWS[model],
 			);
 		}
+		expect(resolveModelContextWindow("gpt-6.3-astra")).toBe(272_000);
 		expect(resolveModelContextWindow("gpt-6.2-astra")).toBe(272_000);
 		expect(resolveModelContextWindow("gpt-6.2-sol")).toBe(500_000);
 	});
@@ -343,6 +347,7 @@ describe("codexAccountFitsRequest", () => {
 		const account = makeCodexAccount({});
 		for (const model of [
 			"gpt-6-astra",
+			"gpt-6.3-astra",
 			"gpt-6.2-astra",
 			"gpt-6.2-sol",
 			"gpt-5.6-sol",
