@@ -158,6 +158,7 @@ import { handleModelsRoute } from "./models-route";
 import { QuotaDriftScheduler } from "./quota-drift-scheduler";
 import { type RequestRouterDeps, routeRequest } from "./request-router";
 import {
+	RETENTION_MAINTENANCE_INTERVAL_MINUTES,
 	runHourlyRetentionMaintenance,
 	runStartupRetentionCleanup,
 } from "./retention-maintenance";
@@ -1044,10 +1045,12 @@ export default async function startServer(options?: {
 	// runStartupMaintenance() (called above) handles the initial cleanup on boot,
 	// so we don't fire the hourly job immediately to avoid concurrent
 	// large deletes that can spike WAL size and wedge the service.
+	// Anchor for the quota-drift phase, which stays clear of this job's ticks.
+	const retentionPhaseAnchorMs = performance.now();
 	const unregisterDataCleanup = registerCleanup({
 		id: "data-retention-cleanup",
 		callback: () => runHourlyRetentionMaintenance(dbOps, config, log),
-		minutes: 60, // every 1 hour
+		minutes: RETENTION_MAINTENANCE_INTERVAL_MINUTES,
 		maxConcurrent: 1,
 		description: "Periodic data retention cleanup and incremental vacuum",
 	});
@@ -1893,6 +1896,7 @@ Available endpoints:
 	quotaDriftScheduler = new QuotaDriftScheduler({
 		getDbPath: () => dbOps.getResolvedDbPath(),
 		storeResult: (row) => dbOps.insertQuotaDriftResult(row),
+		phaseAnchorMs: retentionPhaseAnchorMs,
 	});
 	quotaDriftScheduler.start();
 

@@ -37,6 +37,9 @@ export type RetentionConfig = Pick<
  */
 export const INCREMENTAL_VACUUM_PAGES_PER_TICK = 40000;
 
+/** Cadence of the hourly `data-retention-cleanup` job. */
+export const RETENTION_MAINTENANCE_INTERVAL_MINUTES = 60;
+
 function gateBusyReason(dbOps: DatabaseOperations): string {
 	return dbOps.maintenanceGate.holder() === "integrity"
 		? "integrity check running"

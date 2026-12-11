@@ -11,11 +11,8 @@ export interface IntervalConfig {
 	intervalMs: number;
 	immediate?: boolean; // Run immediately on start
 	/**
-	 * Delay before the first scheduled tick; later ticks follow every
-	 * `intervalMs`. Defaults to `intervalMs`. The interval is registered at
-	 * once either way, so `has`, `unregister` and `shutdown` see it during the
-	 * delay. With intervalMs=30min, firstTickDelayMs=45min: ticks at 45, 75,
-	 * 105 min.
+	 * First tick after this delay instead of `intervalMs`; registered at once
+	 * either way. intervalMs=30min, firstTickDelayMs=45min: ticks at 45, 75, 105.
 	 */
 	firstTickDelayMs?: number;
 	maxConcurrent?: number; // For async operations

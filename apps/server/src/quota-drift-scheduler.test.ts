@@ -9,19 +9,25 @@
  *    permanent no-op in this repo once;
  *  - the first pass is deferred rather than immediate, so it does not land in
  *    the middle of the startup burst;
- *  - the recurring ticks sit off the boot-aligned hourly grid;
+ *  - the recurring ticks sit a quarter hour off the retention grid, measured
+ *    from the retention registration rather than from start();
  *  - a failed pass leaves the previously stored row alone. The payload is
  *    derived data and a stale analysis beats a blank panel;
  *  - `stop()` cancels both the deferral and the interval.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { intervalManager } from "@clankermux/core";
 import type { QuotaDriftResponse } from "@clankermux/types";
 import {
+	QUOTA_DRIFT_FIRST_RUN_DELAY_MS,
 	QUOTA_DRIFT_INTERVAL_MS,
 	QUOTA_DRIFT_PHASE_OFFSET_MS,
 	QuotaDriftScheduler,
+	quotaDriftFirstTickDelayMs,
 } from "./quota-drift-scheduler";
+import { RETENTION_MAINTENANCE_INTERVAL_MINUTES } from "./retention-maintenance";
+
+const MINUTE = 60_000;
 
 const INTERVAL_ID = "quota-drift-scheduler";
 
@@ -137,42 +143,71 @@ describe("QuotaDriftScheduler", () => {
 		expect(started).toBe(1);
 	});
 
-	it("shifts the recurring ticks by the phase offset", async () => {
-		const start = performance.now();
-		const passes: number[] = [];
-		scheduler = new QuotaDriftScheduler({
-			getDbPath: () => "/tmp/does-not-matter.db",
-			storeResult: async () => {},
-			runPass: async () => {
-				passes.push(performance.now() - start);
-				return { payload: EMPTY_PAYLOAD, workerMs: 5 };
-			},
-			intervalMs: 20,
-			phaseOffsetMs: 100,
-			firstRunDelayMs: 60_000,
-		});
-		scheduler.start();
-		expect(intervalManager.has(INTERVAL_ID)).toBe(true);
-
-		const deadline = performance.now() + 2_000;
-		while (passes.length < 2 && performance.now() < deadline) {
-			await Bun.sleep(5);
+	it("anchors the first recurring tick to the retention registration", () => {
+		const register = spyOn(intervalManager, "register");
+		try {
+			scheduler = new QuotaDriftScheduler({
+				getDbPath: () => "/tmp/does-not-matter.db",
+				storeResult: async () => {},
+				runPass: async () => ({ payload: EMPTY_PAYLOAD, workerMs: 5 }),
+				now: () => 10_000_000,
+				phaseAnchorMs: 10_000_000 - 20 * MINUTE,
+			});
+			scheduler.start();
+			const config = register.mock.calls[0][0];
+			expect(config.intervalMs).toBe(30 * MINUTE);
+			expect(config.firstTickDelayMs).toBe(25 * MINUTE);
+		} finally {
+			register.mockRestore();
 		}
-		expect(passes.length).toBeGreaterThanOrEqual(2);
-		// First recurring tick at offset + one interval, not at one interval.
-		expect(passes[0]).toBeGreaterThanOrEqual(115);
 	});
 
-	it("keeps every production tick a quarter hour off the boot-aligned hourly grid", () => {
-		// Hourly jobs registered at boot (counterpart: data-retention-cleanup)
-		// tick at k * 60 min. A day of quota-drift ticks must never land within
-		// 15 min of one of them.
-		const HOUR = 60 * 60_000;
-		const first = QUOTA_DRIFT_INTERVAL_MS + QUOTA_DRIFT_PHASE_OFFSET_MS;
-		for (let t = first; t < 24 * HOUR; t += QUOTA_DRIFT_INTERVAL_MS) {
-			const phase = t % HOUR;
-			expect(Math.min(phase, HOUR - phase)).toBeGreaterThanOrEqual(15 * 60_000);
+	it("keeps every production tick a quarter hour off the retention grid", () => {
+		const register = spyOn(intervalManager, "register");
+		try {
+			const sinceAnchor = 20 * MINUTE;
+			scheduler = new QuotaDriftScheduler({
+				getDbPath: () => "/tmp/does-not-matter.db",
+				storeResult: async () => {},
+				runPass: async () => ({ payload: EMPTY_PAYLOAD, workerMs: 5 }),
+				now: () => 10_000_000,
+				phaseAnchorMs: 10_000_000 - sinceAnchor,
+			});
+			scheduler.start();
+			const { intervalMs, firstTickDelayMs = intervalMs } =
+				register.mock.calls[0][0];
+			const HOUR = RETENTION_MAINTENANCE_INTERVAL_MINUTES * MINUTE;
+			for (
+				let t = sinceAnchor + firstTickDelayMs;
+				t < 24 * HOUR;
+				t += intervalMs
+			) {
+				const phase = t % HOUR;
+				expect(Math.min(phase, HOUR - phase)).toBeGreaterThanOrEqual(
+					15 * MINUTE,
+				);
+			}
+		} finally {
+			register.mockRestore();
 		}
+	});
+
+	it.each([
+		[0, 45 * MINUTE],
+		[2 * MINUTE, 43 * MINUTE],
+		[20 * MINUTE, 25 * MINUTE],
+		[43.5 * MINUTE, 31.5 * MINUTE],
+		[44 * MINUTE, 31 * MINUTE],
+		[187 * MINUTE, 8 * MINUTE],
+	])("puts the first recurring tick %dms after the anchor on the grid, after the one-shot", (sinceAnchorMs, expected) => {
+		const delay = quotaDriftFirstTickDelayMs({
+			sinceAnchorMs,
+			intervalMs: QUOTA_DRIFT_INTERVAL_MS,
+			phaseOffsetMs: QUOTA_DRIFT_PHASE_OFFSET_MS,
+			firstRunDelayMs: QUOTA_DRIFT_FIRST_RUN_DELAY_MS,
+		});
+		expect(delay).toBe(expected);
+		expect(delay).toBeGreaterThan(QUOTA_DRIFT_FIRST_RUN_DELAY_MS);
 	});
 
 	it("unregisters the interval on stop", () => {
