@@ -45,6 +45,14 @@ export const QUOTA_DRIFT_INTERVAL_MS = 30 * 60_000;
  */
 export const QUOTA_DRIFT_FIRST_RUN_DELAY_MS = 90_000;
 
+/**
+ * Shift of the recurring ticks off the boot-aligned grid. Hourly jobs
+ * registered at boot (counterpart: data-retention-cleanup) tick at whole hours
+ * after start; with this offset the pass lands at 45, 75, 105 … min, a quarter
+ * hour clear of each.
+ */
+export const QUOTA_DRIFT_PHASE_OFFSET_MS = 15 * 60_000;
+
 export interface QuotaDriftSchedulerDeps {
 	/** Absolute path to the live SQLite file (the worker opens its own handle). */
 	getDbPath: () => string;
@@ -56,6 +64,8 @@ export interface QuotaDriftSchedulerDeps {
 	intervalMs?: number;
 	/** Override the first-run delay (tests). */
 	firstRunDelayMs?: number;
+	/** Override the phase offset (tests). */
+	phaseOffsetMs?: number;
 }
 
 export class QuotaDriftScheduler {
@@ -84,11 +94,14 @@ export class QuotaDriftScheduler {
 		const intervalMs = this.deps.intervalMs ?? QUOTA_DRIFT_INTERVAL_MS;
 		const firstRunDelayMs =
 			this.deps.firstRunDelayMs ?? QUOTA_DRIFT_FIRST_RUN_DELAY_MS;
+		const phaseOffsetMs =
+			this.deps.phaseOffsetMs ?? QUOTA_DRIFT_PHASE_OFFSET_MS;
 
 		this.stopInterval = intervalManager.register({
 			id: this.intervalId,
 			callback: () => this.tick(),
 			intervalMs,
+			firstTickDelayMs: intervalMs + phaseOffsetMs,
 			// The deferred one-shot below owns the first run; running one here
 			// would land the pass in the middle of the startup burst.
 			immediate: false,

@@ -9,6 +9,7 @@
  *    permanent no-op in this repo once;
  *  - the first pass is deferred rather than immediate, so it does not land in
  *    the middle of the startup burst;
+ *  - the recurring ticks sit off the boot-aligned hourly grid;
  *  - a failed pass leaves the previously stored row alone. The payload is
  *    derived data and a stale analysis beats a blank panel;
  *  - `stop()` cancels both the deferral and the interval.
@@ -18,6 +19,7 @@ import { intervalManager } from "@clankermux/core";
 import type { QuotaDriftResponse } from "@clankermux/types";
 import {
 	QUOTA_DRIFT_INTERVAL_MS,
+	QUOTA_DRIFT_PHASE_OFFSET_MS,
 	QuotaDriftScheduler,
 } from "./quota-drift-scheduler";
 
@@ -133,6 +135,44 @@ describe("QuotaDriftScheduler", () => {
 		release();
 		await first;
 		expect(started).toBe(1);
+	});
+
+	it("shifts the recurring ticks by the phase offset", async () => {
+		const start = performance.now();
+		const passes: number[] = [];
+		scheduler = new QuotaDriftScheduler({
+			getDbPath: () => "/tmp/does-not-matter.db",
+			storeResult: async () => {},
+			runPass: async () => {
+				passes.push(performance.now() - start);
+				return { payload: EMPTY_PAYLOAD, workerMs: 5 };
+			},
+			intervalMs: 20,
+			phaseOffsetMs: 100,
+			firstRunDelayMs: 60_000,
+		});
+		scheduler.start();
+		expect(intervalManager.has(INTERVAL_ID)).toBe(true);
+
+		const deadline = performance.now() + 2_000;
+		while (passes.length < 2 && performance.now() < deadline) {
+			await Bun.sleep(5);
+		}
+		expect(passes.length).toBeGreaterThanOrEqual(2);
+		// First recurring tick at offset + one interval, not at one interval.
+		expect(passes[0]).toBeGreaterThanOrEqual(115);
+	});
+
+	it("keeps every production tick a quarter hour off the boot-aligned hourly grid", () => {
+		// Hourly jobs registered at boot (counterpart: data-retention-cleanup)
+		// tick at k * 60 min. A day of quota-drift ticks must never land within
+		// 15 min of one of them.
+		const HOUR = 60 * 60_000;
+		const first = QUOTA_DRIFT_INTERVAL_MS + QUOTA_DRIFT_PHASE_OFFSET_MS;
+		for (let t = first; t < 24 * HOUR; t += QUOTA_DRIFT_INTERVAL_MS) {
+			const phase = t % HOUR;
+			expect(Math.min(phase, HOUR - phase)).toBeGreaterThanOrEqual(15 * 60_000);
+		}
 	});
 
 	it("unregisters the interval on stop", () => {

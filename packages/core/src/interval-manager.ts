@@ -10,13 +10,23 @@ export interface IntervalConfig {
 	callback: () => void | Promise<void>;
 	intervalMs: number;
 	immediate?: boolean; // Run immediately on start
+	/**
+	 * Delay before the first scheduled tick; later ticks follow every
+	 * `intervalMs`. Defaults to `intervalMs`. The interval is registered at
+	 * once either way, so `has`, `unregister` and `shutdown` see it during the
+	 * delay. With intervalMs=30min, firstTickDelayMs=45min: ticks at 45, 75,
+	 * 105 min.
+	 */
+	firstTickDelayMs?: number;
 	maxConcurrent?: number; // For async operations
 	description?: string;
 }
 
 interface ActiveInterval {
 	config: IntervalConfig;
-	intervalId: NodeJS.Timeout;
+	/** Null while a `firstTickDelayMs` timer is still pending. */
+	intervalId: NodeJS.Timeout | null;
+	firstTickTimer: NodeJS.Timeout | null;
 	lastRun: number;
 	isRunning: boolean;
 	runCount: number;
@@ -47,15 +57,31 @@ export class IntervalManager {
 		}
 
 		const wrappedCallback = this.createWrappedCallback(config);
-		const intervalId = setInterval(wrappedCallback, config.intervalMs);
+		const delayed =
+			config.firstTickDelayMs !== undefined &&
+			config.firstTickDelayMs !== config.intervalMs;
 
 		const activeInterval: ActiveInterval = {
 			config,
-			intervalId,
+			intervalId: delayed
+				? null
+				: setInterval(wrappedCallback, config.intervalMs),
+			firstTickTimer: null,
 			lastRun: 0,
 			isRunning: false,
 			runCount: 0,
 		};
+
+		if (delayed) {
+			activeInterval.firstTickTimer = setTimeout(() => {
+				activeInterval.firstTickTimer = null;
+				activeInterval.intervalId = setInterval(
+					wrappedCallback,
+					activeInterval.config.intervalMs,
+				);
+				wrappedCallback();
+			}, config.firstTickDelayMs);
+		}
 
 		this.intervals.set(config.id, activeInterval);
 
@@ -81,7 +107,7 @@ export class IntervalManager {
 			return false;
 		}
 
-		clearInterval(interval.intervalId);
+		this.clearTimers(interval);
 		this.intervals.delete(id);
 
 		log.debug(`Unregistered interval ${id} (ran ${interval.runCount} times)`);
@@ -133,12 +159,23 @@ export class IntervalManager {
 		this.isShuttingDown = true;
 
 		for (const [_id, interval] of this.intervals.entries()) {
-			clearInterval(interval.intervalId);
+			this.clearTimers(interval);
 		}
 
 		const count = this.intervals.size;
 		this.intervals.clear();
 		log.info(`Stopped ${count} intervals`);
+	}
+
+	private clearTimers(interval: ActiveInterval): void {
+		if (interval.firstTickTimer) {
+			clearTimeout(interval.firstTickTimer);
+			interval.firstTickTimer = null;
+		}
+		if (interval.intervalId) {
+			clearInterval(interval.intervalId);
+			interval.intervalId = null;
+		}
 	}
 
 	/**
@@ -180,8 +217,9 @@ export class IntervalManager {
 			return false;
 		}
 
-		// Stop current interval
-		clearInterval(interval.intervalId);
+		// Stop current interval. A pending first-tick delay is dropped too: the
+		// new cadence starts from now.
+		this.clearTimers(interval);
 
 		// Start new interval with updated timing
 		const wrappedCallback = this.createWrappedCallback(interval.config);

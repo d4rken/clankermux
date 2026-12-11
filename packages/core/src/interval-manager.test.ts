@@ -160,3 +160,95 @@ describe("registerCleanup maxConcurrent", () => {
 		}
 	});
 });
+
+describe("IntervalManager firstTickDelayMs", () => {
+	// Poll rather than sleeping a fixed span, so a stalled event loop waits
+	// longer instead of failing. Only lower bounds on timing are asserted.
+	async function waitFor(cond: () => boolean, budgetMs = 2_000) {
+		const deadline = performance.now() + budgetMs;
+		while (!cond() && performance.now() < deadline) {
+			await Bun.sleep(5);
+		}
+	}
+
+	it("holds the first tick back past one interval, then keeps the cadence", async () => {
+		const manager = new IntervalManager();
+		try {
+			const start = performance.now();
+			const ticks: number[] = [];
+			manager.register({
+				id: "phased",
+				callback: () => {
+					ticks.push(performance.now() - start);
+				},
+				intervalMs: 20,
+				firstTickDelayMs: 150,
+			});
+			// Registered at once, even though nothing has fired.
+			expect(manager.has("phased")).toBe(true);
+
+			await waitFor(() => ticks.length >= 3);
+			expect(ticks.length).toBeGreaterThanOrEqual(3);
+			expect(ticks[0]).toBeGreaterThanOrEqual(145);
+			expect(ticks[1] - ticks[0]).toBeGreaterThanOrEqual(15);
+		} finally {
+			manager.shutdown();
+		}
+	});
+
+	it("fires the first tick early when the delay is shorter than the interval", async () => {
+		const manager = new IntervalManager();
+		try {
+			let ticks = 0;
+			manager.register({
+				id: "early",
+				callback: () => {
+					ticks++;
+				},
+				intervalMs: 60_000,
+				firstTickDelayMs: 10,
+			});
+			await waitFor(() => ticks >= 1);
+			expect(ticks).toBe(1);
+		} finally {
+			manager.shutdown();
+		}
+	});
+
+	it("cancels a pending first tick on unregister", async () => {
+		const manager = new IntervalManager();
+		try {
+			let ticks = 0;
+			const unregister = manager.register({
+				id: "cancelled",
+				callback: () => {
+					ticks++;
+				},
+				intervalMs: 10,
+				firstTickDelayMs: 30,
+			});
+			unregister();
+			expect(manager.has("cancelled")).toBe(false);
+			await Bun.sleep(100);
+			expect(ticks).toBe(0);
+		} finally {
+			manager.shutdown();
+		}
+	});
+
+	it("cancels a pending first tick on shutdown", async () => {
+		const manager = new IntervalManager();
+		let ticks = 0;
+		manager.register({
+			id: "shutdown",
+			callback: () => {
+				ticks++;
+			},
+			intervalMs: 10,
+			firstTickDelayMs: 30,
+		});
+		manager.shutdown();
+		await Bun.sleep(100);
+		expect(ticks).toBe(0);
+	});
+});
