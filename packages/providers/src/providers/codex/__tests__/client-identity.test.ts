@@ -15,10 +15,10 @@ import {
 describe("User-Agent constants", () => {
 	it("match the real clients' format", () => {
 		expect(CODEX_USER_AGENT).toBe(
-			"codex_exec/0.169.0 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.169.0)",
+			"codex_exec/0.177.1 (Debian 13.0.0; x86_64) xterm-256color (codex_exec; 0.177.1)",
 		);
 		expect(CODEX_LOGIN_USER_AGENT).toBe(
-			"codex_cli_rs/0.169.0 (Debian 13.0.0; x86_64) xterm-256color",
+			"codex_cli_rs/0.177.1 (Debian 13.0.0; x86_64) xterm-256color",
 		);
 	});
 });
@@ -40,7 +40,7 @@ describe("alignCodexClientUserAgent", () => {
 				"codex_vscode",
 			),
 		).toBe(
-			"codex_vscode/0.169.0 (Windows 10.0.26100; x86_64) vscode/1.99.0 (codex_vscode; 26.5.1)",
+			"codex_vscode/0.177.1 (Windows 10.0.26100; x86_64) vscode/1.99.0 (codex_vscode; 26.5.1)",
 		);
 	});
 
@@ -50,7 +50,7 @@ describe("alignCodexClientUserAgent", () => {
 				"Codex Desktop/0.160.0 (Mac OS 15.5.0; arm64) unknown",
 				"Codex Desktop",
 			),
-		).toBe("Codex Desktop/0.169.0 (Mac OS 15.5.0; arm64) unknown");
+		).toBe("Codex Desktop/0.177.1 (Mac OS 15.5.0; arm64) unknown");
 	});
 
 	it("rejects anything that is not a first-party Codex client", () => {
@@ -97,6 +97,7 @@ describe("applyCodexTranslatedProfile", () => {
 			"session-id": "client",
 			"thread-id": "client-thread",
 			"x-codex-turn-state": "ts",
+			"x-codex-exclude": "tools",
 			[CODEX_CLIENT_USER_AGENT_HEADER]: "codex-tui/0.155.1 (x)",
 		});
 		applyCodexTranslatedProfile(headers, "derived", true);
@@ -106,7 +107,21 @@ describe("applyCodexTranslatedProfile", () => {
 			["thread-id", "derived"],
 			["user-agent", CODEX_USER_AGENT],
 			["x-client-request-id", "derived"],
+			["x-codex-exclude", "tools,usage.attribution"],
+			[
+				"x-codex-exclude-stream-fields",
+				"delta.sequence_number,reasoning.added.encrypted_content",
+			],
 		]);
+	});
+
+	it("sends the stream exclusions off the ChatGPT backend too", () => {
+		const headers = new Headers();
+		applyCodexTranslatedProfile(headers, "derived", false);
+		expect(headers.get("x-codex-exclude")).toBe("tools,usage.attribution");
+		expect(headers.get("x-codex-exclude-stream-fields")).toBe(
+			"delta.sequence_number,reasoning.added.encrypted_content",
+		);
 	});
 
 	it("sends no session headers off the ChatGPT backend", () => {
@@ -145,6 +160,13 @@ describe("applyCodexNativeProfile", () => {
 		const headers = new Headers({ "session-id": "é" });
 		applyCodexNativeProfile(headers, 42, true);
 		expect(headers.has("session-id")).toBe(false);
+	});
+
+	it("adds no stream exclusions the client did not ask for", () => {
+		const headers = new Headers({ "session-id": "client" });
+		applyCodexNativeProfile(headers, "derived", true);
+		expect(headers.has("x-codex-exclude")).toBe(false);
+		expect(headers.has("x-codex-exclude-stream-fields")).toBe(false);
 	});
 
 	it("derives nothing when told not to", () => {
