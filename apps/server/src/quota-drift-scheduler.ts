@@ -45,6 +45,37 @@ export const QUOTA_DRIFT_INTERVAL_MS = 30 * 60_000;
  */
 export const QUOTA_DRIFT_FIRST_RUN_DELAY_MS = 90_000;
 
+/**
+ * Recurring passes target a quarter hour clear of data-retention-cleanup's
+ * hourly ticks; pinned by "keeps every production tick a quarter hour off the
+ * retention grid".
+ */
+export const QUOTA_DRIFT_PHASE_OFFSET_MS = 15 * 60_000;
+
+/**
+ * Delay from now to the first grid point (anchor + interval + offset +
+ * k * interval) strictly after the one-shot first run.
+ *
+ *   sinceAnchor=0,   interval=30m, offset=15m, firstRun=90s -> 45m
+ *   sinceAnchor=20m                                          -> 25m
+ *   sinceAnchor=44m                                          -> 31m (anchor+75m)
+ */
+export function quotaDriftFirstTickDelayMs(opts: {
+	sinceAnchorMs: number;
+	intervalMs: number;
+	phaseOffsetMs: number;
+	firstRunDelayMs: number;
+}): number {
+	const { sinceAnchorMs, intervalMs, phaseOffsetMs, firstRunDelayMs } = opts;
+	const target = intervalMs + phaseOffsetMs;
+	const afterFirstRun = sinceAnchorMs + firstRunDelayMs;
+	const toNextGridPoint =
+		afterFirstRun < target
+			? target - afterFirstRun
+			: intervalMs - ((afterFirstRun - target) % intervalMs);
+	return firstRunDelayMs + toNextGridPoint;
+}
+
 export interface QuotaDriftSchedulerDeps {
 	/** Absolute path to the live SQLite file (the worker opens its own handle). */
 	getDbPath: () => string;
@@ -56,6 +87,12 @@ export interface QuotaDriftSchedulerDeps {
 	intervalMs?: number;
 	/** Override the first-run delay (tests). */
 	firstRunDelayMs?: number;
+	/** Override the phase offset (tests). */
+	phaseOffsetMs?: number;
+	/** `now()` reading taken when the hourly maintenance jobs registered; defaults to start(). */
+	phaseAnchorMs?: number;
+	/** Monotonic clock, `performance.now` unless overridden (tests). */
+	now?: () => number;
 }
 
 export class QuotaDriftScheduler {
@@ -84,11 +121,21 @@ export class QuotaDriftScheduler {
 		const intervalMs = this.deps.intervalMs ?? QUOTA_DRIFT_INTERVAL_MS;
 		const firstRunDelayMs =
 			this.deps.firstRunDelayMs ?? QUOTA_DRIFT_FIRST_RUN_DELAY_MS;
+		const phaseOffsetMs =
+			this.deps.phaseOffsetMs ?? QUOTA_DRIFT_PHASE_OFFSET_MS;
+		const now = (this.deps.now ?? (() => performance.now()))();
+		const firstTickDelayMs = quotaDriftFirstTickDelayMs({
+			sinceAnchorMs: now - (this.deps.phaseAnchorMs ?? now),
+			intervalMs,
+			phaseOffsetMs,
+			firstRunDelayMs,
+		});
 
 		this.stopInterval = intervalManager.register({
 			id: this.intervalId,
 			callback: () => this.tick(),
 			intervalMs,
+			firstTickDelayMs,
 			// The deferred one-shot below owns the first run; running one here
 			// would land the pass in the middle of the startup burst.
 			immediate: false,

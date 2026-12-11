@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { IntervalManager, registerCleanup } from "./interval-manager";
 
 /**
@@ -157,6 +157,175 @@ describe("registerCleanup maxConcurrent", () => {
 		} finally {
 			release();
 			unregister();
+		}
+	});
+});
+
+describe("IntervalManager firstTickDelayMs", () => {
+	type Timer = { cb: () => void; ms: number; handle: object };
+
+	// Records every timer instead of arming it, so each test fires callbacks by
+	// hand and asserts exact delays without waiting on the clock.
+	function fakeTimers() {
+		const timeouts: Timer[] = [];
+		const intervals: Timer[] = [];
+		const cleared = new Set<object>();
+		const arm = (list: Timer[]) =>
+			((cb: () => void, ms?: number) => {
+				const handle = {};
+				list.push({ cb, ms: ms ?? 0, handle });
+				return handle;
+			}) as unknown as typeof setTimeout;
+		const clear = ((handle: object) => {
+			cleared.add(handle);
+		}) as unknown as typeof clearTimeout;
+		const spies = [
+			spyOn(globalThis, "setTimeout").mockImplementation(arm(timeouts)),
+			spyOn(globalThis, "setInterval").mockImplementation(
+				arm(intervals) as unknown as typeof setInterval,
+			),
+			spyOn(globalThis, "clearTimeout").mockImplementation(clear),
+			spyOn(globalThis, "clearInterval").mockImplementation(
+				clear as unknown as typeof clearInterval,
+			),
+		];
+		return {
+			timeouts,
+			intervals,
+			cleared,
+			restore: () => {
+				for (const spy of spies) spy.mockRestore();
+			},
+		};
+	}
+
+	for (const { intervalMs, firstTickDelayMs } of [
+		{ intervalMs: 20, firstTickDelayMs: 150 },
+		{ intervalMs: 40, firstTickDelayMs: 5 },
+	]) {
+		it(`ticks first at ${firstTickDelayMs}ms, then every ${intervalMs}ms`, () => {
+			const timers = fakeTimers();
+			const manager = new IntervalManager();
+			try {
+				let ticks = 0;
+				manager.register({
+					id: "phased",
+					callback: () => {
+						ticks++;
+					},
+					intervalMs,
+					firstTickDelayMs,
+				});
+				// Registered at once; nothing recurring is armed during the delay.
+				expect(manager.has("phased")).toBe(true);
+				expect(timers.intervals).toHaveLength(0);
+				const first = timers.timeouts.filter((t) => t.ms === firstTickDelayMs);
+				expect(first).toHaveLength(1);
+
+				first[0].cb();
+				expect(ticks).toBe(1);
+				expect(timers.intervals.map((t) => t.ms)).toEqual([intervalMs]);
+
+				timers.intervals[0].cb();
+				expect(ticks).toBe(2);
+			} finally {
+				manager.shutdown();
+				timers.restore();
+			}
+		});
+	}
+
+	it("arms a plain interval when the delay equals intervalMs", () => {
+		const timers = fakeTimers();
+		const manager = new IntervalManager();
+		try {
+			manager.register({
+				id: "plain",
+				callback: () => {},
+				intervalMs: 25,
+				firstTickDelayMs: 25,
+			});
+			expect(timers.timeouts.filter((t) => t.ms === 25)).toHaveLength(0);
+			expect(timers.intervals.map((t) => t.ms)).toEqual([25]);
+		} finally {
+			manager.shutdown();
+			timers.restore();
+		}
+	});
+
+	it("clears the pending first tick on unregister", () => {
+		const timers = fakeTimers();
+		const manager = new IntervalManager();
+		try {
+			const unregister = manager.register({
+				id: "cancelled",
+				callback: () => {},
+				intervalMs: 10,
+				firstTickDelayMs: 30,
+			});
+			const [pending] = timers.timeouts.filter((t) => t.ms === 30);
+			unregister();
+			expect(manager.has("cancelled")).toBe(false);
+			expect(timers.cleared.has(pending.handle)).toBe(true);
+			expect(timers.intervals).toHaveLength(0);
+		} finally {
+			manager.shutdown();
+			timers.restore();
+		}
+	});
+
+	it("clears the pending first tick on shutdown", () => {
+		const timers = fakeTimers();
+		const manager = new IntervalManager();
+		try {
+			manager.register({
+				id: "shutdown",
+				callback: () => {},
+				intervalMs: 10,
+				firstTickDelayMs: 30,
+			});
+			const [pending] = timers.timeouts.filter((t) => t.ms === 30);
+			manager.shutdown();
+			expect(timers.cleared.has(pending.handle)).toBe(true);
+			expect(timers.intervals).toHaveLength(0);
+		} finally {
+			timers.restore();
+		}
+	});
+
+	it("clears the old pending first tick when the id is re-registered", () => {
+		const timers = fakeTimers();
+		const manager = new IntervalManager();
+		try {
+			let oldTicks = 0;
+			let newTicks = 0;
+			manager.register({
+				id: "replaced",
+				callback: () => {
+					oldTicks++;
+				},
+				intervalMs: 10,
+				firstTickDelayMs: 30,
+			});
+			const [oldPending] = timers.timeouts.filter((t) => t.ms === 30);
+			manager.register({
+				id: "replaced",
+				callback: () => {
+					newTicks++;
+				},
+				intervalMs: 10,
+				firstTickDelayMs: 50,
+			});
+			expect(timers.cleared.has(oldPending.handle)).toBe(true);
+			expect(manager.has("replaced")).toBe(true);
+
+			const [newPending] = timers.timeouts.filter((t) => t.ms === 50);
+			newPending.cb();
+			expect(newTicks).toBe(1);
+			expect(oldTicks).toBe(0);
+		} finally {
+			manager.shutdown();
+			timers.restore();
 		}
 	});
 });
