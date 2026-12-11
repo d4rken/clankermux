@@ -357,6 +357,7 @@ describe("published model metadata", () => {
 	it.each([
 		// max_context_window in the Codex catalog (openai/codex 6c0cee50), not
 		// its 272K/500K defaults.
+		["gpt-6.3-astra", 872_000],
 		["gpt-6.2-astra", 872_000],
 		["gpt-6.2-sol", 872_000],
 	])("publishes %s at its Codex routing ceiling", async (targetModel, window) => {

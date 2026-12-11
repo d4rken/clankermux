@@ -129,6 +129,20 @@ describe("clampChatGptBackendReasoningEffort", () => {
 				expect(clampChatGptBackendReasoningEffort("none", model)).toBe("low");
 			}
 		});
+
+		it("passes GPT-6.3 Astra's persistent effort through as Codex sends it", () => {
+			// Codex stores `persistent` locally and sends `disabled`
+			// (openai/codex protocol/src/openai_models/reasoning_effort.rs).
+			expect(chatGptBackendReasoningEffortsFor("gpt-6.3-astra")).toBe(
+				CHATGPT_BACKEND_GPT6_REASONING_EFFORTS,
+			);
+			expect(clampChatGptBackendReasoningEffort("ultra", "gpt-6.3-astra")).toBe(
+				"ultra",
+			);
+			expect(
+				clampChatGptBackendReasoningEffort("disabled", "gpt-6.3-astra"),
+			).toBe("disabled");
+		});
 	});
 });
 

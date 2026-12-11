@@ -131,11 +131,12 @@ export const OPENAI_MODEL_EQ_WEIGHT_OVERRIDES: Readonly<
 	"gpt-6-sol": { ...OPENAI_EQ_WEIGHTS, output: 5 },
 	"gpt-6-luna": { ...OPENAI_EQ_WEIGHTS, output: 5 },
 	// GPT-6.1 Sol keeps GPT-6 Sol's $2 / $10 but reads cache at $0.10: 0.05x.
-	// GPT-6.2 Sol keeps those rates; GPT-6.2 Astra ($8 / $40 / $0.40) has the
-	// same ratios.
+	// GPT-6.2 Sol keeps those rates; GPT-6.2 and 6.3 Astra ($8 / $40 / $0.40)
+	// have the same ratios.
 	"gpt-6.1-sol": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
 	"gpt-6.2-sol": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
 	"gpt-6.2-astra": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
+	"gpt-6.3-astra": { ...OPENAI_EQ_WEIGHTS, output: 5, cacheRead: 0.05 },
 	"gpt-5.6-sol": { ...OPENAI_EQ_WEIGHTS, output: 5 },
 };
 

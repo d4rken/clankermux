@@ -167,6 +167,7 @@ describe("OpenAI eq-token weights against the bundled price table", () => {
 	});
 
 	it.each([
+		"gpt-6.3-astra",
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
 	])("prices %s's 5x output and 0.05x cache reads on its own weights", (model) => {

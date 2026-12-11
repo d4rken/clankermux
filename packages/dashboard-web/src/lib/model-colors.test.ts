@@ -36,8 +36,10 @@ const LEGACY_MODEL_IDS = [
 
 // Codex slugs, mirroring MODEL_CONTEXT_WINDOWS. They plot on the same axes as
 // the Claude models and appear in the same Live Activity legend, so they
-// compete for colors and belong in every separation check below.
+// compete for colors and belong in every separation check below. Retired
+// gpt-5.3-codex-spark is left out: it draws in the unknown-model fallback hue.
 const CODEX_MODEL_IDS = [
+	"gpt-6.3-astra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
 	"gpt-6.1-sol",
@@ -50,7 +52,6 @@ const CODEX_MODEL_IDS = [
 	"gpt-5.5",
 	"gpt-5.4",
 	"gpt-5.4-mini",
-	"gpt-5.3-codex-spark",
 ] as const;
 
 const ALL_MODEL_IDS = [
