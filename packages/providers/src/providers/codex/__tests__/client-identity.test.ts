@@ -162,6 +162,29 @@ describe("applyCodexNativeProfile", () => {
 		expect(headers.has("session-id")).toBe(false);
 	});
 
+	it("drops stream exclusions from a client that is not Codex", () => {
+		const headers = new Headers({
+			"x-codex-exclude": "usage",
+			"x-codex-exclude-stream-fields": "delta.sequence_number",
+		});
+		applyCodexNativeProfile(headers, "derived", true);
+		expect(headers.has("x-codex-exclude")).toBe(false);
+		expect(headers.has("x-codex-exclude-stream-fields")).toBe(false);
+	});
+
+	it("keeps a Codex client's own stream exclusions as sent", () => {
+		const headers = new Headers({
+			[CODEX_CLIENT_USER_AGENT_HEADER]: "codex-tui/0.177.1 (x)",
+			"x-codex-exclude": "tools",
+			"x-codex-exclude-stream-fields": "delta.sequence_number",
+		});
+		applyCodexNativeProfile(headers, "derived", true);
+		expect(headers.get("x-codex-exclude")).toBe("tools");
+		expect(headers.get("x-codex-exclude-stream-fields")).toBe(
+			"delta.sequence_number",
+		);
+	});
+
 	it("adds no stream exclusions the client did not ask for", () => {
 		const headers = new Headers({ "session-id": "client" });
 		applyCodexNativeProfile(headers, "derived", true);

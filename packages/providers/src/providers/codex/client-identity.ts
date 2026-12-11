@@ -246,10 +246,17 @@ function alignThreadHeadersToSession(headers: Headers): void {
 	}
 }
 
+const CODEX_STREAM_EXCLUSION_HEADERS = [
+	"x-codex-exclude",
+	"x-codex-exclude-stream-fields",
+] as const;
+
 /**
  * The response fields `codex_exec` tells the backend to leave out of the
- * stream. Only on requests whose stream ClankerMux consumes itself: a
- * passthrough client may read any of them, so it keeps only what it asked for.
+ * stream (openai/codex rust-v0.177.1, codex-rs/core/src/client.rs
+ * build_responses_headers and with_default_stream_exclusions). ClankerMux sets
+ * these defaults on translated Responses requests and native pings; it does
+ * not add them on native passthrough.
  */
 function setCodexExecStreamExclusions(headers: Headers): void {
 	headers.set("x-codex-exclude", "tools,usage.attribution");
@@ -307,6 +314,9 @@ export function applyCodexNativeProfile(
 	} else {
 		headers.set("User-Agent", CODEX_USER_AGENT);
 		headers.set("originator", CODEX_EXEC_ORIGINATOR);
+		// Only a Codex client's own exclusions are forwarded: these change what
+		// the backend streams back, including fields the usage capture reads.
+		for (const name of CODEX_STREAM_EXCLUSION_HEADERS) headers.delete(name);
 	}
 	for (const name of CODEX_CONTINUITY_HEADERS) {
 		const value = headers.get(name);
