@@ -298,6 +298,44 @@ describe("the usage-ceiling 429 among the zero-accounts terminals", () => {
 		}
 	});
 
+	it("answers the ceiling 429 when the hold's wake attempt is refused at its ceiling at the send", async () => {
+		// The hold waits out Opus's short cooldown and re-attempts it; selection
+		// reads no ceiling, the send does.
+		const codex = makeAccount({ name: "Codex", provider: "codex" });
+		const opus = makeAccount({
+			name: "Opus",
+			rate_limited_until: Date.now() + 80,
+		});
+		seedAnthropic(opus.id, 70);
+		const ctx = makeContext([codex, opus]);
+		const getAccount = mock(async (id: string) =>
+			id === opus.id
+				? { ...opus, usage_ceiling_5h_pct: 60 }
+				: id === codex.id
+					? codex
+					: null,
+		);
+		(ctx.dbOps as unknown as Record<string, unknown>).getAccount = getAccount;
+
+		const response = await callHandleProxy(sizedRequest(TOO_LARGE), ctx);
+
+		expect(sends).toEqual([]);
+		// The wake did reach Opus's send, which re-read the account.
+		expect(getAccount.mock.calls.map((c) => c[0])).toContain(opus.id);
+		expect(isUsageCeilingResponse(response)).toBe(true);
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.excluded_accounts.map((e) => e.name)).toEqual(["Opus"]);
+		const recorder = ctx.requestRecorder as unknown as {
+			recordSynthetic: ReturnType<typeof mock>;
+		};
+		const calls = recorder.recordSynthetic.mock.calls as unknown[][];
+		expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
+		// The refused wake attempt sent nothing, so it is no failover attempt.
+		expect((calls[0][0] as { failoverAttempts: number }).failoverAttempts).toBe(
+			0,
+		);
+	});
+
 	it("answers the overload 529 when the account the overload left is refused at its ceiling at the send", async () => {
 		const overloaded = makeAccount({ name: "Opus" });
 		const survivor = makeAccount({ name: "Codex", provider: "codex" });
