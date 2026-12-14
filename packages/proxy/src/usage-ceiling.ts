@@ -264,11 +264,20 @@ function describeBlocker(blocker: UsageCeilingBlocker): string {
 const iso = (ms: number | null) =>
 	ms !== null && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 
+const sameBlocker = (a: UsageCeilingBlocker, b: UsageCeilingBlocker) =>
+	a.axis === b.axis &&
+	a.family === b.family &&
+	a.reason === b.reason &&
+	a.utilization === b.utilization &&
+	a.resetAtMs === b.resetAtMs;
+
 /**
  * One entry per account for the 429's body. An account held for two of an
  * alias's families is two alternatives, and recovers once either does: held
  * for Fable until the 18th and for Sonnet until the 16th, it shows the 16th,
- * with its account-wide blockers listed once.
+ * with its account-wide blockers listed once. Scoped blockers are separate
+ * windows even within one family (Fable and Mythos both count as Fable), so
+ * each stays listed.
  */
 function presentByAccount(
 	excluded: readonly UsageCeilingExcludedAccount[],
@@ -281,13 +290,13 @@ function presentByAccount(
 			continue;
 		}
 		const blockers = [...seen.blockers];
-		for (const blocker of entry.blockers)
-			if (
-				!blockers.some(
-					(b) => b.axis === blocker.axis && b.family === blocker.family,
-				)
-			)
-				blockers.push(blocker);
+		for (const blocker of entry.blockers) {
+			const listed =
+				blocker.axis === "weekly_scoped"
+					? seen.blockers.some((b) => sameBlocker(b, blocker))
+					: blockers.some((b) => b.axis === blocker.axis);
+			if (!listed) blockers.push(blocker);
+		}
 		byAccount.set(entry.account.id, {
 			...entry,
 			blockers,

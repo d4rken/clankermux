@@ -347,6 +347,78 @@ describe("the alias terminal with usage ceilings and other stops", () => {
 		});
 	}
 
+	for (const order of [
+		[FABLE, SONNET],
+		[SONNET, FABLE],
+	] as const) {
+		it(`lists every scoped window of one family when one account is held for both (${order.join(" then ")})`, async () => {
+			const account = makeAccount({
+				id: `alias-two-windows-${order[0]}`,
+				name: "Owner",
+				custom_endpoint: "https://upstream-0.test",
+				usage_ceiling_weekly_pct: 80,
+			});
+			const fableReset = Date.now() + 90 * HOUR;
+			const mythosReset = Date.now() + 120 * HOUR;
+			const sonnetReset = Date.now() + 40 * HOUR;
+			seeded.push(account.id);
+			const scoped = (name: string, percent: number, resetMs: number) => ({
+				kind: "weekly_scoped",
+				group: "weekly",
+				percent,
+				resets_at: iso(resetMs),
+				scope: { model: { id: null, display_name: name } },
+				is_active: true,
+			});
+			usageCache.set(account.id, {
+				five_hour: { utilization: 10, resets_at: iso(Date.now() + 2 * HOUR) },
+				seven_day: { utilization: 40, resets_at: iso(Date.now() + 90 * HOUR) },
+				limits: [
+					scoped("Sonnet", 85, sonnetReset),
+					scoped("Fable", 85, fableReset),
+					scoped("Mythos", 92, mythosReset),
+				],
+			} as never);
+			const ctx = await setupPool(
+				[account],
+				order.map((model) => ({ model, accountIds: [account.id] })),
+			);
+			const models = upstream();
+
+			const response = await run(ctx);
+			expect(models).toEqual([]);
+			expect(response.status).toBe(429);
+			const body = (await response.json()) as {
+				error: {
+					earliest_known_reset_at: string | null;
+					excluded_accounts: Array<{
+						recovers_at: string | null;
+						blockers: Array<{
+							axis: string;
+							family: string | null;
+							utilization_pct: number | null;
+							resets_at: string | null;
+						}>;
+					}>;
+				};
+			};
+			expect(body.error.earliest_known_reset_at).toBe(iso(sonnetReset));
+			expect(body.error.excluded_accounts).toHaveLength(1);
+			const [owner] = body.error.excluded_accounts;
+			expect(owner?.recovers_at).toBe(iso(sonnetReset));
+			const shown = (owner?.blockers ?? []).map(
+				(b) => `${b.family}:${b.utilization_pct}:${b.resets_at}`,
+			);
+			expect(shown.sort()).toEqual(
+				[
+					`fable:85:${iso(fableReset)}`,
+					`fable:92:${iso(mythosReset)}`,
+					`sonnet:85:${iso(sonnetReset)}`,
+				].sort(),
+			);
+		});
+	}
+
 	it("counts only the pinned account, not a cooling one outside the pin", async () => {
 		const held = heldAccount("alias-held-pinned", "upstream-0");
 		const cooling = makeAccount({
