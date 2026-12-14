@@ -17,7 +17,9 @@ import { eligibleRouteAccounts } from "./routing-service";
  * `accounts.length === 0` is a caller-enforced PRECONDITION, not something this
  * module re-checks: the gated candidate list is not even passed in. The one
  * other caller is a request whose every attempt the usage ceiling refused at
- * the send before anything was sent: its pool was empty all along.
+ * the send before anything was sent: its pool was empty all along. Its
+ * accounts the ceiling refused are still in the gate snapshots passed in, so
+ * the terminals here read the ceiling record as removing them.
  *
  * The usage-ceiling 429 says nothing was sent and the ceiling alone stopped
  * the request, so it answers only then: no send reached the upstream, no
@@ -501,12 +503,6 @@ export async function resolveZeroAccountsOutcome(
 		throttledAccounts.length === 0 &&
 		gates.familyWeeklyPacedAccounts.length === 0
 	) {
-		// An account held at its usage ceiling never reached the context gate.
-		// If it could hold this request once the ceiling lifts, the request is
-		// not too large for the pool and the size 400 must not answer for it.
-		const ceilingHeldCouldFit = gates.usageCeilingExcludedAccounts.some(
-			({ account }) => gates.fitsContextUnmargined(account),
-		);
 		// Pre-compute the last-resort relaxation candidates (Codex accounts that
 		// fit the FULL/unmargined window) so we can both (a) pick the hold budget
 		// and (b) reuse them in the relaxation block below without re-filtering.
@@ -628,6 +624,13 @@ export async function resolveZeroAccountsOutcome(
 			// request was too large whenever every fitting candidate was merely
 			// probe-suppressed — a non-retryable answer to a purely temporary,
 			// retryable condition.
+			// An account held at its usage ceiling never reached the context
+			// gate. If it could hold this request once the ceiling lifts, the
+			// request is not too large for the pool and the size 400 must not
+			// answer for it. Read now: the hold and the relaxation can add one.
+			const ceilingHeldCouldFit = gates.usageCeilingExcludedAccounts.some(
+				({ account }) => gates.fitsContextUnmargined(account),
+			);
 			if (relaxCandidates.length === 0 && !ceilingHeldCouldFit) {
 				// Assigned rather than returned: the recorder call below must run
 				// after this block's `finally` has stopped the idle re-arm.
@@ -810,9 +813,15 @@ export async function resolveZeroAccountsOutcome(
 		return throttledResponse;
 	}
 
+	// The overload stopped every account still available: those past its
+	// gate that the usage ceiling then refused (at the send, or in a hold)
+	// are not alternatives either.
+	const ceilingRefused = new Set(
+		gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+	);
 	if (
 		selectedAccounts.length > 0 &&
-		providerAvailableAccounts.length === 0 &&
+		providerAvailableAccounts.every((a) => ceilingRefused.has(a.id)) &&
 		providerOverloadedAccounts.length > 0
 	) {
 		// Hold (bounded, capped) for the family to recover instead of bouncing

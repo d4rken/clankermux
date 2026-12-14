@@ -15,7 +15,11 @@ import {
 import type { Account } from "@clankermux/types";
 import type { ProxyContext } from "../handlers";
 import { resetRateLimitProbeGatesForTests } from "../handlers/rate-limit-cooldown";
-import { clearProviderOverloadCooldown } from "../provider-overload-cooldown";
+import { setOverloadHoldBudgetOverrideForTests } from "../overload-hold";
+import {
+	applyProviderOverloadCooldown,
+	clearProviderOverloadCooldown,
+} from "../provider-overload-cooldown";
 import { isUsageCeilingResponse } from "../usage-ceiling";
 
 const HOUR = 3_600_000;
@@ -265,6 +269,68 @@ describe("the usage-ceiling 429 among the zero-accounts terminals", () => {
 		} finally {
 			clearTimeout(timer);
 		}
+	});
+
+	it("answers the ceiling 429, not the size 400, when the fitting sibling the hold waited for reaches its ceiling meanwhile", async () => {
+		// No Codex account fits even the full window; Opus could, once its short
+		// cooldown lifts, and reaches its ceiling while the hold waits for it.
+		const codex = makeAccount({ name: "Codex", provider: "codex" });
+		const opus = makeAccount({
+			name: "Opus",
+			rate_limited_until: Date.now() + 80,
+			usage_ceiling_5h_pct: 60,
+		});
+		seedAnthropic(opus.id, 10);
+		const timer = setTimeout(() => seedAnthropic(opus.id, 70), 20);
+		const ctx = makeContext([codex, opus]);
+
+		try {
+			const response = await callHandleProxy(sizedRequest(TOO_LARGE), ctx);
+
+			expect(sends).toEqual([]);
+			expect(isUsageCeilingResponse(response)).toBe(true);
+			expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+			const body = (await response.json()) as CeilingBody;
+			expect(body.error.excluded_accounts.map((e) => e.name)).toEqual(["Opus"]);
+			expect(labels(ctx)).toEqual(["usage_ceiling"]);
+		} finally {
+			clearTimeout(timer);
+		}
+	});
+
+	it("answers the overload 529 when the account the overload left is refused at its ceiling at the send", async () => {
+		const overloaded = makeAccount({ name: "Opus" });
+		const survivor = makeAccount({ name: "Codex", provider: "codex" });
+		seedCodex(survivor.id, 60);
+		applyProviderOverloadCooldown("anthropic", Date.now() + 2 * HOUR);
+		const ctx = makeContext([overloaded, survivor]);
+		// Selection reads no ceiling on the survivor; its send does.
+		(ctx.dbOps as unknown as Record<string, unknown>).getAccount = mock(
+			async (id: string) =>
+				id === survivor.id
+					? { ...survivor, usage_ceiling_weekly_pct: 50 }
+					: id === overloaded.id
+						? overloaded
+						: null,
+		);
+
+		// The overload outlasts the hold budget, so the 529 answers at once.
+		setOverloadHoldBudgetOverrideForTests(50);
+		let response: Response;
+		try {
+			response = await callHandleProxy(sizedRequest(1_000), ctx);
+		} finally {
+			setOverloadHoldBudgetOverrideForTests(null);
+		}
+
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(529);
+		expect(isUsageCeilingResponse(response)).toBe(false);
+		const body = (await response.json()) as {
+			error: { type: string; providers: string[] };
+		};
+		expect(body.error.type).toBe("overloaded_error");
+		expect(labels(ctx)).toEqual(["provider_overloaded"]);
 	});
 
 	it("ignores a cooling account outside the key's pin", async () => {
