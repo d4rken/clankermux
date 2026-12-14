@@ -184,6 +184,17 @@ export interface UsageCeilings {
 	weeklyPct: number | null;
 }
 
+/** An account's ceilings, as {@link UsageCeilings}. */
+export function usageCeilingsOf(account: {
+	usage_ceiling_5h_pct: number | null;
+	usage_ceiling_weekly_pct: number | null;
+}): UsageCeilings {
+	return {
+		fiveHourPct: account.usage_ceiling_5h_pct,
+		weeklyPct: account.usage_ceiling_weekly_pct,
+	};
+}
+
 export const USAGE_CEILING_MIN_PCT = 1;
 export const USAGE_CEILING_MAX_PCT = 99;
 
@@ -442,6 +453,8 @@ export interface AccountRow {
 	billing_type?: string | null; // Per-account billing override
 	pause_reason?: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage, 'oauth_invalid_grant'=OAuth refresh token rejected (needs reauth)
 	notes?: string | null; // Free-text per-account operator notes
+	usage_ceiling_5h_pct?: number | null;
+	usage_ceiling_weekly_pct?: number | null;
 	refresh_token_issued_at?: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	refresh_token_expires_at?: number | null; // When the current refresh token stops being accepted; null=provider reports no deadline (unknown, not distant)
 	renewal_anchor?: string | null; // Original subscription renewal anchor date (YYYY-MM-DD); null=renewal tracking off
@@ -505,6 +518,8 @@ export interface Account {
 	billing_type: string | null;
 	pause_reason: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage, 'oauth_invalid_grant'=OAuth refresh token rejected (needs reauth)
 	notes: string | null; // Free-text per-account operator notes
+	usage_ceiling_5h_pct: number | null; // See UsageCeilings; null = no ceiling
+	usage_ceiling_weekly_pct: number | null; // See UsageCeilings; null = no ceiling
 	refresh_token_issued_at: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	refresh_token_expires_at: number | null; // When the current refresh token stops being accepted; null=provider reports no deadline (unknown, not distant)
 	renewal_anchor: string | null; // Original subscription renewal anchor date (YYYY-MM-DD); null=renewal tracking off
@@ -720,6 +735,9 @@ export interface AccountResponse {
 	hasRefreshToken: boolean; // Indicates if the account has a refresh token (OAuth account)
 	billingType?: string | null;
 	notes: string | null; // Free-text per-account operator notes
+	usageCeilings?: UsageCeilings;
+	/** Which of {@link usageCeilings} can be set. Omitted where not computed. */
+	usageCeilingCapabilities?: UsageCeilingCapabilities;
 	renewalAnchor?: string | null;
 	/**
 	 * How `renewalAnchor` got its value:
@@ -1212,6 +1230,13 @@ export interface AccountDeleteRequest {
 function toNum(v: unknown): number {
 	return Number(v) || 0;
 }
+/** NULL stays null and a stored 0 stays 0, unlike {@link toNumOrNull}. */
+function toPercentOrNull(v: unknown): number | null {
+	if (v == null) return null;
+	const n = Number(v);
+	return Number.isFinite(n) ? n : null;
+}
+
 function toNumOrNull(v: unknown): number | null {
 	const n = Number(v);
 	return Number.isFinite(n) && n !== 0 ? n : v != null && v !== 0 ? n : null;
@@ -1282,6 +1307,8 @@ export function toAccount(row: AccountRow): Account {
 		billing_type: row.billing_type || null,
 		pause_reason: row.pause_reason || null,
 		notes: row.notes || null,
+		usage_ceiling_5h_pct: toPercentOrNull(row.usage_ceiling_5h_pct),
+		usage_ceiling_weekly_pct: toPercentOrNull(row.usage_ceiling_weekly_pct),
 		refresh_token_issued_at: toNumOrNull(row.refresh_token_issued_at),
 		refresh_token_expires_at: toNumOrNull(row.refresh_token_expires_at),
 		renewal_anchor: row.renewal_anchor || null,
@@ -1394,6 +1421,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		hasRefreshToken: !!account.refresh_token, // OAuth accounts have refresh tokens
 		billingType: account.billing_type,
 		notes: account.notes,
+		usageCeilings: usageCeilingsOf(account),
 		renewalAnchor: account.renewal_anchor,
 		renewalAnchorSource:
 			(account.renewal_anchor_source as

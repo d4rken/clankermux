@@ -35,6 +35,8 @@ import type {
 	SystemStatusResponse,
 	ToolErrorDetailsResponse,
 	ToolErrorExampleResponse,
+	UsageCeilingCapabilities,
+	UsageCeilings,
 	UsageHistoryResponse,
 	UsageScopedHistoryResponse,
 } from "@clankermux/types";
@@ -1869,6 +1871,43 @@ class API extends HttpClient {
 			});
 			const duration = Date.now() - startTime;
 			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
+		} catch (error) {
+			const duration = Date.now() - startTime;
+			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
+				error: error instanceof Error ? error.message : String(error),
+				stack: error instanceof Error ? error.stack : undefined,
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message);
+			}
+			throw error;
+		}
+	}
+
+	/** Set both usage ceilings at once; null clears one. */
+	async updateAccountUsageCeiling(
+		accountId: string,
+		ceilings: UsageCeilings,
+	): Promise<{
+		usageCeilings: UsageCeilings;
+		usageCeilingCapabilities: UsageCeilingCapabilities;
+	}> {
+		const startTime = Date.now();
+		const url = `/api/accounts/${accountId}/usage-ceiling`;
+
+		this.logger.debug(`→ POST ${url}`, ceilings);
+
+		try {
+			const response = await this.post<{
+				usageCeilings: UsageCeilings;
+				usageCeilingCapabilities: UsageCeilingCapabilities;
+			}>(url, {
+				fiveHourPct: ceilings.fiveHourPct,
+				weeklyPct: ceilings.weeklyPct,
+			});
+			const duration = Date.now() - startTime;
+			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
+			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;
 			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {

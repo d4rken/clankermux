@@ -70,6 +70,8 @@ function makeDb(): { db: Database; repo: AccountRepository } {
 			renewal_auto_start_date TEXT,
 			consecutive_rate_limits INTEGER DEFAULT 0,
 			notes TEXT,
+			usage_ceiling_5h_pct INTEGER,
+			usage_ceiling_weekly_pct INTEGER,
 			identity_external_id TEXT,
 			identity_email TEXT,
 			identity_organization_name TEXT,

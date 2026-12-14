@@ -9,6 +9,7 @@ import {
 	type AccountSubscriptionState,
 	type RateLimitReason,
 	toAccount,
+	type UsageCeilings,
 } from "@clankermux/types";
 import { BaseRepository } from "./base.repository";
 
@@ -403,6 +404,8 @@ export class AccountRepository extends BaseRepository<Account> {
 				billing_type,
 				pause_reason,
 				notes,
+				usage_ceiling_5h_pct,
+				usage_ceiling_weekly_pct,
 				refresh_token_issued_at,
 				refresh_token_expires_at,
 				renewal_anchor,
@@ -457,6 +460,8 @@ export class AccountRepository extends BaseRepository<Account> {
 				billing_type,
 				pause_reason,
 				notes,
+				usage_ceiling_5h_pct,
+				usage_ceiling_weekly_pct,
 				refresh_token_issued_at,
 				refresh_token_expires_at,
 				renewal_anchor,
@@ -1330,6 +1335,16 @@ export class AccountRepository extends BaseRepository<Account> {
 			billingType,
 			accountId,
 		]);
+	}
+
+	async setUsageCeilings(
+		accountId: string,
+		ceilings: UsageCeilings,
+	): Promise<void> {
+		await this.run(
+			`UPDATE accounts SET usage_ceiling_5h_pct = ?, usage_ceiling_weekly_pct = ? WHERE id = ?`,
+			[ceilings.fiveHourPct, ceilings.weeklyPct, accountId],
+		);
 	}
 
 	async setNotes(accountId: string, notes: string | null): Promise<void> {

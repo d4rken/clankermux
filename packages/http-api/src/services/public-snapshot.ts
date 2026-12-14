@@ -874,6 +874,8 @@ interface PublicAccountRow {
 	rate_limit_reset: number | null;
 	rate_limit_status: string | null;
 	rate_limited: 0 | 1;
+	usage_ceiling_5h_pct: number | null;
+	usage_ceiling_weekly_pct: number | null;
 }
 
 /**
@@ -928,7 +930,9 @@ export function createPublicSnapshotReader(
 					rate_limited_reason,
 					rate_limit_reset,
 					rate_limit_status,
-					CASE WHEN rate_limited_until > ? THEN 1 ELSE 0 END as rate_limited
+					CASE WHEN rate_limited_until > ? THEN 1 ELSE 0 END as rate_limited,
+					usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct
 				FROM accounts
 				WHERE disabled = 0
 				ORDER BY name ASC
@@ -1005,6 +1009,8 @@ export function createPublicSnapshotReader(
 						row.session_start != null ? Number(row.session_start) : null,
 					priority: Number(row.priority) || 0,
 					auto_fallback_enabled: row.auto_fallback_enabled === 1,
+					usage_ceiling_5h_pct: row.usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct: row.usage_ceiling_weekly_pct,
 				}) as Account,
 		);
 

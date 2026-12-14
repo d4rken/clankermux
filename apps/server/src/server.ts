@@ -64,6 +64,7 @@ import {
 	getRepresentativeUtilizationForProvider,
 	USAGE_CACHE_TTL_MS,
 	usageCache,
+	usageCeilingPollPrefersActive,
 } from "@clankermux/providers";
 import {
 	AccountModelPermissionService,
@@ -120,6 +121,7 @@ import {
 	StrategyName,
 	type StrategyStore,
 	supportsUsagePolling,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { type Server, serve } from "bun";
 import { AffinityPinPersistence } from "./affinity-pin-persistence";
@@ -502,6 +504,22 @@ function startUsagePollingWithRefresh(
 							.getAccount(accountId)
 							.then((a) => a?.last_used ?? null)
 							.catch(() => null),
+					// A ceilinged window only the poll observes, near its ceiling,
+					// polls actively: the owner's own use shows up nowhere else.
+					prefersActiveCadence: (accountId) =>
+						proxyContext.dbOps
+							.getAccount(accountId)
+							.then(
+								(current) =>
+									current !== null &&
+									usageCeilingPollPrefersActive(
+										usageCache,
+										accountId,
+										current.provider,
+										usageCeilingsOf(current),
+										Date.now(),
+									),
+							),
 				},
 			);
 
