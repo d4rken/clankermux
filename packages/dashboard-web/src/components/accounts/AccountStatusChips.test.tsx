@@ -1351,3 +1351,113 @@ describe("AccountStatusChips — D8 subscription-expired auto-resume claim", () 
 		);
 	});
 });
+
+describe("AccountStatusChips — usage ceiling holds", () => {
+	const HOUR = 3_600_000;
+	type Hold = NonNullable<AccountResponse["usageCeilingHolds"]>[number];
+	const hold = (overrides: Partial<Hold> = {}): Hold => ({
+		axis: "weekly",
+		family: null,
+		reason: "at_ceiling",
+		ceilingPct: 60,
+		utilizationPct: 61,
+		resetAt: NOW + 30 * HOUR,
+		...overrides,
+	});
+	const until = (ms: number) =>
+		new Date(ms).toLocaleString(undefined, {
+			month: "short",
+			day: "numeric",
+			hour: "2-digit",
+			minute: "2-digit",
+		});
+
+	it("states an account-wide hold with the latest reset, on both pages", () => {
+		const account = makeAccount({
+			provider: "anthropic",
+			usageCeilingHolds: [
+				hold({ axis: "five_hour", resetAt: NOW + 2 * HOUR }),
+				hold(),
+			],
+		});
+		const expected = `Held at ceiling · until ${until(NOW + 30 * HOUR)}`;
+		expect(text(render(account))).toContain(expected);
+		const usage = renderToStaticMarkup(
+			<AccountStatusChips
+				account={account}
+				status={deriveAccountStatus(account, NOW)}
+				variant="usage"
+			/>,
+		);
+		expect(text(usage)).toContain(expected);
+	});
+
+	it("says usage unknown for a hold with no reading", () => {
+		const html = render(
+			makeAccount({
+				provider: "anthropic",
+				usageCeilingHolds: [
+					hold({
+						reason: "usage_unknown",
+						utilizationPct: null,
+						resetAt: null,
+					}),
+				],
+			}),
+		);
+		expect(text(html)).toContain("Held · usage unknown");
+		expect(html).not.toContain("Held at ceiling");
+	});
+
+	it("drops the plain Throttled text while the hold explains the idle account", () => {
+		const throttled = makeAccount({
+			provider: "anthropic",
+			usageThrottledUntil: NOW + HOUR,
+		});
+		expect(text(render(throttled))).toContain("Throttled");
+		const held = render({ ...throttled, usageCeilingHolds: [hold()] });
+		expect(text(held)).not.toContain("Throttled");
+		expect(text(held)).toContain("Held at ceiling");
+	});
+
+	it("leaves a reading at 100% to the rate-limit chip", () => {
+		const html = render(
+			makeAccount({
+				provider: "anthropic",
+				rateLimitCause: "usage_exhausted",
+				rateLimitCauseBinding: "weekly",
+				rateLimitStatus: "usage_exhausted",
+				usageCeilingHolds: [hold({ utilizationPct: 100 })],
+			}),
+		);
+		expect(html).not.toContain("Held at ceiling");
+	});
+
+	it("names a family hold as that family's, not the account's", () => {
+		const html = render(
+			makeAccount({
+				provider: "anthropic",
+				usageCeilingHolds: [
+					hold({ axis: "weekly_scoped", family: "fable", utilizationPct: 62 }),
+				],
+			}),
+		);
+		expect(text(html)).toContain("Fable held at ceiling");
+		expect(html).not.toContain("Held at ceiling");
+		expect(html).toContain("Other model families keep routing");
+	});
+
+	it("folds family holds into an account-wide one", () => {
+		const html = render(
+			makeAccount({
+				provider: "anthropic",
+				usageCeilingHolds: [
+					hold(),
+					hold({ axis: "weekly_scoped", family: "fable" }),
+				],
+			}),
+		);
+		expect(text(html)).toContain("Held at ceiling");
+		expect(html).not.toContain("Fable held");
+	});
+});

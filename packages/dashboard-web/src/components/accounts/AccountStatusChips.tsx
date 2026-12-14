@@ -18,6 +18,7 @@ import { api } from "../../api";
 import {
 	type AccountStatus,
 	deriveAccountStatus,
+	formatResetTime,
 } from "../../lib/account-status";
 import { randomUUID } from "../../lib/uuid";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
@@ -381,6 +382,44 @@ function formatFamilyLabel(family: string): string {
 }
 
 /**
+ * The account-wide usage-ceiling hold: no new work starts on the account until
+ * every held window resets, or, for `usage_unknown`, until a reading arrives.
+ */
+function UsageCeilingHoldChip({
+	hold,
+}: {
+	hold: NonNullable<AccountStatus["usageCeilingHold"]>;
+}) {
+	if (hold.reason === "usage_unknown") {
+		return (
+			<StatusChip
+				className="bg-warning/15 text-warning-strong"
+				title="This account has a usage ceiling and no usable usage reading, so no new work starts on it until a reading arrives."
+			>
+				<AlertCircle className="h-3.5 w-3.5" />
+				Held · usage unknown
+			</StatusChip>
+		);
+	}
+	const until =
+		hold.untilMs === null
+			? null
+			: formatResetTime(new Date(hold.untilMs).toISOString());
+	return (
+		<StatusChip
+			className="bg-warning/15 text-warning-strong"
+			title={`This account reached its usage ceiling. No new work starts on it${
+				until ? ` until ${until}, when the held window resets` : ""
+			}; requests already running can finish past it.`}
+		>
+			<AlertCircle className="h-3.5 w-3.5" />
+			Held at ceiling
+			{until && <span className="font-normal opacity-80">· until {until}</span>}
+		</StatusChip>
+	);
+}
+
+/**
  * Providers that lift a `subscription_expired` pause themselves once the
  * subscription is live again: Codex when its spend capture reads an active
  * plan, Anthropic when usage polling recovers. No other provider has a resume
@@ -516,7 +555,10 @@ export function AccountStatusChips({
 					Stale lock
 				</span>
 			)}
-			{status.isUsageThrottled && (
+			{status.usageCeilingHold && (
+				<UsageCeilingHoldChip hold={status.usageCeilingHold} />
+			)}
+			{status.showThrottled && (
 				<span
 					className="text-warning-strong"
 					title="Usage throttling is delaying requests for this account until pacing catches up"
@@ -581,6 +623,27 @@ export function AccountStatusChips({
 					<AlertCircle className="h-3.5 w-3.5" />
 					{entry.label} weekly exhausted
 					<span className="font-normal opacity-80">· {entry.hoursLeft}h</span>
+				</StatusChip>
+			))}
+			{status.usageCeilingFamilyHolds.map((hold) => (
+				<StatusChip
+					key={hold.family}
+					className="bg-warning/15 text-warning-strong"
+					title={`${
+						hold.reason === "usage_unknown"
+							? `The ${formatFamilyLabel(hold.family)} weekly window has a usage ceiling and no usable reading, so ${formatFamilyLabel(hold.family)} requests are held until one arrives.`
+							: `The ${formatFamilyLabel(hold.family)} weekly window reached this account's usage ceiling${
+									hold.untilMs !== null
+										? `; ${formatFamilyLabel(hold.family)} requests are held until it resets on ${formatResetTime(new Date(hold.untilMs).toISOString())}`
+										: ""
+								}.`
+					} Other model families keep routing to this account.`}
+				>
+					<AlertCircle className="h-3.5 w-3.5" />
+					{formatFamilyLabel(hold.family)}{" "}
+					{hold.reason === "usage_unknown"
+						? "held · usage unknown"
+						: "held at ceiling"}
 				</StatusChip>
 			))}
 			{status.isOnCredits && (

@@ -4,6 +4,12 @@ import {
 	providerSupportsAutoFeatures,
 	providerSupportsCustomBilling,
 } from "../utils/provider-utils";
+import {
+	accountUsageCeilings,
+	canEditUsageCeiling,
+	hasAnyUsageCeiling,
+	usageCeilingValueLabel,
+} from "./usage-ceilings";
 
 /**
  * The per-account automation flags an operator can configure. One key per
@@ -18,7 +24,8 @@ export type AccountPolicyKey =
 	| "autoApplyWeekly"
 	| "fastMode"
 	| "peakHoursPause"
-	| "planBilling";
+	| "planBilling"
+	| "usageCeiling";
 
 /**
  * The copy for one flag. `chipLabel` is the short form the status-chip row
@@ -44,6 +51,11 @@ export interface AccountPolicyState {
 	 * render them in the warning tone instead of the ordinary filled one.
 	 */
 	emphasis?: "warning";
+	/**
+	 * What the chip shows in place of `label` when the flag carries a value,
+	 * e.g. "Ceiling 5h 50% · wk 60%".
+	 */
+	valueLabel?: string;
 }
 
 /**
@@ -155,6 +167,13 @@ const PROVIDER_INDEPENDENT_DESCRIPTORS: Record<
 		menuLabel: "Plan billing",
 		description: "Toggle plan billing for this account",
 	},
+	usageCeiling: {
+		key: "usageCeiling",
+		chipLabel: "Ceiling",
+		menuLabel: "Set Usage Ceiling…",
+		description:
+			"Stop starting new work on this account once a usage window reaches its ceiling, leaving the rest to the account's owner. Requests already running can finish past it, and automatic reset redemption stays off while a ceiling is set.",
+	},
 };
 
 /**
@@ -211,6 +230,7 @@ export function deriveAccountPolicies(
 		key: AccountPolicyKey,
 		enabled: boolean,
 		emphasis?: "warning",
+		valueLabel?: string,
 	) => {
 		const descriptor = describeAccountPolicy(key, provider);
 		policies.push({
@@ -219,6 +239,7 @@ export function deriveAccountPolicies(
 			description: descriptor.description,
 			enabled,
 			...(emphasis ? { emphasis } : {}),
+			...(valueLabel ? { valueLabel } : {}),
 		});
 	};
 
@@ -267,6 +288,15 @@ export function deriveAccountPolicies(
 	}
 	if (providerSupportsCustomBilling(provider)) {
 		add("planBilling", account.billingType === "plan");
+	}
+	// Offered where the overflow menu offers the dialog, and on while set.
+	if (canEditUsageCeiling(account)) {
+		add(
+			"usageCeiling",
+			hasAnyUsageCeiling(account),
+			undefined,
+			usageCeilingValueLabel(accountUsageCeilings(account)) ?? undefined,
+		);
 	}
 
 	return policies;

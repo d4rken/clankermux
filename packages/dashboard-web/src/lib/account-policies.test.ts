@@ -422,3 +422,70 @@ it("words the auto-apply copy in one vocabulary for both providers", () => {
 		);
 	}
 });
+
+describe("deriveAccountPolicies — usage ceiling", () => {
+	const capable = { fiveHour: true, weekly: true };
+
+	it("lists the ceiling last, off, where the account can take one", () => {
+		const policies = deriveAccountPolicies(
+			makeAccount({
+				provider: "anthropic",
+				usageCeilingCapabilities: capable,
+				usageCeilings: { fiveHourPct: null, weeklyPct: null },
+			}),
+		);
+		expect(policies.map((p) => p.key)).toEqual([
+			"autoFallback",
+			"autoRefresh",
+			"extraSpend",
+			"usageCeiling",
+		]);
+		expect(policies.at(-1)?.enabled).toBe(false);
+		expect(policies.at(-1)?.valueLabel).toBeUndefined();
+	});
+
+	it("is on with the set axes as its value, unset ones omitted", () => {
+		const both = policyOf(
+			makeAccount({
+				usageCeilingCapabilities: capable,
+				usageCeilings: { fiveHourPct: 50, weeklyPct: 60 },
+			}),
+			"usageCeiling",
+		);
+		expect(both.enabled).toBe(true);
+		expect(both.valueLabel).toBe("Ceiling 5h 50% · wk 60%");
+		expect(
+			policyOf(
+				makeAccount({
+					usageCeilingCapabilities: capable,
+					usageCeilings: { fiveHourPct: null, weeklyPct: 60 },
+				}),
+				"usageCeiling",
+			).valueLabel,
+		).toBe("Ceiling wk 60%");
+	});
+
+	it("stays listed for an obsolete ceiling the account can no longer enforce", () => {
+		expect(
+			policyOf(
+				makeAccount({
+					provider: "codex",
+					usageCeilingCapabilities: { fiveHour: false, weekly: false },
+					usageCeilings: { fiveHourPct: 40, weeklyPct: null },
+				}),
+				"usageCeiling",
+			).enabled,
+		).toBe(true);
+	});
+
+	it("is absent where no ceiling can be set and none is", () => {
+		expect(keysFor("openrouter")).not.toContain("usageCeiling");
+		expect(
+			deriveAccountPolicies(
+				makeAccount({
+					usageCeilingCapabilities: { fiveHour: false, weekly: false },
+				}),
+			).map((p) => p.key),
+		).not.toContain("usageCeiling");
+	});
+});

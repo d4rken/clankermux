@@ -5,6 +5,7 @@ import {
 import type {
 	AccountResponse,
 	RateLimitCause,
+	UsageCeilingHold,
 	UsageExhaustionBinding,
 } from "@clankermux/types";
 import { HARD_RATE_LIMIT_CAUSES } from "@clankermux/types";
@@ -16,6 +17,7 @@ import {
 	type RenewalUrgency,
 } from "./renewal";
 import { getExhaustedScopedFamilies } from "./secondary-limits";
+import { accountWideUsageCeilingHolds } from "./usage-ceilings";
 
 /**
  * Only these hard-limit statuses mean the account is actually blocked; soft
@@ -137,6 +139,35 @@ export interface AccountStatus {
 	staleLockDetected: boolean;
 	/** Proactive usage throttling is delaying requests right now. */
 	isUsageThrottled: boolean;
+	/**
+	 * Whether to render the plain "Throttled" text: throttling is active and no
+	 * account-wide usage-ceiling hold explains why the account is idle. Pacing
+	 * to the ceiling throttles a held account until its reset, which the hold
+	 * chip already states.
+	 */
+	showThrottled: boolean;
+	/**
+	 * The account is held at its usage ceiling on an account-wide window:
+	 * `at_ceiling` until `untilMs` (the latest reset, since every held window
+	 * must clear; null when one is undated), or `usage_unknown` when a
+	 * ceilinged window has no usable reading. Null when not held, and when the
+	 * only held readings are at 100%, where the rate-limit chip already states
+	 * the provider's own exhaustion.
+	 */
+	usageCeilingHold: {
+		reason: "at_ceiling" | "usage_unknown";
+		untilMs: number | null;
+	} | null;
+	/**
+	 * Model families held at the weekly usage ceiling while other families keep
+	 * routing, by family key. Omits families whose weekly-exhausted chip already
+	 * shows, and is empty while an account-wide hold shows.
+	 */
+	usageCeilingFamilyHolds: Array<{
+		family: string;
+		reason: "at_ceiling" | "usage_unknown";
+		untilMs: number | null;
+	}>;
 	/** Provider-wide overload cooldown end (ms epoch) if active, else null. */
 	providerOverloadedUntil: number | null;
 	/** Whole minutes left on the provider-wide overload cooldown (min 1), else null. */
@@ -226,6 +257,36 @@ export interface AccountStatus {
 	isDuplicateAccount: boolean;
 	/** Ids of the other accounts this account duplicates (empty when not a duplicate). */
 	duplicateAccountIds: string[];
+}
+
+/**
+ * The account-wide hold the chip states, from the server's blockers. Every
+ * blocker must clear before the account serves again, so the hold lasts until
+ * the latest reset, and has no date when any blocker is undated. E.g. a 5h hold
+ * resetting at 14:00 and a weekly one on Friday read "until Friday".
+ */
+function deriveUsageCeilingHold(
+	holds: readonly UsageCeilingHold[],
+	isUsageExhausted: boolean,
+): AccountStatus["usageCeilingHold"] {
+	if (holds.length === 0) return null;
+	if (
+		isUsageExhausted &&
+		holds.every(
+			(hold) => hold.utilizationPct !== null && hold.utilizationPct >= 100,
+		)
+	) {
+		return null;
+	}
+	if (holds.some((hold) => hold.reason === "usage_unknown")) {
+		return { reason: "usage_unknown", untilMs: null };
+	}
+	let untilMs: number | null = null;
+	for (const hold of holds) {
+		if (hold.resetAt === null) return { reason: "at_ceiling", untilMs: null };
+		untilMs = untilMs === null ? hold.resetAt : Math.max(untilMs, hold.resetAt);
+	}
+	return { reason: "at_ceiling", untilMs };
 }
 
 /**
@@ -342,6 +403,13 @@ export function deriveAccountStatus(
 		? Math.max(1, Math.ceil((providerOverloadedUntil - now) / 60000))
 		: null;
 
+	const ceilingHolds = account.usageCeilingHolds ?? [];
+	const accountWideCeilingHolds = accountWideUsageCeilingHolds(account);
+	const usageCeilingHold = deriveUsageCeilingHold(
+		accountWideCeilingHolds,
+		isUsageExhausted,
+	);
+
 	// Family-weekly exhaustion chips. Suppressed while the account-wide
 	// weekly-exhaustion chip is showing (binding "weekly", or legacy payloads
 	// with no binding) — one exhaustion story at a time; a SESSION (5h) binding
@@ -356,6 +424,24 @@ export function deriveAccountStatus(
 				resetsAtMs: entry.resetsAtMs,
 				hoursLeft: Math.max(1, Math.ceil((entry.resetsAtMs - now) / 3_600_000)),
 			}));
+	const exhaustedFamilyKeys = new Set(
+		exhaustedScopedFamilies.map((entry) => entry.familyKey),
+	);
+	const usageCeilingFamilyHolds: AccountStatus["usageCeilingFamilyHolds"] = [];
+	if (accountWideCeilingHolds.length === 0) {
+		for (const hold of ceilingHolds) {
+			if (hold.axis !== "weekly_scoped" || hold.family === null) continue;
+			if (exhaustedFamilyKeys.has(hold.family)) continue;
+			if (usageCeilingFamilyHolds.some((h) => h.family === hold.family))
+				continue;
+			usageCeilingFamilyHolds.push({
+				family: hold.family,
+				reason: hold.reason,
+				untilMs: hold.resetAt,
+			});
+		}
+		usageCeilingFamilyHolds.sort((a, b) => a.family.localeCompare(b.family));
+	}
 
 	// Peak / off-peak status. Only zai has a peak-hour window. Anthropic briefly
 	// drained 5h sessions faster on weekdays 5–11am PT (announced ~2026-03-27),
@@ -464,6 +550,9 @@ export function deriveAccountStatus(
 			(rateLimitCause ? rateLimitCause !== "ok" : rateLimitStatus !== "OK"),
 		staleLockDetected,
 		isUsageThrottled,
+		showThrottled: isUsageThrottled && accountWideCeilingHolds.length === 0,
+		usageCeilingHold,
+		usageCeilingFamilyHolds,
 		providerOverloadedUntil,
 		providerOverloadMinutes,
 		isProviderProbing,
