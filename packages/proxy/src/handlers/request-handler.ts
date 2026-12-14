@@ -54,9 +54,11 @@ async function tryUnwrapSyntheticResponse(
 }
 
 /**
- * Matches every internal control header this proxy uses, current and future.
+ * Matches every internal control header this proxy uses, current and future,
+ * plus `x-project`: an unprefixed project label the proxy does not read, which
+ * would otherwise hand a client's project names to the provider.
  */
-const INTERNAL_HEADER_PREFIX_PATTERN = /^x-clankermux-/i;
+const INTERNAL_HEADER_PREFIX_PATTERN = /^(?:x-clankermux-|x-project$)/i;
 
 /**
  * Deletes every internal control header from the FINAL outbound headers, as the

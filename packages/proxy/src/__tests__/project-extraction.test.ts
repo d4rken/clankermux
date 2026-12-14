@@ -7,7 +7,9 @@ import {
 	isAnchoredSource,
 	mapWorkingDirToProject as mapWorkingDirToProjectWith,
 	normalizeProjectCandidate,
+	PROJECT_HEADER,
 	resolveProject as resolveProjectWith,
+	validateProjectHeader,
 } from "../project-extraction";
 import { PROJECT_NAME_MAX_LEN } from "../project-name";
 import type { RequestJsonBody } from "../request-body-context";
@@ -1089,8 +1091,8 @@ describe("extractProjectFromRequest", () => {
 		messages: [{ role: "user", content: "hi" }],
 	};
 
-	it("gives the x-project header precedence over body tiers", () => {
-		const headers = new Headers({ "x-project": "my-proj" });
+	it("gives the project header precedence over body tiers", () => {
+		const headers = new Headers({ [PROJECT_HEADER]: "my-proj" });
 		expect(
 			extractProjectFromRequest("POST", "/v1/messages", headers, bodyWithWd),
 		).toEqual({
@@ -1100,7 +1102,7 @@ describe("extractProjectFromRequest", () => {
 	});
 
 	it("returns null for GET /v1/messages even with a header", () => {
-		const headers = new Headers({ "x-project": "my-proj" });
+		const headers = new Headers({ [PROJECT_HEADER]: "my-proj" });
 		expect(
 			extractProjectFromRequest("GET", "/v1/messages", headers, bodyWithWd),
 		).toEqual({
@@ -1110,7 +1112,7 @@ describe("extractProjectFromRequest", () => {
 	});
 
 	it("extracts on POST /v1/messages/count_tokens (path gate widened for tier 4)", () => {
-		const headers = new Headers({ "x-project": "my-proj" });
+		const headers = new Headers({ [PROJECT_HEADER]: "my-proj" });
 		expect(
 			extractProjectFromRequest(
 				"POST",
@@ -1139,7 +1141,7 @@ describe("extractProjectFromRequest", () => {
 	});
 
 	it("still rejects unrelated paths", () => {
-		const headers = new Headers({ "x-project": "my-proj" });
+		const headers = new Headers({ [PROJECT_HEADER]: "my-proj" });
 		expect(
 			extractProjectFromRequest("POST", "/v1/complete", headers, bodyWithWd),
 		).toEqual({
@@ -1149,7 +1151,7 @@ describe("extractProjectFromRequest", () => {
 	});
 
 	it("falls through to body tiers when the header is dot-leading", () => {
-		const headers = new Headers({ "x-project": ".hidden" });
+		const headers = new Headers({ [PROJECT_HEADER]: ".hidden" });
 		expect(
 			extractProjectFromRequest("POST", "/v1/messages", headers, bodyWithWd),
 		).toEqual({
@@ -1159,7 +1161,7 @@ describe("extractProjectFromRequest", () => {
 	});
 
 	it("falls through to body tiers when the header is whitespace-only", () => {
-		const headers = new Headers({ "x-project": "   " });
+		const headers = new Headers({ [PROJECT_HEADER]: "   " });
 		expect(
 			extractProjectFromRequest("POST", "/v1/messages", headers, bodyWithWd),
 		).toEqual({
@@ -1170,7 +1172,7 @@ describe("extractProjectFromRequest", () => {
 
 	it("works with Headers constructed from a plain object (payload envelope backfill)", () => {
 		const headers = new Headers({
-			"x-project": "envelope-proj",
+			[PROJECT_HEADER]: "envelope-proj",
 			"content-type": "application/json",
 			"user-agent": "claude-cli/2.0.0",
 		});
@@ -1180,6 +1182,61 @@ describe("extractProjectFromRequest", () => {
 			project: "envelope-proj",
 			source: "header",
 		});
+	});
+	it("ignores the unprefixed x-project header", () => {
+		const headers = new Headers({ "x-project": "legacy-proj" });
+		expect(
+			extractProjectFromRequest("POST", "/v1/messages", headers, bodyWithWd),
+		).toEqual({
+			project: "clankermux",
+			source: "wd_primary",
+		});
+	});
+
+	it("stores a scope path with environment-block words verbatim", () => {
+		for (const value of [
+			"acme/Web App-6JQQAW",
+			"acme/status.page-JXESB8",
+			"acme/Data Platform-ABC123",
+			"acme/eggshell-ABC123",
+			"acme/3D Model-ABC123",
+		]) {
+			const headers = new Headers({ [PROJECT_HEADER]: value });
+			expect(
+				extractProjectFromRequest("POST", "/v1/messages", headers, bodyWithWd),
+			).toEqual({ project: value, source: "header" });
+		}
+	});
+});
+
+describe("validateProjectHeader", () => {
+	it("accepts 1 to PROJECT_NAME_MAX_LEN printable ASCII characters unchanged", () => {
+		expect(validateProjectHeader("a")).toBe("a");
+		const longest = `acme/${"x".repeat(PROJECT_NAME_MAX_LEN - 5)}`;
+		expect(validateProjectHeader(longest)).toBe(longest);
+		expect(validateProjectHeader("acme/Shell: Model-ABC123")).toBe(
+			"acme/Shell: Model-ABC123",
+		);
+	});
+
+	it("refuses rather than truncates an over-long value", () => {
+		expect(
+			validateProjectHeader("x".repeat(PROJECT_NAME_MAX_LEN + 1)),
+		).toBeNull();
+	});
+
+	it("refuses anything outside printable ASCII", () => {
+		// What Bun hands over for a UTF-8 "Über": the bytes read as Latin-1.
+		expect(validateProjectHeader("acme/\u00c3\u009cber-ABC123")).toBeNull();
+		expect(validateProjectHeader("acme/a\tb")).toBeNull();
+		expect(validateProjectHeader("acme/a\x7fb")).toBeNull();
+	});
+
+	it("refuses empty, missing and dot-leading values", () => {
+		expect(validateProjectHeader("")).toBeNull();
+		expect(validateProjectHeader(null)).toBeNull();
+		expect(validateProjectHeader(undefined)).toBeNull();
+		expect(validateProjectHeader(".hidden")).toBeNull();
 	});
 });
 

@@ -9,6 +9,7 @@ import { CodexProvider, OpenAICompatibleProvider } from "@clankermux/providers";
 import { mockFetch } from "@clankermux/test-support";
 import { chatGptCloudflareCookieJar } from "../../chatgpt-cloudflare-cookies";
 import { CORRELATION_TAG_HEADER } from "../../correlation-tag";
+import { PROJECT_HEADER } from "../../project-extraction";
 import { makeProxyRequest, validateProviderPath } from "../request-handler";
 
 describe("validateProviderPath", () => {
@@ -157,6 +158,9 @@ describe("makeProxyRequest — internal control header sweep", () => {
 		// prefix is the only thing keeping it off the wire — this sweep is what
 		// that naming choice buys, so it is asserted by name below.
 		headers.set(CORRELATION_TAG_HEADER, "run-42");
+		headers.set(PROJECT_HEADER, "acme/Web App-6JQQAW");
+		// Unprefixed, so only an explicit delete keeps it off the wire.
+		headers.set("x-project", "acme/Web App-6JQQAW");
 		headers.set("accept", "application/json");
 		return headers;
 	}
@@ -165,6 +169,8 @@ describe("makeProxyRequest — internal control header sweep", () => {
 		const surviving = [...sent.keys()].filter((k) => /^x-clankermux-/i.test(k));
 		expect(surviving).toEqual([]);
 		expect(sent.get(CORRELATION_TAG_HEADER)).toBeNull();
+		expect(sent.get(PROJECT_HEADER)).toBeNull();
+		expect(sent.get("x-project")).toBeNull();
 		// Ordinary headers must be untouched.
 		expect(sent.get("content-type")).toBe("application/json");
 		expect(sent.get("accept")).toBe("application/json");

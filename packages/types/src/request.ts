@@ -6,7 +6,7 @@ import { type CostSource, resolveCostSource } from "./request-cost";
  * the HTTP API and the dashboard (which surface it), so the vocabulary can
  * never drift between producer and consumers.
  *
- *  - `header`            — explicit `x-project` request header (tier 1)
+ *  - `header`            — explicit `x-clankermux-project` request header (tier 1)
  *  - `path_override`     — an operator-configured path-to-project mapping
  *  - `repo_root`         — the repository root named by the client's own
  *                          instruction files, validated against the working

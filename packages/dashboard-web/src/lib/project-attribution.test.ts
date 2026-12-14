@@ -41,7 +41,7 @@ describe("projectAttributionChip", () => {
 
 describe("projectAttributionLabel", () => {
 	it("labels every source, including the anchored tiers and 'none'", () => {
-		expect(projectAttributionLabel("header")).toBe("x-project header");
+		expect(projectAttributionLabel("header")).toBe("project header");
 		expect(projectAttributionLabel("wd_primary")).toBe(
 			"primary working directory",
 		);

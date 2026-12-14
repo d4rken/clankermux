@@ -7,8 +7,8 @@
 export const PROJECT_NAME_MAX_LEN = 64;
 
 /**
- * Marker cleanup for an already-SELECTED name (a single path segment or an
- * `x-project` header). Deliberately NOT applied to a whole captured path: `\s*`
+ * Marker cleanup for an already-SELECTED name (a single path segment).
+ * Deliberately NOT applied to a whole captured path: `\s*`
  * matches zero whitespace, so on a path it would read `/workspace/model/repo`
  * as `/workspace` plus a trailer. See the guard notes in project-extraction.ts.
  */

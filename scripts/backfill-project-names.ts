@@ -71,6 +71,12 @@ const JUNK_PROJECT_VALUES = [
 	"Harness",
 	"User's Current Configuration",
 ];
+/**
+ * A project the client named in its header is exactly what it sent, and the
+ * client may rename it in place afterwards. Re-deriving it from the stored
+ * payload, or running it through the prompt-capture cleanup, would undo both.
+ */
+const NOT_CLIENT_HEADER = "project_attribution_source IS NOT 'header'";
 const SAMPLE_LIMIT = 15;
 // Sentinel for NULL payload timestamps in keyset pagination: NULLs sort as
 // "oldest" (real timestamps are positive ms-epoch values).
@@ -132,6 +138,7 @@ interface PassACounters {
 	changed: number;
 	unchanged: number;
 	skippedNoBody: number;
+	skippedHeader: number;
 	failDecrypt: number;
 	failEnvelopeJson: number;
 	failBodyBase64: number;
@@ -173,7 +180,8 @@ interface PassBResult {
 function runPassB(db: Database, dryRun: boolean): PassBResult {
 	const distinct = db
 		.query<{ project: string }, []>(
-			"SELECT DISTINCT project FROM requests WHERE project IS NOT NULL",
+			`SELECT DISTINCT project FROM requests
+			 WHERE project IS NOT NULL AND ${NOT_CLIENT_HEADER}`,
 		)
 		.all();
 
@@ -189,11 +197,13 @@ function runPassB(db: Database, dryRun: boolean): PassBResult {
 	let rowsChanged = 0;
 
 	const countStmt = db.query<{ n: number }, [string]>(
-		"SELECT COUNT(*) AS n FROM requests WHERE project = ?",
+		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
 	);
 	const updateStmt = dryRun
 		? null
-		: db.query("UPDATE requests SET project = ? WHERE project = ?");
+		: db.query(
+				`UPDATE requests SET project = ? WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
+			);
 
 	if (dryRun) {
 		// Readonly connection: just count what would change.
@@ -261,6 +271,7 @@ async function runPassA(
 		changed: 0,
 		unchanged: 0,
 		skippedNoBody: 0,
+		skippedHeader: 0,
 		failDecrypt: 0,
 		failEnvelopeJson: 0,
 		failBodyBase64: 0,
@@ -337,6 +348,12 @@ async function runPassA(
 
 		for (const row of rows) {
 			counters.examined++;
+
+			// Excluded from every pass (see NOT_CLIENT_HEADER).
+			if (row.source === "header") {
+				counters.skippedHeader++;
+				continue;
+			}
 
 			// Encrypted history without a key is a hard abort — silently skipping
 			// would leave an unexplained partial repair.
@@ -522,6 +539,7 @@ function runPassC(
 		const nullStmt = db.query(
 			`UPDATE requests SET project = NULL
 			 WHERE project = ?
+			   AND ${NOT_CLIENT_HEADER}
 			   AND id NOT IN (SELECT id FROM backfill_pass_a)`,
 		);
 		const applyJunk = db.transaction(() => {
@@ -549,11 +567,12 @@ function runPassC(
 	// are payload-authoritative).
 	const junkSet = new Set<string>(JUNK_PROJECT_VALUES);
 	const countStmt = db.query<{ n: number }, [string]>(
-		"SELECT COUNT(*) AS n FROM requests WHERE project = ?",
+		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
 	);
 	const distinct = db
 		.query<{ project: string }, []>(
-			"SELECT DISTINCT project FROM requests WHERE project IS NOT NULL",
+			`SELECT DISTINCT project FROM requests
+			 WHERE project IS NOT NULL AND ${NOT_CLIENT_HEADER}`,
 		)
 		.all();
 
@@ -621,7 +640,8 @@ async function main(): Promise<void> {
 		const c = passA.counters;
 		console.log(
 			`  examined: ${c.examined}, ${options.dryRun ? "would change" : "changed"}: ${c.changed}, ` +
-				`unchanged: ${c.unchanged}, skipped (no stored body): ${c.skippedNoBody}`,
+				`unchanged: ${c.unchanged}, skipped (no stored body): ${c.skippedNoBody}, ` +
+				`skipped (client header): ${c.skippedHeader}`,
 		);
 		console.log(
 			`  failures — decrypt: ${c.failDecrypt}, envelope JSON: ${c.failEnvelopeJson}, ` +
