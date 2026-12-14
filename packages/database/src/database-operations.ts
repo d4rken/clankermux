@@ -34,6 +34,7 @@ import type {
 	ToolCallStat,
 	UnifiedClaimObservationRow,
 	UnifiedSummaryObservationRow,
+	UsageCeilings,
 	UsageSnapshotRow,
 	UsageSnapshotSample,
 	UsageSource,
@@ -1810,6 +1811,13 @@ OAuth tokens will need to be re-authenticated.
 		notes: string | null,
 	): Promise<void> {
 		await this.accounts.setNotes(accountId, notes);
+	}
+
+	async setAccountUsageCeilings(
+		accountId: string,
+		ceilings: UsageCeilings,
+	): Promise<void> {
+		await this.accounts.setUsageCeilings(accountId, ceilings);
 	}
 
 	async setAccountRenewal(

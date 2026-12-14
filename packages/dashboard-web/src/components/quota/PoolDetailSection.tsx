@@ -33,6 +33,9 @@ const REASON_LABELS: Record<ExcludedReason, string> = {
 	five_hour_exhausted: "5h quota exhausted",
 	seven_day_exhausted: "7d quota exhausted",
 	daily_exhausted: "Daily quota exhausted",
+	five_hour_ceiling: "Held at 5h usage ceiling",
+	seven_day_ceiling: "Held at weekly usage ceiling",
+	ceiling_usage_unknown: "Held at usage ceiling, usage unknown",
 	no_usage_data: "No usage data yet",
 };
 
@@ -42,8 +45,11 @@ const REASON_ORDER: ExcludedReason[] = [
 	"token_expired",
 	"usage_rate_limited",
 	"five_hour_exhausted",
+	"five_hour_ceiling",
 	"daily_exhausted",
 	"seven_day_exhausted",
+	"seven_day_ceiling",
+	"ceiling_usage_unknown",
 	"no_usage_data",
 ];
 

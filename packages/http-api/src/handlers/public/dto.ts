@@ -169,6 +169,8 @@ export type PublicAvailabilityReason =
 	// Refinements of a non-paused state.
 	| "queueing"
 	| "payment_required"
+	/** `blocked` by the usage ceiling the account's owner set. */
+	| "usage_ceiling"
 	| "other";
 
 const KNOWN_PAUSE_REASONS = new Set([
@@ -207,6 +209,67 @@ export function toPublicAvailabilityReason(
 		default:
 			return null;
 	}
+}
+
+/** An account's availability, before its instant is serialized. */
+export interface PublicAvailability {
+	state: PublicAvailabilityState;
+	reason: PublicAvailabilityReason | null;
+	/** See {@link PublicAvailabilityDto.availableAt}. */
+	availableAtMs: number | null;
+}
+
+/**
+ * The provider's presentation, the proxy's cooldown and an account-wide usage
+ * ceiling, read together. The cause keeps its own state; the ceiling only
+ * blocks an account the cause leaves available, as `blocked` with the
+ * `usage_ceiling` reason. Every hold must lift before the account is back, so
+ * the instant is the latest lift, and null when any hold is undated.
+ *
+ * The snapshot's instant is never published beside a state the cause leaves
+ * available: a NON-limiting cause still carries the stored window reset (a
+ * soft provider status is presented beside it), and that reset binds nothing.
+ * Emitting it is what made a healthy account render as "available at 03:00
+ * tomorrow". The test is the STATE, not the cause, because this is the one
+ * place the public availability vocabulary is decided.
+ *
+ * E.g. a soft status (reset tomorrow) under a hold lifting in an hour reads
+ * `blocked`, available in an hour; `rate_limited` for ten minutes under the
+ * same hold stays `rate_limited`, available in an hour.
+ */
+export function resolvePublicAvailability(
+	account: Pick<
+		PublicAccountSnapshot,
+		"cause" | "paused" | "pauseReason" | "availableAtMs" | "usageCeilingHold"
+	>,
+): PublicAvailability {
+	const state = toPublicAvailabilityState(account.cause, account.paused);
+	const reason = toPublicAvailabilityReason(
+		account.cause,
+		account.paused,
+		account.pauseReason,
+	);
+	const hold = account.usageCeilingHold;
+	if (state === "paused") return { state, reason, availableAtMs: null };
+	if (state === "available") {
+		return hold
+			? {
+					state: "blocked",
+					reason: "usage_ceiling",
+					availableAtMs: hold.recoveryAtMs,
+				}
+			: { state, reason, availableAtMs: null };
+	}
+	const lifts = hold
+		? [account.availableAtMs, hold.recoveryAtMs]
+		: [account.availableAtMs];
+	return {
+		state,
+		reason,
+		availableAtMs: lifts.some((lift) => lift === null)
+			? null
+			: Math.max(...(lifts as number[])),
+	};
 }
 
 /**
@@ -328,6 +391,11 @@ export interface PublicWindowForecastDto {
 		| null;
 	exhaustsAt: string | null;
 	reassessAt: string | null;
+	/**
+	 * The utilization this window counts as spent at, on every outcome: the
+	 * usage ceiling the account's owner set, or 100 without one.
+	 */
+	targetPct: number;
 }
 export function toPublicWindowForecastDto(
 	window: PublicWindowSnapshot,
@@ -340,6 +408,7 @@ export function toPublicWindowForecastDto(
 		reason: "missing_evidence",
 		exhaustsAt: null,
 		reassessAt: null,
+		targetPct: window.targetPct,
 	};
 	if (window.resetsAtMs !== null && window.resetsAtMs <= now)
 		return { ...empty, reason: "reset_elapsed" };
@@ -362,7 +431,7 @@ export function toPublicWindowForecastDto(
 	const before = f.exhaustsAtMs !== null && f.exhaustsAtMs < window.resetsAtMs;
 	return {
 		outcome:
-			(window.utilizationPct ?? 0) >= 100
+			(window.utilizationPct ?? 0) >= window.targetPct
 				? "exhausted"
 				: before
 					? "exhausts_before_reset"
@@ -371,6 +440,7 @@ export function toPublicWindowForecastDto(
 		reason: null,
 		exhaustsAt: before ? instant(f.exhaustsAtMs) : null,
 		reassessAt: null,
+		targetPct: window.targetPct,
 	};
 }
 export interface PublicWindowDto {
@@ -396,6 +466,7 @@ function toPublicWindowDto(
 				reason: "other",
 				exhaustsAt: null,
 				reassessAt: null,
+				targetPct: window.targetPct,
 			}
 		: toPublicWindowForecastDto(window, now);
 	if (stale && !paused) {
@@ -458,9 +529,7 @@ export function toPublicAccountDto(
 	account: PublicAccountSnapshot,
 	now: number = Date.now(),
 ): PublicAccountDto {
-	// Computed ONCE and used for both fields below: the state decides whether an
-	// instant is emitted at all, so deriving it twice would let the two disagree.
-	const state = toPublicAvailabilityState(account.cause, account.paused);
+	const availability = resolvePublicAvailability(account);
 	return {
 		id: identifier(account.id),
 		name: truncateUtf8(account.name),
@@ -470,25 +539,9 @@ export function toPublicAccountDto(
 		// correlation would stop being lossless.
 		provider: identifier(account.provider),
 		availability: {
-			state,
-			reason: toPublicAvailabilityReason(
-				account.cause,
-				account.paused,
-				account.pauseReason,
-			),
-			// Only where something is actually holding the account. The snapshot's
-			// instant is the resolved rate-limit reset, which a NON-limiting cause
-			// still carries — a soft provider status is published beside the stored
-			// window reset — and that reset is a quota fact about a window binding
-			// nothing. Emitting it beside `available` is what made a healthy account
-			// render as "available at 03:00 tomorrow".
-			//
-			// The test is the STATE, not the cause: this is the one place the public
-			// availability vocabulary is decided, and a second cause-to-state rule
-			// upstream would be free to disagree with it (it does not, for instance,
-			// read `queueing_soft` as available).
-			availableAt:
-				state === "available" ? null : instant(account.availableAtMs),
+			state: availability.state,
+			reason: availability.reason,
+			availableAt: instant(availability.availableAtMs),
 		},
 		credential: {
 			state: toPublicCredentialState(account.credentialState),
@@ -580,6 +633,7 @@ export type PublicStopCauseDto =
 	| "pinned_target_unavailable"
 	| "provider_overloaded"
 	| "usage_throttled"
+	| "usage_ceiling"
 	| "context_window_exceeded"
 	| "upstream_error"
 	| "other";
@@ -614,6 +668,8 @@ export function toPublicStopCause(cause: string): PublicStopCauseDto {
 			return "provider_overloaded";
 		case "usage_throttled":
 			return "usage_throttled";
+		case "usage_ceiling":
+			return "usage_ceiling";
 		case "context_window_exceeded":
 			return "context_window_exceeded";
 		case "upstream_error":

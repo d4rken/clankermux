@@ -117,7 +117,21 @@ isAccountAvailable = !paused && (!rate_limited_until || rate_limited_until < now
 
 That is the whole routing contract. Independently, an account can still be
 excluded per-request by: the family-weekly gate, the 529 provider-overload
-breaker, context-window fit, and API-key account/class pinning.
+breaker, context-window fit, API-key account/class pinning, and its usage
+ceiling. The ceiling is the one exclusion checked twice: as the first gate,
+and again by `sendAuthorizedRequest` on every send (repairs, resends and
+bridged turns included), so a path that picks an account outside the gate
+chain (a hold, a pin, a last-resort loop) must ask `isUsageCeilingBlocked`
+itself rather than rely on the send to refuse it after it has waited.
+
+Automatic spends stop at the ceiling too, and a refusal by it is never a
+failure: the auto-refresh prime treats the ceiling 429
+(`isUsageCeilingResponse`) as neutral, the keepalive defers its slot without
+counting toward eviction, and the Codex scheduled ping is skipped. An account
+with any ceiling set never auto-applies a banked reset or reset credit, and a
+ceiling-held account is no alternative in either applier's pool check.
+Operator actions (manual claims, a `manual-refresh` spend) and free usage
+reads are not held.
 
 ## Background loops
 

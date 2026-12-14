@@ -11,6 +11,7 @@ import {
 	sessionCacheStore,
 } from "./session-cache-store";
 import { sessionPromotionTracker } from "./session-promotion";
+import { isUsageCeilingResponse } from "./usage-ceiling";
 
 const log = new Logger("CacheKeepaliveScheduler");
 
@@ -365,6 +366,19 @@ export class CacheKeepaliveScheduler {
 		);
 
 		const text = await response.text().catch(() => "");
+
+		if (isUsageCeilingResponse(response)) {
+			log.debug(
+				`Cache warming keepalive for ${slot.accountId}:${slot.sessionKey} deferred: the account is held at its usage ceiling`,
+			);
+			sessionCacheStore.deferKeepalive(
+				slot.accountId,
+				slot.sessionKey,
+				Date.now(),
+				dispatchedActivityTs,
+			);
+			return;
+		}
 
 		if (!response.ok) {
 			// A 429/5xx is neither a consumed keepalive nor a proven cache miss —

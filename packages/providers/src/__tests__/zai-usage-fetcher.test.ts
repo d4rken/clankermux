@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { evaluateUsageCeilings } from "@clankermux/core";
 import { Logger } from "@clankermux/logger";
 import { mockFetch } from "@clankermux/test-support";
 import type { ZaiUsageData } from "@clankermux/types";
+import { buildUsageCeilingEvidence } from "../usage-ceiling-evidence";
 import {
 	getRepresentativeUtilizationForProvider,
 	usageCache,
 } from "../usage-fetcher";
+import { buildUsageView } from "../usage-header-view";
 import {
 	fetchZaiUsage,
 	getRepresentativeZaiUtilization,
@@ -208,6 +211,80 @@ describe("Zai renamed quota types", () => {
 		]);
 		expect(data?.time_limit?.percentage).toBe(100);
 		expect(getRepresentativeZaiUtilization(data)).toBe(90);
+	});
+});
+
+describe("Zai percentage", () => {
+	const { percentage: _omitted, ...row } = short;
+	const percentageOf = async (fields: Record<string, unknown>) =>
+		(await parseLimits([{ ...row, ...fields }]))?.tokens_limit?.percentage;
+
+	it("takes the reported percentage over the totals", async () => {
+		expect(
+			await percentageOf({ percentage: 1, usage: 2000, remaining: 1999 }),
+		).toBe(1);
+	});
+
+	it("derives it from a positive total and the remaining count", async () => {
+		expect(await percentageOf({ usage: 2000, remaining: 1500 })).toBe(25);
+		expect(await percentageOf({ usage: 2000, remaining: 0 })).toBe(100);
+	});
+
+	it("reaches an integer ceiling exactly when the operands do", async () => {
+		const now = 1_800_000_000_000;
+		const cases = [
+			{ remaining: 71, pct: 29, ceiling: 29, eligible: false },
+			{ remaining: 43, pct: 57, ceiling: 57, eligible: false },
+			{ remaining: 42, pct: 58, ceiling: 58, eligible: false },
+			{ remaining: 1430, usage: 2000, pct: 28.5, ceiling: 29, eligible: true },
+		];
+		for (const { remaining, usage = 100, pct, ceiling, eligible } of cases) {
+			const data = await parseLimits([
+				{ ...row, usage, remaining, nextResetTime: now + 3_600_000 },
+			]);
+			if (!data) throw new Error("no reading");
+			const evidence = buildUsageCeilingEvidence({
+				provider: "zai",
+				view: buildUsageView(
+					{ data, writtenAtMs: now, observedAtMs: now },
+					null,
+					now,
+				),
+				now,
+				freshForMs: 60_000,
+			});
+			expect(
+				evaluateUsageCeilings(
+					evidence,
+					{ fiveHourPct: ceiling, weeklyPct: null },
+					now,
+				).eligible,
+			).toBe(eligible);
+			expect(data.tokens_limit?.percentage).toBe(pct);
+		}
+	});
+
+	it("is null, never 0, without independently observed operands", async () => {
+		for (const fields of [
+			{},
+			{ percentage: null },
+			{ percentage: Number.NaN },
+			{ usage: 2000 },
+			{ usage: 2000, currentValue: 0 },
+			{ remaining: 10 },
+			{ usage: 0, remaining: 0 },
+			{ usage: 100, remaining: 150 },
+			{ usage: 100, remaining: -1 },
+		]) {
+			expect(await percentageOf(fields)).toBeNull();
+		}
+	});
+
+	it("leaves an unknown window out of the representative utilization", async () => {
+		const data = await parseLimits([row, { ...weekly, percentage: 30 }]);
+		expect(data?.tokens_limit?.percentage).toBeNull();
+		expect(getRepresentativeZaiUtilization(data)).toBe(30);
+		expect(getRepresentativeZaiWindow(data)).toBe("seven_day");
 	});
 });
 

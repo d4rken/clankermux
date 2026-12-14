@@ -10,6 +10,7 @@ import {
 	type Account,
 	type AnthropicUsageData,
 	PROVIDER_NAMES,
+	type UsageCeilings,
 } from "@clankermux/types";
 
 const RETRY_AFTER_SECONDS = 60;
@@ -139,9 +140,12 @@ function collectWindows(
 
 	if ("tokens_limit" in data || "time_limit" in data) {
 		const zai = data as {
-			tokens_limit?: { percentage?: number; resetAt?: number | null } | null;
+			tokens_limit?: {
+				percentage?: number | null;
+				resetAt?: number | null;
+			} | null;
 			tokens_limit_weekly?: {
-				percentage?: number;
+				percentage?: number | null;
 				resetAt?: number | null;
 			} | null;
 		};
@@ -230,7 +234,9 @@ function isWindowThrottlingEnabled(
  *
  * `budgetEndMs` is when the account's quota is lost before its windows reset
  * (`nonRenewingSubscriptionEnd`); weekly-paced windows pace to it instead of
- * their reset.
+ * their reset. `ceilings` are the account's usage ceilings: weekly-paced
+ * windows pace to the weekly one and every other window to the 5h one, instead
+ * of 100%.
  */
 export function getUsageThrottleStatus(
 	data: AnyUsageData | null,
@@ -238,6 +244,7 @@ export function getUsageThrottleStatus(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
+	ceilings: UsageCeilings | null = null,
 ): UsageThrottleStatus {
 	const windows = collectWindows(data, now, provider);
 	let throttleUntil: number | null = null;
@@ -252,6 +259,9 @@ export function getUsageThrottleStatus(
 			now,
 			window.durationMs,
 			budgetEndMs,
+			isWeeklyPacedWindow(window.window)
+				? (ceilings?.weeklyPct ?? null)
+				: (ceilings?.fiveHourPct ?? null),
 		);
 		if (resumeAt === null) continue;
 		throttledWindows.push(window.window);
@@ -269,9 +279,16 @@ export function getUsageThrottleUntil(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
+	ceilings: UsageCeilings | null = null,
 ): number | null {
-	return getUsageThrottleStatus(data, settings, now, provider, budgetEndMs)
-		.throttleUntil;
+	return getUsageThrottleStatus(
+		data,
+		settings,
+		now,
+		provider,
+		budgetEndMs,
+		ceilings,
+	).throttleUntil;
 }
 
 export function createUsageThrottledResponse(accounts: Account[]): Response {

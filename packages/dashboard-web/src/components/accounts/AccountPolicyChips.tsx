@@ -1,5 +1,6 @@
 import type { AccountResponse } from "@clankermux/types";
 import {
+	ArrowUpToLine,
 	Banknote,
 	CornerUpLeft,
 	CreditCard,
@@ -34,6 +35,7 @@ const POLICY_ICONS: Record<AccountPolicyKey, LucideIcon> = {
 	fastMode: FastForward,
 	peakHoursPause: Sunrise,
 	planBilling: CreditCard,
+	usageCeiling: ArrowUpToLine,
 };
 
 const ON_CLASSES = "bg-secondary text-secondary-foreground";
@@ -71,7 +73,7 @@ export function AccountPolicyChips({ account }: { account: AccountResponse }) {
 						title={`On — ${policy.description}`}
 					>
 						<Icon className="h-3.5 w-3.5" aria-hidden="true" />
-						{policy.label}
+						{policy.valueLabel ?? policy.label}
 					</StatusChip>
 				);
 			})}

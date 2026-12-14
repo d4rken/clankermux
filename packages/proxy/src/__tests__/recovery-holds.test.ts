@@ -22,12 +22,20 @@ import {
  * registry.
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { logBus } from "@clankermux/logger";
 import { usageCache } from "@clankermux/providers";
 import { makeAccount as canonicalAccount } from "@clankermux/test-support";
 import type { Account, RequestMeta } from "@clankermux/types";
-import { createAdmissionGates } from "../admission-gates";
+import { type AdmissionGates, createAdmissionGates } from "../admission-gates";
 import { cacheBodyStore } from "../cache-body-store";
 import type { ProxyContext, RequestBodyContext } from "../handlers";
 import {
@@ -193,6 +201,7 @@ interface Harness {
 	controller: AbortController;
 	/** Accounts handed to the injected probe gate, in order. */
 	gated: string[];
+	gates: AdmissionGates;
 }
 
 function makeHolds(
@@ -200,6 +209,7 @@ function makeHolds(
 	gateStub: GateStub,
 	metaOverrides: Partial<RequestMeta> = {},
 	holdClock?: HoldClock,
+	burstTiming: RecoveryHoldsDeps["burstHoldTimingOverride"] = HOLD_TIMING_OVERRIDE,
 ): Harness {
 	const controller = new AbortController();
 	const requestMeta = makeMeta(metaOverrides);
@@ -243,16 +253,23 @@ function makeHolds(
 		effectiveRequestModel: MODEL,
 		gates,
 		bumpIdleTimeout: () => {},
-		burstHoldTimingOverride: HOLD_TIMING_OVERRIDE,
+		burstHoldTimingOverride: burstTiming,
 		...(holdClock ? { nonCodexHoldTimingOverride: holdClock } : {}),
 		logFinalOrderOnce: () => {},
 		attemptThroughProbeGate: async (account) => {
 			gated.push(account.id);
 			return gateStub(account);
 		},
+		noteAttemptOutcome: () => {},
 	};
 
-	return { holds: createRecoveryHolds(deps), requestMeta, controller, gated };
+	return {
+		holds: createRecoveryHolds(deps),
+		requestMeta,
+		controller,
+		gated,
+		gates,
+	};
 }
 
 /** Every upstream attempt fails over (null) — the "still throttled" shape. */
@@ -492,6 +509,7 @@ describe("createRecoveryHolds", () => {
 			holds.noteOverloadSuppression(account, {
 				kind: "overload_suppressed",
 				until,
+				dispatched: false,
 			});
 			expect(holds.overloadSuppressedAttempts).toHaveLength(1);
 			expect(holds.overloadSuppressedAttempts[0]).toEqual({ account, until });
@@ -727,6 +745,152 @@ describe("createRecoveryHolds", () => {
 	});
 });
 
+describe("usage ceilings inside the holds", () => {
+	beforeEach(() => {
+		resetSingletons();
+	});
+	afterEach(() => {
+		resetSingletons();
+	});
+
+	const HOUR = 3_600_000;
+	function seedFiveHour(id: string, utilization: number): void {
+		usageCache.set(id, {
+			five_hour: {
+				utilization,
+				resets_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+			},
+			seven_day: {
+				utilization: 10,
+				resets_at: new Date(Date.now() + 90 * HOUR).toISOString(),
+			},
+		} as never);
+	}
+
+	it("a burst hold the ceiling ends during its wait records it, sends nothing and leaves no burst give-up", async () => {
+		const held = makeAccount({
+			id: uniqueId("held"),
+			name: "Cache",
+			rate_limited_until: Date.now() + 40,
+		});
+		seedFiveHour(held.id, 70);
+		// A real clock: the hold sleeps out the 40 ms cooldown, and the owner's
+		// ceiling lands while it does.
+		const { holds, gated, gates, requestMeta } = makeHolds(
+			[held],
+			alwaysThrottled,
+			{},
+			undefined,
+			{ now: Date.now, jitterMs: 0, maxHoldMs: 2_000 },
+		);
+		const discard = spyOn(cacheBodyStore, "discardStaged");
+		const timer = setTimeout(() => {
+			held.usage_ceiling_5h_pct = 60;
+		}, 10);
+		try {
+			const outcome = await holds.runBurstHold(held, "fresh_headroom");
+
+			expect(outcome).toEqual({ kind: "gave-up" });
+			expect(gated).toEqual([]);
+			expect(
+				gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+			).toEqual([held.id]);
+			// Nothing was sent, so no burst 429 stands for this request.
+			expect(holds.burstHoldDeclined).toBe(false);
+			expect(holds.burstHeldAccountForGiveUp).toBeNull();
+			// The ceiling stop is left for the request's terminal.
+			expect(holds.burstHoldEndedAtUsageCeiling).toBe(true);
+			// The double-attempt guard and the staged-body cleanup still run.
+			expect(holds.burstAttemptedAccountId).toBe(held.id);
+			expect(discard).toHaveBeenCalledWith(requestMeta.id);
+		} finally {
+			clearTimeout(timer);
+			discard.mockRestore();
+			usageCache.delete(held.id);
+		}
+	});
+
+	it("a burst hold on an account already held records it and attempts nothing", async () => {
+		const held = makeAccount({
+			id: uniqueId("held"),
+			name: "Cache",
+			usage_ceiling_5h_pct: 60,
+		});
+		seedFiveHour(held.id, 70);
+		const { holds, gated, gates } = makeHolds([held], alwaysThrottled);
+		try {
+			expect(await holds.runBurstHold(held, "fresh_headroom")).toEqual({
+				kind: "gave-up",
+			});
+			expect(gated).toEqual([]);
+			expect(
+				gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+			).toEqual([held.id]);
+			expect(holds.burstHoldDeclined).toBe(false);
+			expect(holds.burstAttemptedAccountId).toBeNull();
+		} finally {
+			usageCache.delete(held.id);
+		}
+	});
+
+	it("the non-Codex hold neither waits on nor re-attempts an account that reached its ceiling while it waited", async () => {
+		const clock = fakeHoldClock();
+		const account = makeAccount({
+			id: uniqueId("cooling"),
+			name: "Cooling",
+			rate_limited_until: clock.now() + 5_000,
+		});
+		seedFiveHour(account.id, 70);
+		const sleep = clock.sleep;
+		const reachesCeiling: HoldClock = {
+			...clock,
+			sleep: async (ms, signal) => {
+				account.usage_ceiling_5h_pct = 60;
+				return sleep(ms, signal);
+			},
+		};
+		const { holds, gated, gates } = makeHolds(
+			[account],
+			alwaysThrottled,
+			{},
+			reachesCeiling,
+		);
+		try {
+			expect(
+				await holds.holdForNonCodexRecovery(30_000, "Test hold"),
+			).toBeNull();
+			expect(gated).toEqual([]);
+			// The wake's re-selection held it back through the gate.
+			expect(
+				gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+			).toEqual([account.id]);
+		} finally {
+			usageCache.delete(account.id);
+		}
+	});
+
+	it("the overload hold's re-selection holds back an account at its ceiling", async () => {
+		const account = makeAccount({
+			id: uniqueId("recovered"),
+			name: "Recovered",
+			usage_ceiling_5h_pct: 60,
+		});
+		seedFiveHour(account.id, 70);
+		const { holds, gated, gates } = makeHolds([account], alwaysThrottled);
+		try {
+			expect(
+				await holds.holdForOverloadRecovery([{ account, until: Date.now() }]),
+			).toBeNull();
+			expect(gated).toEqual([]);
+			expect(
+				gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+			).toEqual([account.id]);
+		} finally {
+			usageCache.delete(account.id);
+		}
+	});
+});
+
 describe("isOrdinaryAttemptFailure", () => {
 	// The two exclusions carry the whole meaning. A hold exists to wait out an
 	// overload; classifying a 529 as an ordinary failure makes it refuse to
@@ -737,7 +901,11 @@ describe("isOrdinaryAttemptFailure", () => {
 			isOrdinaryAttemptFailure({ kind: "overload_529", cooldownUntil: 1 }),
 		).toBe(false);
 		expect(
-			isOrdinaryAttemptFailure({ kind: "overload_suppressed", until: null }),
+			isOrdinaryAttemptFailure({
+				kind: "overload_suppressed",
+				until: null,
+				dispatched: false,
+			}),
 		).toBe(false);
 	});
 
@@ -874,7 +1042,11 @@ describe("isAccountWideFailure", () => {
 			isAccountWideFailure({ kind: "overload_529", cooldownUntil: 1 }),
 		).toBe(false);
 		expect(
-			isAccountWideFailure({ kind: "overload_suppressed", until: null }),
+			isAccountWideFailure({
+				kind: "overload_suppressed",
+				until: null,
+				dispatched: false,
+			}),
 		).toBe(false);
 	});
 
@@ -905,4 +1077,36 @@ it("does not use organization cooldowns as a transient recovery signal", async (
 		}),
 	).toBeNull();
 	expect(gated).toEqual([]);
+});
+
+describe("a usage-ceiling refusal in the failure predicates", () => {
+	const refusal = (
+		dispatched: boolean,
+		priorFailure: Parameters<typeof isOrdinaryAttemptFailure>[0] | null,
+	) =>
+		({
+			kind: "usage_ceiling",
+			blockers: [],
+			recoveryAtMs: null,
+			ceilings: { fiveHourPct: 60, weeklyPct: null },
+			dispatched,
+			priorFailure,
+		}) as Parameters<typeof isOrdinaryAttemptFailure>[0];
+
+	it("is no failure when nothing was sent", () => {
+		expect(isOrdinaryAttemptFailure(refusal(false, null))).toBe(false);
+		expect(isAccountWideFailure(refusal(false, null))).toBe(false);
+	});
+
+	it("stands for the failure the attempt already received", () => {
+		expect(isOrdinaryAttemptFailure(refusal(true, { kind: "auth" }))).toBe(
+			true,
+		);
+		expect(isAccountWideFailure(refusal(true, { kind: "auth" }))).toBe(true);
+	});
+
+	it("is an ordinary, narrower-than-account failure when the earlier failure is unknown", () => {
+		expect(isOrdinaryAttemptFailure(refusal(true, null))).toBe(true);
+		expect(isAccountWideFailure(refusal(true, null))).toBe(false);
+	});
 });

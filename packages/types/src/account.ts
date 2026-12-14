@@ -170,6 +170,68 @@ export function isQuotaDerivedRateLimitReason(
 	);
 }
 
+/**
+ * An operator-set cap on an account's observed utilization, per window. The
+ * proxy stops starting new work on the account once a window reaches its
+ * ceiling. Null means no ceiling on that window; a set value is an integer in
+ * {@link USAGE_CEILING_MIN_PCT}..{@link USAGE_CEILING_MAX_PCT}.
+ *
+ * The weekly ceiling caps every weekly window: the account-wide one, the
+ * OAuth-apps one and each per-family scoped one.
+ */
+export interface UsageCeilings {
+	fiveHourPct: number | null;
+	weeklyPct: number | null;
+}
+
+/** An account's ceilings, as {@link UsageCeilings}. */
+export function usageCeilingsOf(account: {
+	usage_ceiling_5h_pct?: number | null;
+	usage_ceiling_weekly_pct?: number | null;
+}): UsageCeilings {
+	// A partial account object without the columns has no ceiling.
+	return {
+		fiveHourPct: account.usage_ceiling_5h_pct ?? null,
+		weeklyPct: account.usage_ceiling_weekly_pct ?? null,
+	};
+}
+
+export const USAGE_CEILING_MIN_PCT = 1;
+export const USAGE_CEILING_MAX_PCT = 99;
+
+/**
+ * A window that holds an account at its usage ceiling: at or over it, or
+ * ceilinged with no usable reading (`usage_unknown`).
+ */
+export interface UsageCeilingHold {
+	axis: "five_hour" | "weekly" | "weekly_oauth_apps" | "weekly_scoped";
+	/** The model family of a `weekly_scoped` window; null otherwise. */
+	family: string | null;
+	reason: "at_ceiling" | "usage_unknown";
+	ceilingPct: number | null;
+	/** The reading that reached the ceiling; null for `usage_unknown`. */
+	utilizationPct: number | null;
+	/** Timestamp (ms) the window resets; null when undated. */
+	resetAt: number | null;
+}
+
+/**
+ * Which ceilings this account's usage evidence can enforce. A false axis on a
+ * tracked account is a window the account verifiably lacks (Codex or Ultra
+ * 5h); an untracked account has every axis false.
+ */
+export interface UsageCeilingCapabilities {
+	fiveHour: boolean;
+	weekly: boolean;
+	/**
+	 * Whether anything reads this account's usage. False without an OAuth
+	 * sign-in or key, on an endpoint with no usage read, and on providers
+	 * without one; signing in again or moving back to a tracked endpoint can
+	 * make it true.
+	 */
+	usageTracked: boolean;
+}
+
 // Usage data types for Anthropic accounts
 export interface UsageWindowData {
 	utilization: number | null;
@@ -205,7 +267,8 @@ export interface AnthropicUsageData {
 export interface ZaiUsageWindow {
 	used: number;
 	remaining: number;
-	percentage: number; // 0-100 from API
+	/** 0-100, as the API reports it or derived from its totals; null when unknown. */
+	percentage: number | null;
 	resetAt: number | null; // Unix timestamp in milliseconds
 	type: string;
 }
@@ -419,6 +482,8 @@ export interface AccountRow {
 	billing_type?: string | null; // Per-account billing override
 	pause_reason?: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage, 'oauth_invalid_grant'=OAuth refresh token rejected (needs reauth)
 	notes?: string | null; // Free-text per-account operator notes
+	usage_ceiling_5h_pct?: number | null;
+	usage_ceiling_weekly_pct?: number | null;
 	refresh_token_issued_at?: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	refresh_token_expires_at?: number | null; // When the current refresh token stops being accepted; null=provider reports no deadline (unknown, not distant)
 	renewal_anchor?: string | null; // Original subscription renewal anchor date (YYYY-MM-DD); null=renewal tracking off
@@ -482,6 +547,8 @@ export interface Account {
 	billing_type: string | null;
 	pause_reason: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage, 'oauth_invalid_grant'=OAuth refresh token rejected (needs reauth)
 	notes: string | null; // Free-text per-account operator notes
+	usage_ceiling_5h_pct: number | null; // See UsageCeilings; null = no ceiling
+	usage_ceiling_weekly_pct: number | null; // See UsageCeilings; null = no ceiling
 	refresh_token_issued_at: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	refresh_token_expires_at: number | null; // When the current refresh token stops being accepted; null=provider reports no deadline (unknown, not distant)
 	renewal_anchor: string | null; // Original subscription renewal anchor date (YYYY-MM-DD); null=renewal tracking off
@@ -697,6 +764,15 @@ export interface AccountResponse {
 	hasRefreshToken: boolean; // Indicates if the account has a refresh token (OAuth account)
 	billingType?: string | null;
 	notes: string | null; // Free-text per-account operator notes
+	usageCeilings?: UsageCeilings;
+	/** Which of {@link usageCeilings} can be set. Omitted where not computed. */
+	usageCeilingCapabilities?: UsageCeilingCapabilities;
+	/**
+	 * What holds the account at its ceilings now, as routing judges it. A
+	 * scoped hold names its family and refuses only that family's requests.
+	 * Empty when nothing holds it; omitted where not computed.
+	 */
+	usageCeilingHolds?: UsageCeilingHold[];
 	renewalAnchor?: string | null;
 	/**
 	 * How `renewalAnchor` got its value:
@@ -1189,6 +1265,13 @@ export interface AccountDeleteRequest {
 function toNum(v: unknown): number {
 	return Number(v) || 0;
 }
+/** NULL stays null and a stored 0 stays 0, unlike {@link toNumOrNull}. */
+function toPercentOrNull(v: unknown): number | null {
+	if (v == null) return null;
+	const n = Number(v);
+	return Number.isFinite(n) ? n : null;
+}
+
 function toNumOrNull(v: unknown): number | null {
 	const n = Number(v);
 	return Number.isFinite(n) && n !== 0 ? n : v != null && v !== 0 ? n : null;
@@ -1259,6 +1342,8 @@ export function toAccount(row: AccountRow): Account {
 		billing_type: row.billing_type || null,
 		pause_reason: row.pause_reason || null,
 		notes: row.notes || null,
+		usage_ceiling_5h_pct: toPercentOrNull(row.usage_ceiling_5h_pct),
+		usage_ceiling_weekly_pct: toPercentOrNull(row.usage_ceiling_weekly_pct),
 		refresh_token_issued_at: toNumOrNull(row.refresh_token_issued_at),
 		refresh_token_expires_at: toNumOrNull(row.refresh_token_expires_at),
 		renewal_anchor: row.renewal_anchor || null,
@@ -1371,6 +1456,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		hasRefreshToken: !!account.refresh_token, // OAuth accounts have refresh tokens
 		billingType: account.billing_type,
 		notes: account.notes,
+		usageCeilings: usageCeilingsOf(account),
 		renewalAnchor: account.renewal_anchor,
 		renewalAnchorSource:
 			(account.renewal_anchor_source as

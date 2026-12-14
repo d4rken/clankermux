@@ -107,6 +107,47 @@ export function getRoutingAffinity(meta: RequestMeta): {
 	return { key: null, scope: null };
 }
 
+/**
+ * An account the request may use that its latest selection left out, and why.
+ * `cooldown` waits on a clock; `paused` and `disabled` wait on an operator.
+ */
+export interface SelectionDrop {
+	account: Account;
+	reason: "cooldown" | "paused" | "disabled";
+}
+
+const selectionDrops = new WeakMap<RequestMeta, readonly SelectionDrop[]>();
+
+/**
+ * What the request's latest selection dropped from the accounts its route
+ * authorizes (pin, destination permissions, stage), read right after that
+ * selection: an alias stage replaces the previous stage's record.
+ */
+export function selectionDropsFor(meta: RequestMeta): readonly SelectionDrop[] {
+	return selectionDrops.get(meta) ?? [];
+}
+
+function noteSelectionDrops(
+	meta: RequestMeta,
+	authorized: readonly Account[],
+	selected: readonly Account[],
+): void {
+	const kept = new Set(selected.map((a) => a.id));
+	selectionDrops.set(
+		meta,
+		authorized
+			.filter((a) => !kept.has(a.id))
+			.map((account) => ({
+				account,
+				reason: account.disabled
+					? "disabled"
+					: account.paused
+						? "paused"
+						: "cooldown",
+			})),
+	);
+}
+
 /** Eligible account/target pairs are resolved before strategy side effects. */
 export async function getOrderedAccounts(
 	meta: RequestMeta,
@@ -125,6 +166,7 @@ export async function getOrderedAccounts(
 	const ordered = selected.filter(
 		(a) => allowed.has(a.id) && getResolvedRoute(meta).target(a) !== null,
 	);
+	noteSelectionDrops(meta, accounts, ordered);
 	const inner = getSdkBridgeInnerMetaContext(meta);
 	return inner
 		? preferPlannedAccount(ordered, meta, ctx, inner.plan.preferredAccountId)
@@ -188,6 +230,9 @@ export async function selectAccountsForRequest(
 		throw new RoutingPolicyError(
 			"The requested destination no longer permits this request",
 		);
+	// The destination is the request's whole scope; the rest of the pool is
+	// no alternative to it.
+	noteSelectionDrops(meta, [account], []);
 	const bypass =
 		route.maintenance?.purpose === "auto_refresh" &&
 		meta.headers?.get("x-clankermux-bypass-session") === "true";
@@ -205,6 +250,7 @@ export async function selectAccountsForRequest(
 		};
 		return [];
 	}
+	noteSelectionDrops(meta, [account], [account]);
 	const affinity = getRoutingAffinity(meta);
 	meta.routing = {
 		strategy: "forced",

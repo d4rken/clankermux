@@ -74,6 +74,8 @@ export function ensureSchema(db: Database): void {
 			renewal_price_source TEXT,
 			renewal_auto_start_date TEXT,
 			notes TEXT,
+			usage_ceiling_5h_pct INTEGER,
+			usage_ceiling_weekly_pct INTEGER,
 			identity_external_id TEXT,
 			identity_email TEXT,
 			identity_organization_name TEXT,
@@ -2233,6 +2235,18 @@ export const ADDITIVE_COLUMNS: ReadonlyArray<{
 		table: "sdk_bridge_turn_legs",
 		column: "failed_over",
 		ddl: "ALTER TABLE sdk_bridge_turn_legs ADD COLUMN failed_over INTEGER NOT NULL DEFAULT 0",
+	},
+	// Per-account usage ceilings (percent, 1-99) on the 5h and weekly windows.
+	// NULL = no ceiling.
+	{
+		table: "accounts",
+		column: "usage_ceiling_5h_pct",
+		ddl: "ALTER TABLE accounts ADD COLUMN usage_ceiling_5h_pct INTEGER",
+	},
+	{
+		table: "accounts",
+		column: "usage_ceiling_weekly_pct",
+		ddl: "ALTER TABLE accounts ADD COLUMN usage_ceiling_weekly_pct INTEGER",
 	},
 ];
 

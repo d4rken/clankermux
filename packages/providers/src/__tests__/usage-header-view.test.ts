@@ -319,6 +319,7 @@ describe("buildUsageView", () => {
 			source: "poll",
 			observedAtMs: NOW - 60_000,
 			freshAtMs: NOW - 60_000,
+			cadenceMs: null,
 		});
 		expect(view.sevenDay.source).toBe("poll");
 	});
@@ -342,6 +343,7 @@ describe("buildUsageView", () => {
 			source: "merged",
 			observedAtMs: NOW - 10_000,
 			freshAtMs: NOW - 10_000,
+			cadenceMs: null,
 		});
 	});
 
@@ -448,6 +450,7 @@ describe("buildUsageView — no 5h window", () => {
 		source: "poll" as const,
 		observedAtMs: NOW - ageMs,
 		freshAtMs: NOW - ageMs,
+		cadenceMs: null,
 	});
 
 	it("a poll without the window outranks an older, still-future header reading", () => {
@@ -488,6 +491,7 @@ describe("buildUsageView — no 5h window", () => {
 			source: "header",
 			observedAtMs: NOW - 10_000,
 			freshAtMs: NOW - 10_000,
+			cadenceMs: null,
 		});
 		// The poll payload itself is never mutated.
 		expect(data.five_hour?.utilization).toBe(40);
@@ -539,12 +543,14 @@ describe("buildUsageView — no 5h window", () => {
 			source: "merged",
 			observedAtMs: NOW - 60_000,
 			freshAtMs: NOW - 60_000,
+			cadenceMs: null,
 		});
 		const newer = buildUsageView(poll(data), absentAt(NOW - 5_000), NOW);
 		expect(newer.fiveHour).toEqual({
 			source: "merged",
 			observedAtMs: NOW - 5_000,
 			freshAtMs: NOW - 5_000,
+			cadenceMs: null,
 		});
 	});
 
@@ -570,6 +576,7 @@ describe("buildUsageView — no 5h window", () => {
 			source: "poll",
 			observedAtMs: null,
 			freshAtMs: Number.NEGATIVE_INFINITY,
+			cadenceMs: null,
 		});
 		expect(isUsageViewFresh(view, NOW, 60_000)).toBe(false);
 	});

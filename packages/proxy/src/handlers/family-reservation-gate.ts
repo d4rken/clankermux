@@ -108,8 +108,12 @@ export const WEEKLY_HARVEST_YIELD_HORIZON_MS = 7_200_000; // 2 h
  * hard family-weekly gate remain the real guards. Fail-open triggers: an
  * unresolvable/absent family, the request already being the protected family, a
  * non-Anthropic account, null (stale/unknown) capacity, the protected family
- * already exhausted on this account (nothing left to protect), or a non-finite
- * headroom on the axis under test.
+ * already exhausted on this account or held at its usage ceiling
+ * (`protectedFamilyHeld`; nothing left to protect), or a non-finite headroom
+ * on the axis under test.
+ *
+ * `capacity` is measured to the account's usage ceilings, so the bands
+ * reserve the tail below the ceiling.
  *
  * `getExhaustedFamilies` normalizes any shape and returns `[]` for non-Anthropic
  * usage data, so the cast below is safe — mirrors `resolveFamilyWeeklyExclusion`
@@ -122,6 +126,7 @@ export function resolveReservationDemotion(
 	capacity: CapacitySignal | null,
 	lastProtectedDemandMs: number | null,
 	now: number,
+	protectedFamilyHeld = false,
 ): boolean {
 	// 1. Resolve the requested family. Unresolvable → fail open. Reserving FOR the
 	//    protected family against itself is nonsensical: never demote Fable.
@@ -157,6 +162,7 @@ export function resolveReservationDemotion(
 	//        exhaustion skips the reservation.
 	const data = (usageData ?? undefined) as AnthropicUsageData | undefined;
 	if (
+		protectedFamilyHeld ||
 		getExhaustedFamilies(data, now).some((e) => e.family === PROTECTED_FAMILY)
 	) {
 		return false;

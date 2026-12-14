@@ -225,6 +225,13 @@ export interface PollingPolicy {
 	) => Promise<void>;
 	/** An Anthropic reading shows a window at its limit that the last one did not. */
 	onAnthropicLimitReached?: (accountId: string) => void;
+	/**
+	 * Asked before each healthy poll is armed: true holds the account on the
+	 * active cadence whatever its activity or header freshness. A rejection
+	 * counts as false. See {@link UsageCache.reconsiderPollCadence} for a
+	 * change that should take effect before the next poll.
+	 */
+	prefersActiveCadence?: (accountId: string) => boolean | Promise<boolean>;
 }
 
 /**
@@ -245,7 +252,8 @@ export interface PollingPolicy {
  * faster than active" rule still holds while the schedule stays inside the TTL.
  *
  * `headerFresh` selects the idle cadence whatever the activity, marked
- * `headerFed` so the schedule can tell it from a cold account.
+ * `headerFed` so the schedule can tell it from a cold account. `holdActive`
+ * (`PollingPolicy.prefersActiveCadence`) outranks both.
  */
 export function computeDemandAwareInterval(
 	opts: Pick<
@@ -256,8 +264,10 @@ export function computeDemandAwareInterval(
 	activeIntervalMs: number,
 	now: number,
 	headerFresh = false,
+	holdActive = false,
 ): { intervalMs: number; isIdle: boolean; headerFed?: true } {
-	if (!opts.demandAware) return { intervalMs: activeIntervalMs, isIdle: false };
+	if (!opts.demandAware || holdActive)
+		return { intervalMs: activeIntervalMs, isIdle: false };
 	const idleIntervalMs = Math.max(
 		activeIntervalMs,
 		Math.min(
@@ -310,6 +320,8 @@ export function computePollDelay(params: {
 	lastActivityMs: number | null;
 	/** The account's routing view is being kept fresh by response headers. */
 	headerFresh?: boolean;
+	/** `PollingPolicy.prefersActiveCadence` answered true. */
+	holdActive?: boolean;
 	failures: number;
 	retryAfterMs: number | null;
 	now: number;
@@ -332,6 +344,7 @@ export function computePollDelay(params: {
 		params.activeIntervalMs,
 		params.now,
 		params.headerFresh,
+		params.holdActive,
 	);
 	const fraction = isIdle
 		? idleJitterFraction(params.jitterFraction)
@@ -1073,10 +1086,12 @@ function collectZaiObservedWindows(usage: ZaiUsageData): ObservedWindow[] {
 function readZaiWindow(
 	window: ZaiUsageWindow | null | undefined,
 ): { util: number; resetMs: number | null } | null {
-	if (!window || !Number.isFinite(window.percentage)) return null;
+	const util = window?.percentage;
+	if (!window || typeof util !== "number" || !Number.isFinite(util))
+		return null;
 	const resetMs = window.resetAt;
 	return {
-		util: window.percentage,
+		util,
 		resetMs: resetMs !== null && Number.isFinite(resetMs) ? resetMs : null,
 	};
 }
@@ -1323,6 +1338,21 @@ interface UsageCacheEntry {
 	observedAtMs: number | null;
 	/** Restored from storage rather than read by this process. */
 	restored?: true;
+	/**
+	 * The healthy cadence the poll that replaces this reading is armed on, or
+	 * null when unknown. See {@link UsageCache.observationCadenceMs}.
+	 */
+	cadenceMs: number | null;
+	/**
+	 * The scheduled read that wrote this reading, until that read's own healthy
+	 * re-arm settles `cadenceMs`. Absent for any other writer.
+	 */
+	pollRead?: symbol;
+}
+
+/** The scheduled read a fetch's reading belongs to, if any. */
+interface FetchOrigin {
+	pollRead: symbol | null;
 }
 
 /** Where Anthropic usage reads outlive the process. Must not throw. */
@@ -1415,6 +1445,7 @@ class UsageCache {
 			generation: number;
 			fence: number;
 			promise: Promise<UsageFetchOutcome>;
+			origin: FetchOrigin;
 		}
 	>();
 	// Per-account fence counter, advanced by fenceAndRefetch. A fetch records the
@@ -1455,6 +1486,9 @@ class UsageCache {
 			headerFed?: true;
 		}
 	>();
+	// The healthy cadence the account was last armed on (see pollCadenceMs).
+	// Kept while a backoff timer runs, since a backoff is not a cadence.
+	private pollCadences = new Map<string, number>();
 	private anthropicReadStore: AnthropicUsageReadStore | null = null;
 	// Kept across stopPolling: restarting an account's poller must not reopen
 	// its read gap.
@@ -1473,9 +1507,18 @@ class UsageCache {
 	 * NOT come through here are reconstructions with no trustworthy observation
 	 * time — see {@link UsageCache.setUntimed}.
 	 */
-	private writeFetchedEntry(accountId: string, data: AnyUsageData): number {
+	private writeFetchedEntry(
+		accountId: string,
+		data: AnyUsageData,
+		pollRead: symbol | null,
+	): number {
 		const observedAtMs = Date.now();
-		this.cache.set(accountId, { data, timestamp: observedAtMs, observedAtMs });
+		this.cache.set(accountId, {
+			data,
+			timestamp: observedAtMs,
+			observedAtMs,
+			...this.acquisitionCadence(accountId, pollRead),
+		});
 		// A poll's explicit absence raises the header store's absence watermark,
 		// so a 5h header reading observed before it never outlives it. The shape
 		// stays header evidence alone.
@@ -1500,7 +1543,8 @@ class UsageCache {
 	/**
 	 * Schedule the next poll with exponential backoff on failures.
 	 * If retryAfterMs is provided (from a 429 retry-after header), it takes
-	 * precedence over the calculated backoff delay.
+	 * precedence over the calculated backoff delay. `pollRead` is the scheduled
+	 * read this arm follows; a healthy arm settles the reading it wrote.
 	 */
 	private scheduleNextPoll(
 		accountId: string,
@@ -1510,6 +1554,7 @@ class UsageCache {
 		provider?: string,
 		customEndpoint?: string | null,
 		retryAfterMs?: number | null,
+		pollRead: symbol | null = null,
 	) {
 		// Generation guard: a superseded poll loop must never (re)schedule.
 		if (this.pollGenerations.get(accountId) !== generation) return;
@@ -1531,6 +1576,8 @@ class UsageCache {
 				customEndpoint,
 				retryAfterMs ?? null,
 				null,
+				false,
+				pollRead,
 			);
 			return;
 		}
@@ -1539,7 +1586,10 @@ class UsageCache {
 		// observed yet (cold start, e.g. just after a restart) do we consult the
 		// injected live resolver — async, so guarded before arming.
 		const mapActivity = this.lastActivityAt.get(accountId);
-		if (mapActivity !== undefined || !policy?.getLastActivityMs) {
+		const resolveActivity =
+			mapActivity === undefined ? policy?.getLastActivityMs : undefined;
+		const prefersActiveCadence = policy?.prefersActiveCadence;
+		if (!resolveActivity && !prefersActiveCadence) {
 			this.armNextPoll(
 				accountId,
 				tokenProvider,
@@ -1549,11 +1599,26 @@ class UsageCache {
 				customEndpoint,
 				null,
 				mapActivity ?? null,
+				false,
+				pollRead,
 			);
 			return;
 		}
-		Promise.resolve(policy.getLastActivityMs(accountId))
-			.then((resolved) =>
+		// Resolver failure → treat as unknown activity → idle cadence (safe:
+		// reduces pressure on the shared bucket). A failed cadence hook holds
+		// nothing.
+		const activity = resolveActivity
+			? Promise.resolve()
+					.then(() => resolveActivity(accountId))
+					.catch(() => null)
+			: Promise.resolve(null);
+		const holdActive = prefersActiveCadence
+			? Promise.resolve()
+					.then(() => prefersActiveCadence(accountId))
+					.catch(() => false)
+			: Promise.resolve(false);
+		Promise.all([activity, holdActive])
+			.then(([resolved, hold]) =>
 				this.armAfterResolve(
 					accountId,
 					tokenProvider,
@@ -1562,31 +1627,26 @@ class UsageCache {
 					provider,
 					customEndpoint,
 					resolved ?? null,
+					hold === true,
+					pollRead,
 				),
 			)
-			.catch(() =>
-				// Resolver failure → treat as unknown activity → idle cadence (safe:
-				// reduces pressure on the shared bucket).
-				this.armAfterResolve(
-					accountId,
-					tokenProvider,
-					generation,
-					baseIntervalMs,
-					provider,
-					customEndpoint,
-					null,
+			.catch((error) =>
+				log.error(
+					`Failed to arm the next usage poll for account ${accountId}`,
+					error,
 				),
 			);
 	}
 
 	/**
 	 * Arm the next poll after the (possibly async) cold-start activity resolver
-	 * settled. Generation-guarded: a stopPolling()/restart during the await bumps
-	 * (or clears) the generation, so a superseded resolver bails even if the caller
-	 * reused the same tokenProvider reference (which would defeat the identity
-	 * guard). The tokenProvider identity guard and the pollTimeouts presence check
-	 * remain as belt-and-suspenders (the latter avoids double-arming if a timer was
-	 * armed during the await).
+	 * and cadence hook settled. Generation-guarded: a stopPolling()/restart
+	 * during the await bumps (or clears) the generation, so a superseded resolver
+	 * bails even if the caller reused the same tokenProvider reference (which
+	 * would defeat the identity guard). The tokenProvider identity guard and the
+	 * pollTimeouts presence check remain as belt-and-suspenders (the latter
+	 * avoids double-arming if a timer was armed during the await).
 	 */
 	private armAfterResolve(
 		accountId: string,
@@ -1596,6 +1656,8 @@ class UsageCache {
 		provider: string | undefined,
 		customEndpoint: string | null | undefined,
 		resolved: number | null,
+		holdActive: boolean,
+		pollRead: symbol | null,
 	) {
 		if (this.pollGenerations.get(accountId) !== generation) return;
 		if (this.tokenProviders.get(accountId) !== tokenProvider) return;
@@ -1612,6 +1674,8 @@ class UsageCache {
 			customEndpoint,
 			null,
 			observed ?? resolved,
+			holdActive,
+			pollRead,
 		);
 	}
 
@@ -1630,6 +1694,8 @@ class UsageCache {
 		customEndpoint: string | null | undefined,
 		retryAfterMs: number | null,
 		lastActivityMs: number | null,
+		holdActive = false,
+		pollRead: symbol | null = null,
 	) {
 		// Generation guard: never arm a timer for a superseded poll loop.
 		if (this.pollGenerations.get(accountId) !== generation) return;
@@ -1641,19 +1707,38 @@ class UsageCache {
 		// refresh-before-expiry cap).
 		const jitterFraction = (Math.random() - 0.5) * 0.4;
 		const now = Date.now();
+		const headerFresh =
+			!!policy?.demandAware && this.isHeaderFed(accountId, activeBaseMs, now);
 		const { delayMs, isIdle, headerFed } = computePollDelay({
 			demandAware: policy?.demandAware,
 			idleIntervalMs: policy?.idleIntervalMs,
 			activityRecencyMs: policy?.activityRecencyMs,
 			activeIntervalMs: activeBaseMs,
 			lastActivityMs,
-			headerFresh:
-				!!policy?.demandAware && this.isHeaderFed(accountId, activeBaseMs, now),
+			headerFresh,
+			holdActive,
 			failures,
 			retryAfterMs,
 			now,
 			jitterFraction,
 		});
+		if (failures === 0 && retryAfterMs == null) {
+			const { intervalMs } = computeDemandAwareInterval(
+				policy ?? {},
+				lastActivityMs,
+				activeBaseMs,
+				now,
+				headerFresh,
+				holdActive,
+			);
+			this.recordPollCadence(
+				accountId,
+				policy?.demandAware
+					? Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS)
+					: intervalMs,
+				pollRead,
+			);
+		}
 
 		if (failures > 0) {
 			log.info(
@@ -1683,6 +1768,7 @@ class UsageCache {
 			let success = false;
 			let superseded = false;
 			let nextRetryAfterMs: number | null = null;
+			const pollRead = Symbol("poll read");
 			try {
 				const outcome = await this.fetchAndCache(
 					accountId,
@@ -1690,6 +1776,7 @@ class UsageCache {
 					generation,
 					provider,
 					customEndpoint,
+					pollRead,
 				);
 				// A superseded result is NOT a failure of the live poller — counting
 				// it would push a perfectly healthy poller into exponential backoff
@@ -1731,6 +1818,7 @@ class UsageCache {
 					provider,
 					customEndpoint,
 					nextRetryAfterMs,
+					pollRead,
 				);
 			} catch (error) {
 				log.error(
@@ -1840,6 +1928,116 @@ class UsageCache {
 			this.customEndpoints.get(accountId),
 			null,
 		);
+	}
+
+	/**
+	 * Ask the policy's `prefersActiveCadence` hook again now, rather than at the
+	 * next arm, and move an account sleeping on an idle timer onto the active
+	 * cadence if it says so. For a change the hook reads that the poll did not
+	 * make, such as a newly set usage ceiling. A pending wake sooner than one
+	 * active interval is kept, and an idle answer never pushes a wake out.
+	 */
+	async reconsiderPollCadence(
+		accountId: string,
+		now: number = Date.now(),
+	): Promise<void> {
+		const hook = this.pollingPolicies.get(accountId)?.prefersActiveCadence;
+		const sched = this.pollSchedule.get(accountId);
+		if (!hook || !sched?.isIdle) return;
+		if (sched.wakeAt - now <= sched.activeBaseMs * 1.2) return;
+		const generation = this.pollGenerations.get(accountId);
+		const tokenProvider = this.tokenProviders.get(accountId);
+		if (generation === undefined || !tokenProvider) return;
+		const hold = await Promise.resolve()
+			.then(() => hook(accountId))
+			.catch(() => false);
+		if (hold !== true) return;
+		// Only the timer this decision was about may be replaced.
+		if (this.pollGenerations.get(accountId) !== generation) return;
+		if (this.pollSchedule.get(accountId) !== sched) return;
+		const existing = this.pollTimeouts.get(accountId);
+		if (existing) clearTimeout(existing);
+		this.pollTimeouts.delete(accountId);
+		this.pollSchedule.delete(accountId);
+		this.armNextPoll(
+			accountId,
+			tokenProvider,
+			generation,
+			sched.activeBaseMs,
+			this.providerTypes.get(accountId),
+			this.customEndpoints.get(accountId),
+			null,
+			this.lastActivityAt.get(accountId) ?? null,
+			true,
+		);
+	}
+
+	/**
+	 * The healthy cadence (ms, before jitter) the account's poller was last
+	 * armed on, or null before its first healthy arm or without a poller. A
+	 * failure backoff leaves it at the cadence the backoff interrupted, idle
+	 * or active, and a reading taken during the backoff is bound by that one:
+	 * the cadence in force when it was acquired.
+	 */
+	pollCadenceMs(accountId: string): number | null {
+		return this.pollCadences.get(accountId) ?? null;
+	}
+
+	/**
+	 * A poller outside this cache (the Codex one) armed the account's next
+	 * healthy read on `cadenceMs`, or holds no schedule for it (null).
+	 * `pollRead` is the read this arm follows, the token that read passed to
+	 * {@link set} with its own reading.
+	 */
+	notePollCadence(
+		accountId: string,
+		cadenceMs: number | null,
+		pollRead: symbol | null = null,
+	): void {
+		if (cadenceMs === null) this.pollCadences.delete(accountId);
+		else this.recordPollCadence(accountId, cadenceMs, pollRead);
+	}
+
+	/**
+	 * The cadence of the poll that replaces the cached reading, never moved by
+	 * an arm the reading did not come from. A scheduled read's reading takes
+	 * the cadence that read's own healthy re-arm sets; any other reading
+	 * (traffic, an on-demand or manual refresh) keeps the one in force when it
+	 * was taken. Null without a reading, for a restored one, or before any arm.
+	 * E.g. a refresh taken while armed idle (9 min) keeps 9 min when traffic
+	 * re-arms to active (90 s); one taken at 90 s keeps 90 s when a later arm
+	 * goes idle.
+	 */
+	observationCadenceMs(accountId: string): number | null {
+		return this.cache.get(accountId)?.cadenceMs ?? null;
+	}
+
+	/**
+	 * The healthy cadence just armed. `pollRead` settles the reading that read
+	 * wrote, if it is still the cached one.
+	 */
+	private recordPollCadence(
+		accountId: string,
+		cadenceMs: number,
+		pollRead: symbol | null = null,
+	): void {
+		this.pollCadences.set(accountId, cadenceMs);
+		const entry = this.cache.get(accountId);
+		if (pollRead !== null && entry?.pollRead === pollRead) {
+			entry.cadenceMs = cadenceMs;
+			delete entry.pollRead;
+		}
+	}
+
+	/** A reading written now: the cadence in force, and the read it came from. */
+	private acquisitionCadence(
+		accountId: string,
+		pollRead: symbol | null,
+	): Pick<UsageCacheEntry, "cadenceMs" | "pollRead"> {
+		return {
+			cadenceMs: this.pollCadences.get(accountId) ?? null,
+			...(pollRead !== null ? { pollRead } : {}),
+		};
 	}
 
 	/**
@@ -2007,6 +2205,7 @@ class UsageCache {
 		this.lastActivityAt.delete(accountId);
 		this.resolvedLastActivityAt.delete(accountId);
 		this.pollSchedule.delete(accountId);
+		this.pollCadences.delete(accountId);
 
 		// Default to 90s if not provided
 		const baseIntervalMs = intervalMs ?? 90000;
@@ -2015,12 +2214,14 @@ class UsageCache {
 		// (see its doc: the boot stagger defers only the fetch; registration
 		// above already happened, so refreshNow works during the delay).
 		const runFirstFetch = () => {
+			const pollRead = Symbol("poll read");
 			this.fetchAndCache(
 				accountId,
 				tokenProvider,
 				generation,
 				provider,
 				customEndpoint,
+				pollRead,
 			).then(({ success, retryAfterMs, superseded, deferred }) => {
 				// A superseded result says nothing about THIS poller, so it must not
 				// seed a failure streak, and neither does a fetch deferred by the
@@ -2044,6 +2245,7 @@ class UsageCache {
 						provider,
 						customEndpoint,
 						retryAfterMs,
+						pollRead,
 					);
 				}
 			});
@@ -2210,11 +2412,14 @@ class UsageCache {
 			this.anthropicReadBudget.seed(accountId, lastRead);
 		if (restored.reading === null || observedAt === null) return;
 		if (this.cache.has(accountId)) return;
+		// The previous process's cadence is unknown and no arm here vouches for
+		// it, so the reading gets the strictest bound.
 		this.cache.set(accountId, {
 			data: restored.reading,
 			timestamp: observedAt,
 			observedAtMs: observedAt,
 			restored: true,
+			cadenceMs: null,
 		});
 	}
 
@@ -2318,6 +2523,7 @@ class UsageCache {
 			this.lastActivityAt.delete(accountId);
 			this.resolvedLastActivityAt.delete(accountId);
 			this.pollSchedule.delete(accountId);
+			this.pollCadences.delete(accountId);
 			// Drop the generation so any pending async resolver from this poller
 			// bails on the generation guard (and doesn't leak an entry).
 			this.pollGenerations.delete(accountId);
@@ -2338,6 +2544,7 @@ class UsageCache {
 		generation: number,
 		provider?: string,
 		customEndpoint?: string | null,
+		pollRead: symbol | null = null,
 	): Promise<UsageFetchOutcome> {
 		// The usage endpoint's rate limit is shared with every other reader of it,
 		// so while its deadline stands no fetch is sent; the poll re-arms for it.
@@ -2364,18 +2571,29 @@ class UsageCache {
 			log.debug(
 				`Reusing in-flight fetch for account ${accountId} — skipping duplicate request`,
 			);
+			// A scheduled read that joins an on-demand fetch re-arms after it, so a
+			// reading the fetch has yet to write is that read's.
+			if (pollRead !== null && inflight.origin.pollRead === null)
+				inflight.origin.pollRead = pollRead;
 			return inflight.promise;
 		}
 
+		const origin: FetchOrigin = { pollRead };
 		const promise = this._doFetchAndCache(
 			accountId,
 			tokenProvider,
 			generation,
 			fence,
+			origin,
 			provider,
 			customEndpoint,
 		);
-		this.inFlightFetches.set(accountId, { generation, fence, promise });
+		this.inFlightFetches.set(accountId, {
+			generation,
+			fence,
+			promise,
+			origin,
+		});
 		// Identity-guarded: a restart (stopPolling + startPolling) during this
 		// fetch may have installed a newer in-flight entry for the same account;
 		// only clear our own so we don't wipe the current generation's dedup.
@@ -2416,6 +2634,7 @@ class UsageCache {
 		tokenProvider: AccessTokenProvider,
 		generation: number,
 		fence: number,
+		origin: FetchOrigin,
 		provider?: string,
 		customEndpoint?: string | null,
 	): Promise<UsageFetchOutcome> {
@@ -2542,7 +2761,7 @@ class UsageCache {
 				const callback = this.windowResetCallbacks.get(accountId);
 				if (callback)
 					this.notifyWindowReset(accountId, data, "devin", callback);
-				this.writeFetchedEntry(accountId, data);
+				this.writeFetchedEntry(accountId, data, origin.pollRead);
 				return { success: true, retryAfterMs: null };
 			} else if (provider === "zai") {
 				// Fetch Zai usage data. `fetchStartedAt` is the causal boundary the
@@ -2572,7 +2791,7 @@ class UsageCache {
 					const callback = this.windowResetCallbacks.get(accountId);
 					if (callback)
 						this.notifyWindowReset(accountId, data, "zai", callback);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeZaiUtilization(
 						data as ZaiUsageData,
 					);
@@ -2607,7 +2826,7 @@ class UsageCache {
 				data = await fetchKiloUsageData(token);
 				if (!isCurrent()) return superseded;
 				if (data) {
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeKiloUtilization(
 						data as KiloUsageData,
 					);
@@ -2631,7 +2850,7 @@ class UsageCache {
 					const callback = this.windowResetCallbacks.get(accountId);
 					if (callback)
 						this.notifyWindowReset(accountId, data, "minimax", callback);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeMinimaxUtilization(
 						data as MinimaxUsageData,
 					);
@@ -2648,7 +2867,7 @@ class UsageCache {
 				data = await fetchAlibabaCodingPlanUsageData(token);
 				if (!isCurrent()) return superseded;
 				if (data) {
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeAlibabaCodingPlanUtilization(
 						data as AlibabaCodingPlanUsageData,
 					);
@@ -2691,7 +2910,7 @@ class UsageCache {
 							"grok-subscription",
 							callback,
 						);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const reading = data as GrokSubscriptionUsageData;
 					const weekly = reading.weeklyUtilization;
 					// Report capacity-restored evidence on EVERY successful poll that
@@ -2834,7 +3053,11 @@ class UsageCache {
 					) {
 						limitReached(accountId);
 					}
-					const observedAt = this.writeFetchedEntry(accountId, result.data);
+					const observedAt = this.writeFetchedEntry(
+						accountId,
+						result.data,
+						origin.pollRead,
+					);
 					this.anthropicReadStore?.recordReading(
 						accountId,
 						result.data as UsageData,
@@ -3037,9 +3260,17 @@ class UsageCache {
 	 * would stamp reconstructed data with the insertion instant and hand every
 	 * later reader a confident, wrong observation time. Use
 	 * {@link UsageCache.setUntimed}.
+	 *
+	 * `pollRead` names the scheduled read of a poller outside this cache that
+	 * took the reading (see {@link notePollCadence}); null for traffic and any
+	 * other writer.
 	 */
-	set(accountId: string, data: AnyUsageData): void {
-		this.writeFetchedEntry(accountId, data);
+	set(
+		accountId: string,
+		data: AnyUsageData,
+		pollRead: symbol | null = null,
+	): void {
+		this.writeFetchedEntry(accountId, data, pollRead);
 
 		// Periodic cleanup of stale entries to prevent memory bloat
 		// Run cleanup every 100 sets to balance performance and memory
@@ -3066,6 +3297,7 @@ class UsageCache {
 			data,
 			timestamp: Date.now(),
 			observedAtMs: null,
+			...this.acquisitionCadence(accountId, null),
 		});
 
 		if (this.cache.size % 100 === 0) {
@@ -3088,6 +3320,10 @@ class UsageCache {
 		accountId: string,
 		data: AnyUsageData,
 		ageMs: number,
+		/** The cadence it is bound by; omitted, as {@link set} would bind it. */
+		cadenceMs?: number | null,
+		/** As {@link set} takes it, when `cadenceMs` is omitted. */
+		pollRead: symbol | null = null,
 	): void {
 		// A live fetch that happened `ageMs` ago: both instants move back together,
 		// because that is what the entry this constructs stands in for.
@@ -3096,6 +3332,9 @@ class UsageCache {
 			data,
 			timestamp: writtenAt,
 			observedAtMs: writtenAt,
+			...(cadenceMs === undefined
+				? this.acquisitionCadence(accountId, pollRead)
+				: { cadenceMs }),
 		});
 	}
 
@@ -3337,8 +3576,9 @@ class UsageCache {
 	 * whether it carried the 5h claim at all (`classifyFiveHourClaimShape`).
 	 * Dropped unless `epoch` is still the account's, so a response sent before
 	 * the poller stopped, restarted or was fenced cannot repopulate the store
-	 * afterwards. Merged as `mergeHeaderWindows` says. Writes nothing to the
-	 * database.
+	 * afterwards. Merged as `mergeHeaderWindows` says, each reading stamped
+	 * with the poll cadence in force, which no later arm moves. Writes nothing
+	 * to the database.
 	 */
 	recordUsageHeaders(
 		accountId: string,
@@ -3352,6 +3592,7 @@ class UsageCache {
 			claims,
 			observedAtMs,
 			fiveHourShape,
+			this.pollCadences.get(accountId) ?? null,
 		);
 		if (
 			incoming.fiveHour === null &&
@@ -3405,6 +3646,7 @@ class UsageCache {
 				writtenAtMs: cached.timestamp,
 				observedAtMs: cached.observedAtMs,
 				freshAtMs: this.pollFreshAtMs(accountId, cached, now),
+				cadenceMs: cached.cadenceMs,
 			},
 			fiveHour || sevenDay || fiveHourShape || fiveHourAbsentAtMs !== null
 				? { fiveHour, sevenDay, fiveHourShape, fiveHourAbsentAtMs }

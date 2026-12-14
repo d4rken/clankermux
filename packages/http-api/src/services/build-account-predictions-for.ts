@@ -80,13 +80,21 @@ function hasWindowReading(extracted: ExtractedValue | null): boolean {
  * appended. An account whose reading has aged past the routing TTL arrives here
  * as `null` and gets no live point until the next poll lands.
  *
+ * An account's 5h usage ceiling is the regression's target, stated on the
+ * prediction as `targetPct`. The weekly window has no regression; its
+ * projection to the weekly ceiling is the lifetime estimate's `targetPct`.
+ *
  * A DB or compute failure yields an EMPTY MAP rather than propagating: the
  * prediction is garnish on a response that must still be served, so callers can
  * treat "no entry" as `prediction: null` unconditionally.
  */
 export async function buildPredictionsForAccounts(
 	dbOps: DatabaseOperations,
-	accounts: { id: string; provider: string | null }[],
+	accounts: {
+		id: string;
+		provider: string | null;
+		usage_ceiling_5h_pct?: number | null;
+	}[],
 	liveReadingByAccount: ReadonlyMap<string, PredictionLiveReading | null>,
 	now: number,
 ): Promise<Map<string, AccountUsagePrediction>> {
@@ -119,6 +127,7 @@ export async function buildPredictionsForAccounts(
 					}
 				: null,
 			observedAtMs: reading.observedAtMs,
+			fiveHourCeilingPct: account.usage_ceiling_5h_pct ?? null,
 		});
 	}
 

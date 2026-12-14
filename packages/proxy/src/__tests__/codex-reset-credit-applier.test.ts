@@ -175,6 +175,16 @@ describe("decideResetCreditAction — skip gates", () => {
 			reason: "no-tokens",
 		},
 		{
+			label: "a usage ceiling set",
+			account: { usage_ceiling_weekly_pct: 90 },
+			reason: "usage-ceiling",
+		},
+		{
+			label: "a 5h usage ceiling on a weekly-only account",
+			account: { ...weeklyOnly, usage_ceiling_5h_pct: 40 },
+			reason: "usage-ceiling",
+		},
+		{
 			label: "null credits list",
 			credits: null,
 			reason: "no-credit-near-expiry",
@@ -2101,6 +2111,37 @@ describe("weekly reset conservation with the production pool check", () => {
 		expect(h.consumed).toEqual([]);
 	});
 
+	// Ceiling evidence is stamped by the real clock, so these run on it.
+	it("does not count an alternative held at its usage ceiling", async () => {
+		const accounts = twoAccounts();
+		accounts[1].usage_ceiling_weekly_pct = 15;
+		usageCache.set(otherId, usage(20));
+		const h = poolHarness(accounts, { now: () => Date.now() });
+		await h.scheduler.tick();
+		expect(h.consumed).toEqual([targetId]);
+	});
+
+	it("still counts an alternative under its usage ceiling", async () => {
+		const accounts = twoAccounts();
+		accounts[1].usage_ceiling_weekly_pct = 80;
+		usageCache.set(otherId, usage(20));
+		const h = poolHarness(accounts, { now: () => Date.now() });
+		await h.scheduler.tick();
+		expect(h.consumed).toEqual([]);
+	});
+
+	it("does not count a ceilinged alternative whose usage stays unknown", async () => {
+		const accounts = twoAccounts();
+		accounts[1].usage_ceiling_weekly_pct = 80;
+		const h = poolHarness(accounts, {
+			now: () => Date.now(),
+			readUsage: async () => ({ success: false }),
+		});
+		await h.scheduler.tick();
+		expect(h.usageReads).toEqual([otherId]);
+		expect(h.consumed).toEqual([targetId]);
+	});
+
 	it("redeems when refreshing stale usage confirms the alternative is exhausted", async () => {
 		const h = poolHarness(twoAccounts(), {
 			readUsage: async (id) => {
@@ -2455,5 +2496,49 @@ describe("weekly reset conservation with the production pool check", () => {
 		expect(h.consumed).toEqual([targetId]);
 		await h.scheduler.tick();
 		expect(h.consumed).toEqual([targetId]);
+	});
+});
+
+describe("CodexResetCreditApplyScheduler — usage ceilings", () => {
+	it("never replays a pending claim on an account with a ceiling", async () => {
+		const h = makeHarness({
+			getAccount: async () =>
+				makeCodexAccount({ ...weeklyOnly, usage_ceiling_weekly_pct: 90 }),
+			getPendingAttempt: async () => pendingAttempt(),
+			weeklyUsedPercent: 100,
+			credits: () => [makeCredit({ expiresAt: null })],
+		});
+		await h.scheduler.tick();
+		expect(h.dispatchCalls).toEqual([]);
+		expect(h.claimCalls).toEqual([]);
+	});
+
+	it("drops a consume whose ceiling is set before confirmation", async () => {
+		let capped = false;
+		const h = makeHarness({
+			getAccount: async (id) =>
+				makeCodexAccount(capped ? { id, usage_ceiling_5h_pct: 50 } : { id }),
+			refreshResult: (force) => {
+				if (force) capped = true;
+				return true;
+			},
+		});
+		await h.scheduler.tick();
+		expect(h.refreshCalls.some((call) => call.force)).toBe(true);
+		expect(h.claimCalls).toEqual([]);
+		expect(h.dispatchCalls).toEqual([]);
+	});
+
+	it("withdraws a fresh claim the coordinator refused for a ceiling", async () => {
+		const h = makeHarness({
+			dispatchImpl: async () => ({
+				status: "failed",
+				message: "Auto-apply is off while it has a usage ceiling",
+				notSent: true,
+			}),
+		});
+		await h.scheduler.tick();
+		expect(h.dispatchCalls).toHaveLength(1);
+		expect(h.withdrawCalls).toEqual(["acct-1:credit-1:1"]);
 	});
 });

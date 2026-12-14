@@ -65,9 +65,14 @@ export interface CodexUsagePollerDeps {
 	 * Perform one zero-cost usage read (`GET /wham/usage`) and apply it through
 	 * the shared codex bookkeeping. The coordinator's own in-flight dedup,
 	 * 401-recovery and supersession guards all apply — this poller only decides
-	 * WHEN to call it.
+	 * WHEN to call it. `pollRead` names this read: the reading it writes, and
+	 * only that one, carries it to the cache, where {@link notePollCadence}
+	 * settles it.
 	 */
-	readUsage(accountId: string): Promise<{ success: boolean; message: string }>;
+	readUsage(
+		accountId: string,
+		pollRead: symbol,
+	): Promise<{ success: boolean; message: string }>;
 	/**
 	 * Observation time (ms since epoch) of the account's current usage-cache
 	 * entry, or null when there is no entry or it is UNTIMED (a post-restart
@@ -76,6 +81,17 @@ export interface CodexUsagePollerDeps {
 	peekObservedAtMs(accountId: string): number | null;
 	/** The configured active poll cadence (shared with the Anthropic poller). */
 	activeIntervalMs(): number;
+	/**
+	 * The account's next healthy read was armed on `cadenceMs`, or the poller
+	 * holds no schedule for it (null); `usageCache.notePollCadence`. Not called
+	 * for a failure backoff, which is not a cadence. `pollRead` is the read
+	 * this arm follows, absent when the arm follows none.
+	 */
+	notePollCadence?(
+		accountId: string,
+		cadenceMs: number | null,
+		pollRead?: symbol,
+	): void;
 	/** Clock seam for tests. */
 	now?(): number;
 	/** Jitter seam: a value in [-0.2, 0.2]; tests pass () => 0. */
@@ -171,6 +187,7 @@ export class CodexUsagePoller {
 			this.unregisterHeartbeat = null;
 			log.info("Codex usage poller stopped");
 		}
+		for (const id of this.state.keys()) this.deps.notePollCadence?.(id, null);
 		this.state.clear();
 	}
 
@@ -194,8 +211,46 @@ export class CodexUsagePoller {
 		}
 	}
 
+	/**
+	 * The cadence (ms, before jitter) the account is read on, or null while the
+	 * poller holds no schedule for it: not yet seen, no credentials, or an
+	 * endpoint the free read cannot serve. Reported to the cache only for a
+	 * healthy schedule (see noteHealthySchedule).
+	 */
+	pollCadenceMs(accountId: string): number | null {
+		const state = this.state.get(accountId);
+		if (!state) return null;
+		const now = this.now();
+		const { intervalMs } = computeDemandAwareInterval(
+			{ demandAware: true },
+			state.isIdle ? null : now,
+			this.deps.activeIntervalMs(),
+			now,
+		);
+		return Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS);
+	}
+
 	private now(): number {
 		return this.deps.now?.() ?? Date.now();
+	}
+
+	private dropSchedule(accountId: string): void {
+		if (this.state.delete(accountId))
+			this.deps.notePollCadence?.(accountId, null);
+	}
+
+	/** A healthy schedule was just set; a failure backoff reports nothing. */
+	private noteHealthySchedule(
+		accountId: string,
+		state: AccountPollState,
+		pollRead?: symbol,
+	): void {
+		if (state.failures > 0) return;
+		this.deps.notePollCadence?.(
+			accountId,
+			this.pollCadenceMs(accountId),
+			pollRead,
+		);
 	}
 
 	private jitterFraction(): number {
@@ -233,7 +288,7 @@ export class CodexUsagePoller {
 		// fresh (due immediately) instead of inheriting a stale schedule.
 		const liveIds = new Set(accounts.map((a) => a.id));
 		for (const id of this.state.keys()) {
-			if (!liveIds.has(id)) this.state.delete(id);
+			if (!liveIds.has(id)) this.dropSchedule(id);
 		}
 		const listedIds = new Set(listed.map((a) => a.id));
 		for (const id of this.skipped) {
@@ -246,7 +301,7 @@ export class CodexUsagePoller {
 			// Keep no schedule; the account is re-checked on every heartbeat and
 			// picked up the moment tokens appear (e.g. after an OAuth flow).
 			if (!account.access_token && !account.refresh_token) {
-				this.state.delete(account.id);
+				this.dropSchedule(account.id);
 				continue;
 			}
 			// Per-account isolation: readUsage normally reports failure as an
@@ -368,6 +423,7 @@ export class CodexUsagePoller {
 				});
 				state.dueAt = now + delayMs;
 				state.isIdle = isIdle;
+				this.noteHealthySchedule(account.id, state);
 			}
 			return;
 		}
@@ -377,6 +433,7 @@ export class CodexUsagePoller {
 		// post-restart payload rebuild) never satisfies this and is replaced by a
 		// real read immediately.
 		const trafficFresh = isTrafficFresh();
+		let pollRead: symbol | undefined;
 
 		if (trafficFresh) {
 			// A fresh TIMED reading is positive evidence acquisition works, however
@@ -385,7 +442,8 @@ export class CodexUsagePoller {
 			state.failures = 0;
 			state.lastReadFailed = false;
 		} else {
-			const outcome = await this.deps.readUsage(account.id);
+			pollRead = Symbol("codex poll read");
+			const outcome = await this.deps.readUsage(account.id, pollRead);
 			if (this.stopped) return;
 			if (outcome.success) {
 				if (state.lastReadFailed) {
@@ -432,5 +490,6 @@ export class CodexUsagePoller {
 		});
 		state.dueAt = this.now() + delayMs;
 		state.isIdle = isIdle;
+		this.noteHealthySchedule(account.id, state, pollRead);
 	}
 }

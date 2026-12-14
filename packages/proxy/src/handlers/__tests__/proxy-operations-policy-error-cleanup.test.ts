@@ -100,13 +100,18 @@ function makeProxyContext(
 	account: Account,
 	allowedSends: number,
 ): ProxyContext {
-	let sends = 0;
+	// A send reads the account twice: before its permission checks and again
+	// right before the wire.
+	const READS_PER_SEND = 2;
+	let reads = 0;
 	return {
 		strategy: { getNextAccount: () => null } as never,
 		dbOps: {
 			getAllAccounts: mock(async () => [account]),
 			getAccount: mock(async (id: string) =>
-				++sends <= allowedSends && id === account.id ? account : null,
+				++reads <= allowedSends * READS_PER_SEND && id === account.id
+					? account
+					: null,
 			),
 			markAccountRateLimited: mock(() => Promise.resolve(1)),
 			markAccountRateLimitedDeadlineOnly: mock(() => Promise.resolve()),

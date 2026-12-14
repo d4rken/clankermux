@@ -38,6 +38,7 @@ import { Logger } from "@clankermux/logger";
 import {
 	type AnyUsageData,
 	anthropicBankedResetCache,
+	buildUsageCeilingEvidence,
 	type CodexCreditsInfo,
 	clearGrokSubscriptionUserIdCache,
 	codexRateLimitResetCreditsCache,
@@ -59,6 +60,7 @@ import {
 	type UsageData,
 	type UsageView,
 	usageCache,
+	usageCeilingCapabilities,
 } from "@clankermux/providers";
 import { targetsChatGptCodexBackend } from "@clankermux/providers/codex";
 import {
@@ -80,6 +82,7 @@ import {
 	refreshAnthropicBankedResetsForAccount,
 	refreshCodexResetCreditsForAccount,
 	refreshCodexUsageForAccount,
+	resolveUsageCeiling,
 	restartUsagePollingForAccount,
 	sessionCacheStore,
 } from "@clankermux/proxy";
@@ -94,6 +97,8 @@ import type {
 	LoadBalancingStrategy,
 	RateLimitReason,
 	StaleUsageInfo,
+	UsageCeilingHold,
+	UsageCeilings,
 	UsageExhaustionBinding,
 } from "@clankermux/types";
 import {
@@ -104,6 +109,9 @@ import {
 	supportsCustomEndpoint,
 	supportsOAuth,
 	supportsUsagePolling,
+	USAGE_CEILING_MAX_PCT,
+	USAGE_CEILING_MIN_PCT,
+	usageCeilingsOf,
 	usdToMicros,
 } from "@clankermux/types";
 import {
@@ -551,6 +559,9 @@ export async function listAccountResponses(
 			billing_type: string | null;
 			pause_reason: string | null;
 			notes: string | null;
+			usage_ceiling_5h_pct: number | null;
+			usage_ceiling_weekly_pct: number | null;
+			has_api_key: 0 | 1;
 			renewal_anchor: string | null;
 			renewal_anchor_source: string | null;
 			renewal_cadence: string | null;
@@ -611,6 +622,9 @@ export async function listAccountResponses(
 					billing_type,
 					pause_reason,
 					notes,
+					usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct,
+					CASE WHEN NULLIF(TRIM(api_key), '') IS NOT NULL THEN 1 ELSE 0 END as has_api_key,
 					renewal_anchor,
 					renewal_anchor_source,
 					renewal_cadence,
@@ -690,6 +704,8 @@ export async function listAccountResponses(
 					session_start: a.session_start ? Number(a.session_start) : null,
 					priority: a.priority,
 					auto_fallback_enabled: !!a.auto_fallback_enabled,
+					usage_ceiling_5h_pct: a.usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct: a.usage_ceiling_weekly_pct,
 				}) as Account,
 		);
 		const primaryId = peekPrimaryAccountId(
@@ -910,7 +926,11 @@ export async function listAccountResponses(
 		// service appends this poll reading at its own observation time.
 		const predictionByAccount = await buildPredictionsForAccounts(
 			dbOps,
-			accounts.map((a) => ({ id: a.id, provider: a.provider ?? null })),
+			accounts.map((a) => ({
+				id: a.id,
+				provider: a.provider ?? null,
+				usage_ceiling_5h_pct: a.usage_ceiling_5h_pct,
+			})),
 			routingFreshUsageByAccount,
 			now,
 		);
@@ -1295,6 +1315,7 @@ export async function listAccountResponses(
 						// unknown provider takes no provider-specific branch.
 						account.provider ?? "",
 						subscriptionBudgetEndMs,
+						usageCeilingsOf(account),
 					);
 					usageThrottledUntil = usageThrottleStatus.throttleUntil;
 					usageThrottledWindows = usageThrottleStatus.throttledWindows;
@@ -1447,6 +1468,27 @@ export async function listAccountResponses(
 						account.refresh_token !== account.access_token, // API-key providers store key in both fields
 					billingType: account.billing_type,
 					notes: account.notes,
+					usageCeilings: usageCeilingsOf(account),
+					usageCeilingCapabilities: usageCeilingCapabilities(
+						{
+							provider,
+							access_token: account.access_token,
+							refresh_token: account.refresh_token,
+							custom_endpoint: account.custom_endpoint,
+							// Only its presence matters; this SELECT leaves the key out.
+							api_key: account.has_api_key ? "(set)" : null,
+						},
+						buildUsageCeilingEvidence({
+							provider,
+							view: liveUsageViewByAccount.get(account.id) ?? null,
+							now: viewReadAt,
+							freshForMs: UI_STALE_HORIZON_MS,
+						}),
+					),
+					usageCeilingHolds: usageCeilingHoldsFor(
+						{ ...account, provider },
+						viewReadAt,
+					),
 					renewalAnchor: account.renewal_anchor ?? null,
 					renewalAnchorSource:
 						(account.renewal_anchor_source as
@@ -1637,6 +1679,156 @@ export function createAccountNotesUpdateHandler(dbOps: DatabaseOperations) {
 			}
 			return errorResponse(
 				InternalServerError("Failed to update account notes"),
+			);
+		}
+	};
+}
+
+/**
+ * The account's ceiling blockers, from the resolver routing uses. No request
+ * family is given, so every scoped hold is listed with its family.
+ */
+function usageCeilingHoldsFor(
+	account: {
+		id: string;
+		provider: string;
+		usage_ceiling_5h_pct: number | null;
+		usage_ceiling_weekly_pct: number | null;
+	},
+	now: number,
+): UsageCeilingHold[] {
+	const evaluation = resolveUsageCeiling(account, null, now);
+	if (!evaluation) return [];
+	const ceilings = usageCeilingsOf(account);
+	return evaluation.blockers.map((blocker) => ({
+		axis: blocker.axis,
+		family: blocker.family ?? null,
+		reason: blocker.reason,
+		ceilingPct:
+			blocker.axis === "five_hour" ? ceilings.fiveHourPct : ceilings.weeklyPct,
+		utilizationPct: blocker.utilization,
+		resetAt: blocker.resetAtMs,
+	}));
+}
+
+/** One ceiling field: an integer percent in range, or null to clear it. */
+function parseUsageCeilingPct(value: unknown, field: string): number | null {
+	if (value === undefined)
+		throw new ValidationError(`${field} is required (null clears it)`, field);
+	if (value === null) return null;
+	if (
+		typeof value !== "number" ||
+		!Number.isInteger(value) ||
+		value < USAGE_CEILING_MIN_PCT ||
+		value > USAGE_CEILING_MAX_PCT
+	) {
+		throw new ValidationError(
+			`${field} must be an integer from ${USAGE_CEILING_MIN_PCT} to ${USAGE_CEILING_MAX_PCT}, or null`,
+			field,
+			value,
+		);
+	}
+	return value;
+}
+
+/**
+ * Create an account usage-ceiling update handler. The body names both
+ * ceilings, `{ fiveHourPct, weeklyPct }`, each an integer percent or null for
+ * none. A ceiling the account cannot enforce is refused: one on a window the
+ * account verifiably lacks (Ultra or Codex 5h), or any on an account whose
+ * usage nothing reads. Clearing is always allowed, so a ceiling left behind by
+ * a plan or endpoint change can still be removed.
+ */
+export function createAccountUsageCeilingUpdateHandler(
+	dbOps: DatabaseOperations,
+) {
+	return async (req: Request, accountId: string): Promise<Response> => {
+		try {
+			let body: unknown;
+			try {
+				body = await req.json();
+			} catch {
+				return errorResponse(BadRequest("Request body must be JSON"));
+			}
+			const fields = (body ?? {}) as Record<string, unknown>;
+			const ceilings: UsageCeilings = {
+				fiveHourPct: parseUsageCeilingPct(fields.fiveHourPct, "fiveHourPct"),
+				weeklyPct: parseUsageCeilingPct(fields.weeklyPct, "weeklyPct"),
+			};
+
+			const account = await dbOps.getAdapter().get<{
+				provider: string | null;
+				access_token: string | null;
+				refresh_token: string | null;
+				api_key: string | null;
+				custom_endpoint: string | null;
+			}>(
+				"SELECT provider, access_token, refresh_token, api_key, custom_endpoint FROM accounts WHERE id = ?",
+				[accountId],
+			);
+			if (!account) {
+				return errorResponse(NotFound("Account not found"));
+			}
+
+			const provider = account.provider || "anthropic";
+			const now = Date.now();
+			const capabilities = usageCeilingCapabilities(
+				account,
+				buildUsageCeilingEvidence({
+					provider,
+					view: usageCache.peekUsageView(
+						accountId,
+						provider,
+						now,
+						UI_STALE_HORIZON_MS,
+					),
+					now,
+					freshForMs: UI_STALE_HORIZON_MS,
+				}),
+			);
+			if (ceilings.fiveHourPct !== null && !capabilities.fiveHour) {
+				return errorResponse(
+					BadRequest(
+						capabilities.usageTracked
+							? "This account has no 5-hour window to cap"
+							: "This account's usage is not tracked, so it cannot have a ceiling",
+					),
+				);
+			}
+			if (ceilings.weeklyPct !== null && !capabilities.weekly) {
+				return errorResponse(
+					BadRequest(
+						capabilities.usageTracked
+							? "This account has no weekly window to cap"
+							: "This account's usage is not tracked, so it cannot have a ceiling",
+					),
+				);
+			}
+
+			await dbOps.setAccountUsageCeilings(accountId, ceilings);
+			// A ceiling near the current reading should poll actively now, not
+			// after the idle sleep in progress.
+			void usageCache
+				.reconsiderPollCadence(accountId)
+				.catch((error) =>
+					log.warn(
+						`Usage poll cadence re-check failed for ${accountId}`,
+						error,
+					),
+				);
+
+			return jsonResponse({
+				success: true,
+				usageCeilings: ceilings,
+				usageCeilingCapabilities: capabilities,
+			});
+		} catch (error) {
+			if (error instanceof ValidationError) {
+				return errorResponse(BadRequest(error.message));
+			}
+			log.error("Account usage-ceiling update error:", error);
+			return errorResponse(
+				InternalServerError("Failed to update account usage ceilings"),
 			);
 		}
 	};

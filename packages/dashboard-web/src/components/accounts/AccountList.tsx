@@ -38,6 +38,7 @@ interface AccountListProps {
 	onRemove: (account: Account) => void;
 	onRename: (account: Account) => void;
 	onPriorityChange: (account: Account) => void;
+	onUsageCeilingChange: (account: Account) => void;
 	onSaveNotes: (account: Account, notes: string | null) => void | Promise<void>;
 	onRenewalChange: (account: Account) => void;
 	onRecordPayment: (account: Account) => void;
@@ -73,6 +74,7 @@ export function AccountList({
 	onRemove,
 	onRename,
 	onPriorityChange,
+	onUsageCeilingChange,
 	onSaveNotes,
 	onRenewalChange,
 	onRecordPayment,
@@ -180,6 +182,7 @@ export function AccountList({
 					onRemove={onRemove}
 					onRename={onRename}
 					onPriorityChange={onPriorityChange}
+					onUsageCeilingChange={onUsageCeilingChange}
 					onSaveNotes={onSaveNotes}
 					onRenewalChange={onRenewalChange}
 					onRecordPayment={onRecordPayment}

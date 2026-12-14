@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { usageCache } from "@clankermux/providers";
 import { makeAccount as canonicalAccount } from "@clankermux/test-support";
 import {
 	type Account,
@@ -438,5 +439,50 @@ describe("Codex in-band failure: hold and retry the same account", () => {
 			"Bearer second",
 		]);
 		expect(body).toBe(healthySse);
+	});
+
+	it("keeps the failed send's terminal when the usage ceiling refuses the held retry", async () => {
+		const { first } = makePair();
+		usageCache.set(first.id, {
+			seven_day: {
+				utilization: 60,
+				resets_at: new Date(Date.now() + 86_400_000).toISOString(),
+			},
+		} as never);
+		try {
+			const ctx = makeContext([first]);
+			const calls: string[] = [];
+			installFetch(
+				{
+					"Bearer first": [
+						() => {
+							// Reached during the hold.
+							first.usage_ceiling_weekly_pct = 50;
+							return codexResponse(errorFirstSse);
+						},
+					],
+				},
+				calls,
+			);
+
+			// The in-band failure was sent and answered, so the ceiling 429,
+			// which says nothing was sent, does not answer for it.
+			await expect(callHandleProxy(makeRequest(), ctx)).rejects.toThrow(
+				"All accounts failed",
+			);
+
+			expect(calls).toEqual(["Bearer first"]);
+			const synthetic = (
+				ctx.requestRecorder as unknown as {
+					recordSynthetic: ReturnType<typeof mock>;
+				}
+			).recordSynthetic.mock.calls as unknown[][];
+			expect(synthetic.map((c) => c[2])).toEqual(["all_accounts_failed"]);
+			expect(
+				(synthetic[0][0] as { failoverAttempts: number }).failoverAttempts,
+			).toBe(1);
+		} finally {
+			usageCache.delete(first.id);
+		}
 	});
 });

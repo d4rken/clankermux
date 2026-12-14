@@ -18,6 +18,12 @@ export interface UsagePrediction {
 	resetsAtMs: number | null;
 	willExhaustBeforeReset: boolean;
 	lowConfidence: boolean;
+	/**
+	 * The utilization `etaExhaustMs`, `willExhaustBeforeReset` and the
+	 * `exhausted` state are measured against: the account's usage ceiling.
+	 * Absent means 100.
+	 */
+	targetPct?: number;
 }
 
 export interface AccountUsagePrediction {

@@ -30,7 +30,11 @@ and costs remain in historical endpoints. `constrainedAccounts` includes enabled
 accounts paused for an expired subscription or by the operator; it does not mean
 that the provider blocked them. Account availability distinguishes
 `payment_required` from `blocked`, and a subscription lapse remains
-`paused` with reason `subscription_expired`.
+`paused` with reason `subscription_expired`. An account its owner's usage
+ceiling holds from every request is `blocked` with reason `usage_ceiling`;
+`availableAt` is the latest lift of everything holding it, and null while its
+usage is unknown. A ceiling on one model family's window leaves the account
+available and constrains only that family's workload.
 
 Each workload has two independently timestamped sections:
 
@@ -145,7 +149,10 @@ window, and neither does a Codex account.
 
 Window forecast outcomes are `exhausted`, `exhausts_before_reset`,
 `lasts_until_reset`, `unknown` or `other`. An extrapolation after reset is not
-published as exhaustion. `quality` and `reason` explain whether evidence is
+published as exhaustion. Every forecast states `targetPct`, the utilization the
+window counts as spent at: the usage ceiling the account's owner set on it, or
+100 without one. A window at or past its target is `exhausted`, so 60% under a
+60% ceiling is spent. `quality` and `reason` explain whether evidence is
 usable. Learning reasons are `no_usage`, `unstarted` and `short_history`.
 `reassessAt` is the earliest useful fresh reading for short history, never an
 automatic readiness promise. Stale, missing and reset-elapsed evidence cannot

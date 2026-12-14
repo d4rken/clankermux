@@ -10,6 +10,7 @@ import {
 	earliestExclusionRecoveryMs,
 	evaluateDefaultCandidates,
 	gateHoldsForAccounts,
+	gateRecoveryByAccountMs,
 	peekPrimaryAccountId,
 } from "../peek-primary";
 import {
@@ -706,5 +707,138 @@ describe("gateHoldsForAccounts", () => {
 		gateHoldsForAccounts([a], throttleEnabledConfig, now);
 
 		expect(usageCache.peek("anthropicA")).not.toBeNull();
+	});
+});
+
+describe("usage ceilings", () => {
+	afterEach(() => {
+		usageCache.delete("anthropicA");
+		usageCache.delete("anthropicB");
+	});
+
+	function seed(id: string, fiveHour: number, weekly: number, now: number) {
+		usageCache.set(id, {
+			five_hour: {
+				utilization: fiveHour,
+				resets_at: new Date(now + 2 * 3_600_000).toISOString(),
+			},
+			seven_day: {
+				utilization: weekly,
+				resets_at: new Date(now + 90 * 3_600_000).toISOString(),
+			},
+		} as AnthropicUsageData);
+	}
+
+	it("drops an account held at its ceiling and dates it by its latest blocker", () => {
+		const now = Date.now();
+		const held = makeAccount({
+			id: "anthropicA",
+			usage_ceiling_5h_pct: 50,
+			usage_ceiling_weekly_pct: 50,
+		});
+		const free = makeAccount({ id: "anthropicB" });
+		seed("anthropicA", 60, 70, now);
+		const evaluation = evaluateDefaultCandidates(
+			[held, free],
+			makeStrategy([held, free]),
+			throttleDisabledConfig,
+			now,
+		);
+		expect(evaluation.candidateIds).toEqual(["anthropicB"]);
+		const [exclusion] = evaluation.exclusions;
+		expect(exclusion.reason).toBe("usage_ceiling");
+		// Both windows must clear, so the weekly reset dates the recovery.
+		expect(exclusion.recoversAtMs).toBeGreaterThan(now + 80 * 3_600_000);
+	});
+
+	it("holds an account whose ceilinged usage is unknown with no recovery", () => {
+		const now = Date.now();
+		const held = makeAccount({
+			id: "anthropicA",
+			usage_ceiling_weekly_pct: 50,
+		});
+		const holds = gateHoldsForAccounts([held], throttleDisabledConfig, now);
+		expect(holds).toEqual([
+			{ accountId: "anthropicA", reason: "usage_ceiling", recoversAtMs: null },
+		]);
+		expect(gateRecoveryByAccountMs(holds).get("anthropicA")).toBeNull();
+		expect(earliestExclusionRecoveryMs(holds)).toBeNull();
+	});
+
+	// Weekly at 50%: 50 points to 100, 10 to a ceiling of 60. The liveness
+	// reserve's non-protected band is 20 points.
+	it("reserves the tail below a weekly ceiling for pool liveness", () => {
+		const now = Date.now();
+		const capped = makeAccount({
+			id: "anthropicA",
+			usage_ceiling_weekly_pct: 60,
+		});
+		const peer = makeAccount({ id: "anthropicB" });
+		seed("anthropicA", 0, 50, now);
+		seed("anthropicB", 0, 20, now);
+		const strategy = makeStrategy([capped, peer]);
+		const evaluation = evaluateDefaultCandidates(
+			[capped, peer],
+			strategy,
+			throttleDisabledConfig,
+			now,
+		);
+		expect(evaluation.livenessReservedIds).toEqual(["anthropicA"]);
+		expect(evaluation.candidateIds).toEqual(["anthropicB", "anthropicA"]);
+
+		const uncapped = makeAccount({ id: "anthropicA" });
+		expect(
+			evaluateDefaultCandidates(
+				[uncapped, peer],
+				makeStrategy([uncapped, peer]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual([]);
+	});
+
+	it("does not count a peer as absorbing past what its ceiling leaves", () => {
+		const now = Date.now();
+		const reserved = makeAccount({ id: "anthropicA" });
+		seed("anthropicA", 0, 95, now);
+		seed("anthropicB", 0, 50, now);
+		const capped = makeAccount({
+			id: "anthropicB",
+			usage_ceiling_weekly_pct: 60,
+		});
+		expect(
+			evaluateDefaultCandidates(
+				[reserved, capped],
+				makeStrategy([reserved, capped]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual([]);
+
+		const uncapped = makeAccount({ id: "anthropicB" });
+		expect(
+			evaluateDefaultCandidates(
+				[reserved, uncapped],
+				makeStrategy([reserved, uncapped]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual(["anthropicA"]);
+	});
+
+	it("keeps an account undated when one of its gates is undated", () => {
+		expect(
+			gateRecoveryByAccountMs([
+				{ accountId: "a", reason: "provider_overload", recoversAtMs: 5_000 },
+				{ accountId: "a", reason: "usage_ceiling", recoversAtMs: null },
+				{ accountId: "a", reason: "usage_throttled", recoversAtMs: 9_000 },
+				{ accountId: "b", reason: "usage_ceiling", recoversAtMs: 7_000 },
+			]),
+		).toEqual(
+			new Map<string, number | null>([
+				["a", null],
+				["b", 7_000],
+			]),
+		);
 	});
 });

@@ -86,6 +86,8 @@ export function makeAccount(overrides: Partial<Account> = {}): Account {
 		billing_type: null,
 		pause_reason: null,
 		notes: null,
+		usage_ceiling_5h_pct: null,
+		usage_ceiling_weekly_pct: null,
 		refresh_token_issued_at: null,
 		refresh_token_expires_at: null,
 		renewal_anchor: null,

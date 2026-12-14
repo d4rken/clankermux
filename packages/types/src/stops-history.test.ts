@@ -33,6 +33,16 @@ describe("classifyStopCause", () => {
 		);
 	});
 
+	it("files a usage-ceiling refusal as its own blocked cause", () => {
+		// The owner's reserve, not a spent pool: counting it as quota exhaustion
+		// would size the pool for capacity nobody may use.
+		expect(classifyStopCause("usage_ceiling", 429)).toBe("usage_ceiling");
+		expect(classifyRequestOutcomeCause("usage_ceiling", 429)).toBe(
+			"usage_ceiling",
+		);
+		expect(outcomeForCause("usage_ceiling")).toBe("blocked");
+	});
+
 	it("separates family-weekly exhaustion from pool exhaustion", () => {
 		// These are the 125 production blocks that were all one model family
 		// while the accounts had account-wide headroom. Folding them into

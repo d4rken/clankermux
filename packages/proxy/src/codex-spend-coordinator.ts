@@ -1,4 +1,5 @@
 import {
+	hasUsageCeiling,
 	PAUSE_REASON_NEEDS_REAUTH,
 	PAUSE_REASON_SUBSCRIPTION_EXPIRED,
 } from "@clankermux/core";
@@ -17,12 +18,13 @@ import {
 	sendCodexNativePing,
 	usageCache,
 } from "@clankermux/providers";
-import type {
-	Account,
-	CodexRateLimitResetCreditConsumeRequest,
-	CodexRateLimitResetCreditConsumeResult,
-	CodexResetCreditEventStatus,
-	InternalDispatchSpendRow,
+import {
+	type Account,
+	type CodexRateLimitResetCreditConsumeRequest,
+	type CodexRateLimitResetCreditConsumeResult,
+	type CodexResetCreditEventStatus,
+	type InternalDispatchSpendRow,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { invalidateCodexObservations } from "./codex-observation-fence";
 import {
@@ -41,6 +43,7 @@ import {
 	getValidAccessToken,
 	refreshAccessTokenSafe,
 } from "./handlers/token-manager";
+import { isHeldAtUsageCeiling } from "./usage-ceiling";
 
 const log = new Logger("CodexSpendCoordinator");
 
@@ -134,6 +137,11 @@ export interface CodexSpendCoordinatorDeps {
 	getProvider?: typeof getProvider;
 }
 
+/** The scheduled poll read a free read in flight belongs to, if any. */
+interface UsageReadOrigin {
+	pollRead: symbol | null;
+}
+
 /**
  * The single authority for Codex usage acquisition. Two distinct transports:
  *
@@ -180,7 +188,7 @@ export class CodexSpendCoordinator {
 	 */
 	private readonly readInflight = new Map<
 		string,
-		Promise<CodexUsageRefreshOutcome>
+		{ promise: Promise<CodexUsageRefreshOutcome>; origin: UsageReadOrigin }
 	>();
 	/**
 	 * Per-account monotonic ISSUE counter for the cross-transport application
@@ -454,6 +462,20 @@ export class CodexSpendCoordinator {
 				await metadataRead;
 			} catch {
 				// The consume attempt remains valid even if the preceding read failed.
+			}
+		}
+
+		// Last look before the mutation, after every await above: an account
+		// given a usage ceiling meanwhile never auto-applies. Nothing has been
+		// sent, so the applier may withdraw a fresh claim.
+		if (request.autoApply) {
+			const current = await this.ctx.dbOps.getAccount(accountId);
+			if (current && hasUsageCeiling(usageCeilingsOf(current))) {
+				return {
+					status: "failed",
+					message: `Auto-apply is off for '${account.name}' while it has a usage ceiling`,
+					notSent: true,
+				};
 			}
 		}
 
@@ -807,15 +829,27 @@ export class CodexSpendCoordinator {
 	 * usage cache. Concurrent callers for the same account share ONE physical GET
 	 * via {@link readInflight} (a SEPARATE map from the spend dedup — a read can
 	 * never join or authorize a native-ping spend). Never spends quota.
+	 *
+	 * `pollRead` names a scheduled poll's read; the reading this read writes
+	 * carries it to the usage cache. A poll that joins an unnamed read in
+	 * flight names it: the poll re-arms after it.
 	 */
-	async readUsageStatus(accountId: string): Promise<CodexUsageRefreshOutcome> {
+	async readUsageStatus(
+		accountId: string,
+		pollRead: symbol | null = null,
+	): Promise<CodexUsageRefreshOutcome> {
 		const existing = this.readInflight.get(accountId);
-		if (existing) return existing;
+		if (existing) {
+			if (pollRead !== null && existing.origin.pollRead === null)
+				existing.origin.pollRead = pollRead;
+			return existing.promise;
+		}
 
-		const promise = this.runUsageStatusRead(accountId);
-		this.readInflight.set(accountId, promise);
+		const origin: UsageReadOrigin = { pollRead };
+		const promise = this.runUsageStatusRead(accountId, origin);
+		this.readInflight.set(accountId, { promise, origin });
 		this.settleInflight(promise, () => {
-			if (this.readInflight.get(accountId) === promise) {
+			if (this.readInflight.get(accountId)?.promise === promise) {
 				this.readInflight.delete(accountId);
 			}
 		});
@@ -824,6 +858,7 @@ export class CodexSpendCoordinator {
 
 	private async runUsageStatusRead(
 		accountId: string,
+		origin: UsageReadOrigin,
 	): Promise<CodexUsageRefreshOutcome> {
 		const account = await this.ctx.dbOps.getAccount(accountId);
 		if (!account || account.disabled) {
@@ -1016,6 +1051,7 @@ export class CodexSpendCoordinator {
 		const observation = this.applyCodexUsageStatus(account, status, this.ctx, {
 			requestAccounting: "none",
 			observationStartedAtMs: issuedAtMs,
+			pollRead: origin.pollRead,
 		});
 
 		// Strictly additive metadata, on the credentials this read just proved
@@ -1216,12 +1252,20 @@ export class CodexSpendCoordinator {
 		//    the prime must be suppressed WITHOUT issuing a request. A joined
 		//    manual-refresh cause is explicit operator consent and authorizes the
 		//    single request even if scheduling was disabled meanwhile.
+		//    The same consent overrides the usage ceiling, which holds back
+		//    automatic spends only.
 		if (!causes.has("manual-refresh")) {
 			const fresh = await this.ctx.dbOps.getAccount(accountId);
 			if (fresh?.disabled || !fresh?.auto_refresh_enabled) {
 				return {
 					status: "skipped",
 					reason: `Scheduled priming suppressed for '${account.name}': auto-refresh disabled`,
+				};
+			}
+			if (isHeldAtUsageCeiling(fresh)) {
+				return {
+					status: "skipped",
+					reason: `Scheduled priming suppressed for '${account.name}': held at its usage ceiling`,
 				};
 			}
 		}

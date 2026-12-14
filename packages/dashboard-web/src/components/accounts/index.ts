@@ -6,6 +6,7 @@ export { AccountModelPermissionsDialog } from "./AccountModelPermissionsDialog";
 export { AccountPolicyChips } from "./AccountPolicyChips";
 export { AccountPriorityDialog } from "./AccountPriorityDialog";
 export { AccountRenewalDialog } from "./AccountRenewalDialog";
+export { AccountUsageCeilingDialog } from "./AccountUsageCeilingDialog";
 export { AnthropicReauthDialog } from "./AnthropicReauthDialog";
 export { AuthorizationHandoff } from "./AuthorizationHandoff";
 export { CodexReauthDialog } from "./CodexReauthDialog";

@@ -24,6 +24,7 @@ import {
 	createAccountResetStickinessHandler,
 	createAccountResumeHandler,
 	createAccountsListHandler,
+	createAccountUsageCeilingUpdateHandler,
 	createAlibabaCodingPlanAccountAddHandler,
 	createAnthropicCompatibleAccountAddHandler,
 	createGrokAccountAddHandler,
@@ -961,6 +962,15 @@ export class APIRouter {
 					req,
 					url,
 				);
+			}
+			// Account usage ceilings
+			if (path.endsWith("/usage-ceiling") && method === "POST") {
+				const usageCeilingHandler = createAccountUsageCeilingUpdateHandler(
+					this.context.dbOps,
+				);
+				return await this.wrapHandler((req) =>
+					usageCeilingHandler(req, accountId),
+				)(req, url);
 			}
 			// Account auto-fallback toggle
 			if (path.endsWith("/auto-fallback") && method === "POST") {

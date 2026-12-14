@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { usageCache } from "@clankermux/providers";
 import {
 	makeAccount as canonicalAccount,
@@ -1702,5 +1710,183 @@ describe("burst-retry hold integration (handleProxy)", () => {
 		// re-probing a window that is already spent.
 		expect(res.status).toBe(503);
 		expect(upstreamCalls).toBe(0);
+	});
+	it("a ceiling the re-probe's send refuses before anything was sent answers with the ceiling 429, not the burst give-up", async () => {
+		const held = makeAccount({ id: "held", name: "Cache" });
+		seedFreshHeadroom("held");
+		// A concurrent request tripped the marker: the hold is entered with no
+		// first attempt of this request's own.
+		markAnthropicBurstThrottle();
+		let upstreamCalls = 0;
+		globalThis.fetch = mockFetch(
+			mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!isProxyCall(input)) return originalFetch(input as never, init);
+				upstreamCalls += 1;
+				return ok200();
+			}),
+		);
+		const ctx = makeContext([held], "held");
+		(ctx as unknown as { strategy: unknown }).strategy =
+			makeStrategyHit("held");
+		// The re-probe's own last read finds the owner's ceiling.
+		(ctx.dbOps as unknown as { getAccount: unknown }).getAccount = mock(
+			async (id: string) =>
+				id === "held" ? { ...held, usage_ceiling_5h_pct: 30 } : null,
+		);
+
+		const res = await callHandleProxy(
+			makeRequest(),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+
+		expect(upstreamCalls).toBe(0);
+		expect(res.status).toBe(429);
+		expect(res.headers.get("x-clankermux-pool-status")).toBe("usage-ceiling");
+		expect(res.headers.get("x-clankermux-burst-retry")).toBeNull();
+		const synthetic = (
+			ctx.requestRecorder as unknown as {
+				recordSynthetic: ReturnType<typeof mock>;
+			}
+		).recordSynthetic.mock.calls as unknown[][];
+		expect(synthetic.map((c) => c[2])).toEqual(["usage_ceiling"]);
+		expect(
+			(synthetic[0][0] as { failoverAttempts: number }).failoverAttempts,
+		).toBe(0);
+		const { routingAttempts } = await import("./fixtures/routing-harness");
+		expect(
+			routingAttempts(ctx).map((a) => [a.kind, a.status, a.error]),
+		).toEqual([["local_reject", 429, "usage_ceiling"]]);
+	});
+
+	it("a ceiling reached during the hold's wait, before any re-probe, answers with the ceiling 429", async () => {
+		const held = makeAccount({
+			id: "held",
+			name: "Cache",
+			usage_ceiling_5h_pct: 50,
+		});
+		seedFreshHeadroom("held");
+		// A concurrent request tripped the marker: the hold is entered with no
+		// first attempt of this request's own.
+		markAnthropicBurstThrottle();
+		let upstreamCalls = 0;
+		globalThis.fetch = mockFetch(
+			mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!isProxyCall(input)) return originalFetch(input as never, init);
+				upstreamCalls += 1;
+				return ok200();
+			}),
+		);
+		const ctx = makeContext([held], "held");
+		(ctx as unknown as { strategy: unknown }).strategy =
+			makeStrategyHit("held");
+		// Every wait is the full jitter, long enough to change the reading in.
+		const random = spyOn(Math, "random").mockReturnValue(1);
+		try {
+			const { handleProxy } = await import("./fixtures/routing-harness");
+			const pending = handleProxy(
+				makeRequest(),
+				new URL("https://proxy.local/v1/messages"),
+				ctx,
+				undefined,
+				undefined,
+				false,
+				{ ...HOLD_TIMING_OVERRIDE, jitterMs: 300 },
+			);
+			while (getActiveHoldCount() === 0) await Bun.sleep(1);
+			// The owner's use elsewhere crosses the 5h ceiling mid-wait.
+			usageCache.set("held", {
+				five_hour: {
+					utilization: 60,
+					resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+				},
+				seven_day: {
+					utilization: 20,
+					resets_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+				},
+			} as never);
+			const res = await pending;
+
+			expect(upstreamCalls).toBe(0);
+			expect(res.status).toBe(429);
+			expect(res.headers.get("x-clankermux-pool-status")).toBe("usage-ceiling");
+			expect(res.headers.get("x-clankermux-burst-retry")).toBeNull();
+			expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+			const synthetic = (
+				ctx.requestRecorder as unknown as {
+					recordSynthetic: ReturnType<typeof mock>;
+				}
+			).recordSynthetic.mock.calls as unknown[][];
+			expect(synthetic.map((c) => c[2])).toEqual(["usage_ceiling"]);
+			expect(
+				(synthetic[0][0] as { failoverAttempts: number }).failoverAttempts,
+			).toBe(0);
+		} finally {
+			random.mockRestore();
+		}
+	});
+
+	it("a ceiling reached after the burst 429 keeps the burst give-up: that 429 was sent", async () => {
+		const held = makeAccount({ id: "held", name: "Cache" });
+		seedFreshHeadroom("held");
+		let upstreamCalls = 0;
+		globalThis.fetch = mockFetch(
+			mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!isProxyCall(input)) return originalFetch(input as never, init);
+				upstreamCalls += 1;
+				// The owner's use crosses the 5h ceiling with this very send.
+				held.usage_ceiling_5h_pct = 30;
+				return rl429({ "x-should-retry": "true" });
+			}),
+		);
+		const ctx = makeContext([held], "held");
+		(ctx as unknown as { strategy: unknown }).strategy =
+			makeStrategyHit("held");
+
+		const res = await callHandleProxy(
+			makeRequest(),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+
+		// The hold re-probed nothing, and the 429 the request did receive answers.
+		expect(upstreamCalls).toBe(1);
+		expect(res.status).toBe(429);
+		expect(res.headers.get("x-clankermux-burst-retry")).toBe("exhausted");
+		expect(res.headers.get("x-clankermux-pool-status")).not.toBe(
+			"usage-ceiling",
+		);
+	});
+	it("storm-degrade: a cooled cache account held at its ceiling is not held for, and the ceiling answers", async () => {
+		const held = makeAccount({
+			id: "held",
+			name: "Cache",
+			rate_limited_until: Date.now() + 30_000,
+			usage_ceiling_5h_pct: 30,
+		});
+		seedFreshHeadroom("held");
+		markAnthropicBurstThrottle();
+		let upstreamCalls = 0;
+		globalThis.fetch = mockFetch(
+			mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!isProxyCall(input)) return originalFetch(input as never, init);
+				upstreamCalls += 1;
+				return ok200();
+			}),
+		);
+		const ctx = makeContext([held], "held");
+
+		const res = await callHandleProxy(
+			makeRequest(),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+
+		// Its cooldown lifting would not make it servable: no hold, no probe,
+		// and the ceiling, not the burst give-up or an exhausted pool, answers.
+		expect(upstreamCalls).toBe(0);
+		expect(res.status).toBe(429);
+		expect(res.headers.get("x-clankermux-pool-status")).toBe("usage-ceiling");
+		expect(res.headers.get("x-clankermux-burst-retry")).toBeNull();
 	});
 });

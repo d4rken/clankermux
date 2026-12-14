@@ -39,6 +39,115 @@ it("keeps Zai weekly pacing active after the short quota resets", () => {
 	).toBeNull();
 });
 
+describe("usage pacing with usage ceilings", () => {
+	const DAY = 24 * 60 * 60 * 1000;
+	const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+	// Two days into the week: even burn to 100 is at 28.6%, to 70 at 20%. The
+	// 5h window is far behind its own pace either way.
+	const data = {
+		five_hour: {
+			utilization: 1,
+			resets_at: new Date(now + 4 * 60 * 60 * 1000).toISOString(),
+		},
+		seven_day: {
+			utilization: 25,
+			resets_at: new Date(now + 5 * DAY).toISOString(),
+		},
+	};
+	const settings = { fiveHourEnabled: true, weeklyEnabled: true };
+
+	it("is on pace to 100 without a ceiling", () => {
+		expect(
+			getUsageThrottleStatus(data, settings, now, "anthropic").throttleUntil,
+		).toBeNull();
+	});
+
+	it("paces the weekly window to the ceiling", () => {
+		const status = getUsageThrottleStatus(
+			data,
+			settings,
+			now,
+			"anthropic",
+			null,
+			{ fiveHourPct: null, weeklyPct: 70 },
+		);
+		expect(status.throttledWindows).toEqual(["seven_day"]);
+		expect(status.throttleUntil).toBeCloseTo(
+			now - 2 * DAY + (25 / 70) * 7 * DAY,
+			-1,
+		);
+	});
+
+	// One hour into the 5h window: even burn to 100 is at 20%, to 50 at 10%.
+	const HOUR = 60 * 60 * 1000;
+	const fiveHourAhead = {
+		five_hour: {
+			utilization: 15,
+			resets_at: new Date(now + 4 * HOUR).toISOString(),
+		},
+		seven_day: {
+			utilization: 1,
+			resets_at: new Date(now + 5 * DAY).toISOString(),
+		},
+	};
+
+	it("paces the 5h window to the 5h ceiling", () => {
+		expect(
+			getUsageThrottleStatus(fiveHourAhead, settings, now, "anthropic")
+				.throttleUntil,
+		).toBeNull();
+		const status = getUsageThrottleStatus(
+			fiveHourAhead,
+			settings,
+			now,
+			"anthropic",
+			null,
+			{ fiveHourPct: 50, weeklyPct: null },
+		);
+		expect(status.throttledWindows).toEqual(["five_hour"]);
+		expect(status.throttleUntil).toBeCloseTo(
+			now - HOUR + (15 / 50) * 5 * HOUR,
+			-1,
+		);
+	});
+
+	it("keeps each ceiling on its own window", () => {
+		// A weekly ceiling leaves the 5h pace at 100, and a 5h ceiling the weekly.
+		expect(
+			getUsageThrottleStatus(fiveHourAhead, settings, now, "anthropic", null, {
+				fiveHourPct: null,
+				weeklyPct: 50,
+			}).throttleUntil,
+		).toBeNull();
+		expect(
+			getUsageThrottleStatus(data, settings, now, "anthropic", null, {
+				fiveHourPct: 70,
+				weeklyPct: null,
+			}).throttleUntil,
+		).toBeNull();
+	});
+
+	it("paces the Zai short window to the 5h ceiling", () => {
+		const quota = (percentage: number, resetAt: number) => ({
+			used: 0,
+			remaining: 0,
+			percentage,
+			resetAt,
+			type: "tokens_limit",
+		});
+		const zai = {
+			time_limit: quota(0, now + 4 * HOUR),
+			tokens_limit: quota(15, now + 4 * HOUR),
+			tokens_limit_weekly: quota(1, now + 5 * DAY),
+		};
+		const status = getUsageThrottleStatus(zai, settings, now, "zai", null, {
+			fiveHourPct: 50,
+			weeklyPct: null,
+		});
+		expect(status.throttledWindows).toEqual(["tokens_limit"]);
+	});
+});
+
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return canonicalAccount({
 		name: "Codex Account",

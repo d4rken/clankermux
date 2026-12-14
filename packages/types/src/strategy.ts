@@ -43,6 +43,26 @@ export interface CapacitySignal {
 	extraUsageUtilization: number | null;
 }
 
+/** The slice of an account a capacity lookup reads: its id and usage ceilings. */
+export type CapacityLookupAccount = Pick<
+	Account,
+	"id" | "provider" | "usage_ceiling_5h_pct" | "usage_ceiling_weekly_pct"
+>;
+
+/** An account's capacity as routing ranks it. */
+export interface RoutingCapacity {
+	/**
+	 * Fresh capacity with every ceilinged window measured to its usage
+	 * ceiling; null without a fresh reading.
+	 */
+	signal: CapacitySignal | null;
+	/**
+	 * Set while a usage ceiling holds the account from every request, with
+	 * when the hold lifts (null when nothing dates it).
+	 */
+	ceilingHold: { recoveryAtMs: number | null } | null;
+}
+
 /**
  * Interface for strategy-specific database operations
  * Allows strategies to interact with the database without direct SQL access
@@ -91,14 +111,13 @@ export interface StrategyStore {
 	): number | null;
 
 	/**
-	 * Get a fresh capacity signal for an account, or null when no fresh usage
-	 * data is available. Used by capacity-aware routing.
+	 * The account's capacity for capacity-aware routing, measured against its
+	 * usage ceilings. `now` is the ranking pass's instant.
 	 */
 	getAccountCapacity?(
-		accountId: string,
-		provider: string,
+		account: CapacityLookupAccount,
 		now: number,
-	): CapacitySignal | null;
+	): RoutingCapacity;
 }
 
 // Load balancing strategy interface

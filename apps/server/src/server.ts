@@ -64,6 +64,7 @@ import {
 	getRepresentativeUtilizationForProvider,
 	USAGE_CACHE_TTL_MS,
 	usageCache,
+	usageCeilingPollPrefersActive,
 } from "@clankermux/providers";
 import {
 	AccountModelPermissionService,
@@ -102,6 +103,7 @@ import {
 	rollbackCapacityRestoredProbePending,
 	sessionProjectCache,
 	setRequestRecorder,
+	setUsageCeilingCadenceSource,
 	startGlobalTokenHealthChecks,
 	startIntegrityScheduler,
 	stopGlobalTokenHealthChecks,
@@ -110,16 +112,19 @@ import {
 	unregisterCodexResetCreditConsumer,
 	unregisterCodexResetCreditsRefresher,
 	unregisterCodexUsageRefresher,
+	usageCeilingRoutingCapacity,
 } from "@clankermux/proxy";
 import { validatePathOrThrow } from "@clankermux/security";
 import {
 	type Account,
-	type CapacitySignal,
+	type CapacityLookupAccount,
 	type LoadBalancingStrategy,
 	type ProviderOverloadStatus,
+	type RoutingCapacity,
 	StrategyName,
 	type StrategyStore,
 	supportsUsagePolling,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { type Server, serve } from "bun";
 import { AffinityPinPersistence } from "./affinity-pin-persistence";
@@ -502,6 +507,22 @@ function startUsagePollingWithRefresh(
 							.getAccount(accountId)
 							.then((a) => a?.last_used ?? null)
 							.catch(() => null),
+					// A ceilinged window only the poll observes, near its ceiling,
+					// polls actively: the owner's own use shows up nowhere else.
+					prefersActiveCadence: (accountId) =>
+						proxyContext.dbOps
+							.getAccount(accountId)
+							.then(
+								(current) =>
+									current !== null &&
+									usageCeilingPollPrefersActive(
+										usageCache,
+										accountId,
+										current.provider,
+										usageCeilingsOf(current),
+										Date.now(),
+									),
+							),
 				},
 			);
 
@@ -1160,16 +1181,19 @@ export default async function startServer(options?: {
 			return getRepresentativeUtilizationForProvider(data, provider);
 		},
 		getAccountCapacity(
-			accountId: string,
-			provider: string,
+			account: CapacityLookupAccount,
 			now: number,
-		): CapacitySignal | null {
-			return getFreshRoutingCapacity(
-				usageCache,
-				accountId,
-				provider,
+		): RoutingCapacity {
+			return usageCeilingRoutingCapacity(
+				account,
+				getFreshRoutingCapacity(
+					usageCache,
+					account.id,
+					account.provider,
+					now,
+					config.getUsagePollIntervalMs() * 2,
+				),
 				now,
-				config.getUsagePollIntervalMs() * 2,
 			);
 		},
 	});
@@ -1433,12 +1457,18 @@ export default async function startServer(options?: {
 				.query<PolledCodexAccount>(
 					"SELECT id, name, access_token, refresh_token, last_used, custom_endpoint FROM accounts WHERE disabled = 0 AND provider = 'codex'",
 				),
-		readUsage: (accountId) => codexSpendCoordinator.readUsageStatus(accountId),
+		readUsage: (accountId, pollRead) =>
+			codexSpendCoordinator.readUsageStatus(accountId, pollRead),
 		peekObservedAtMs: (accountId) =>
 			usageCache.peekWithAge(accountId)?.observedAtMs ?? null,
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
+		notePollCadence: (accountId, cadenceMs, pollRead) =>
+			usageCache.notePollCadence(accountId, cadenceMs, pollRead),
 	});
 	codexUsagePoller.start();
+	setUsageCeilingCadenceSource({
+		activeIntervalMs: () => config.getUsagePollIntervalMs(),
+	});
 
 	// Initialize cache keepalive scheduler
 	cacheKeepaliveScheduler = new CacheKeepaliveScheduler(proxyContext, config);
@@ -2079,6 +2109,7 @@ async function handleGracefulShutdown(signal: string) {
 		if (codexUsagePoller) {
 			codexUsagePoller.stop();
 			codexUsagePoller = null;
+			setUsageCeilingCadenceSource(null);
 		}
 		if (cacheKeepaliveScheduler) {
 			cacheKeepaliveScheduler.stop();

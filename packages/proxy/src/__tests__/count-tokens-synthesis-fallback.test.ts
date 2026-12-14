@@ -149,6 +149,33 @@ describe("count_tokens last-resort synthesis when pool is exhausted", () => {
 		}
 	});
 
+	it("counts locally for an account held at its usage ceiling", async () => {
+		// No usage reading, so the ceiling holds it as usage unknown: a local
+		// count spends nothing and still answers.
+		const fetchMock = mock(async () => {
+			throw new Error("a ceiling-held local count reached the upstream");
+		});
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = mockFetch(fetchMock);
+		try {
+			const ctx = makeContext([
+				makeAccount({ id: "acc-ceiling", usage_ceiling_weekly_pct: 50 }),
+			]);
+			const response = await handleProxy(
+				makeCountTokensRequest(),
+				new URL("https://proxy.local/v1/messages/count_tokens"),
+				ctx,
+			);
+			expect(response.status).toBe(200);
+			expect(response.headers.get("x-clankermux-token-count-source")).toBe(
+				"local-estimate",
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
 	it.each([
 		"paused",
 		"custom-endpoint",

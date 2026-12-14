@@ -241,42 +241,32 @@ export function classifyUsageCard(
 		});
 	} else if (isZaiData && showWeekly) {
 		// Zai model quotas and the separate web-tool quota.
+		type ZaiWindow = { percentage: number | null; resetAt: number | null };
 		const zaiData = usageData as {
-			time_limit?: { percentage: number; resetAt: number } | null;
-			tokens_limit?: { percentage: number; resetAt: number } | null;
-			tokens_limit_weekly?: { percentage: number; resetAt: number } | null;
+			time_limit?: ZaiWindow | null;
+			tokens_limit?: ZaiWindow | null;
+			tokens_limit_weekly?: ZaiWindow | null;
 		};
+		// A null percentage is UNKNOWN, never 0, as for Grok above.
+		const zaiUsage = (zai: ZaiWindow, window: string): UsageDisplay => ({
+			utilization: zai.percentage,
+			window,
+			resetTime: zai.resetAt ? new Date(zai.resetAt).toISOString() : null,
+			...(zai.percentage === null ? { state: "unknown" as const } : {}),
+		});
 
 		// Tokens limit usage (5-hour token quota)
 		if (zaiData.tokens_limit) {
-			usages.push({
-				utilization: zaiData.tokens_limit.percentage,
-				window: "tokens_limit",
-				resetTime: zaiData.tokens_limit.resetAt
-					? new Date(zaiData.tokens_limit.resetAt).toISOString()
-					: null,
-			});
+			usages.push(zaiUsage(zaiData.tokens_limit, "tokens_limit"));
 		}
 
 		if (zaiData.tokens_limit_weekly) {
-			usages.push({
-				utilization: zaiData.tokens_limit_weekly.percentage,
-				window: "tokens_limit_weekly",
-				resetTime: zaiData.tokens_limit_weekly.resetAt
-					? new Date(zaiData.tokens_limit_weekly.resetAt).toISOString()
-					: null,
-			});
+			usages.push(zaiUsage(zaiData.tokens_limit_weekly, "tokens_limit_weekly"));
 		}
 
 		// TIME_LIMIT covers web tools, not model usage.
 		if (zaiData.time_limit) {
-			usages.push({
-				utilization: zaiData.time_limit.percentage,
-				window: "time_limit",
-				resetTime: zaiData.time_limit.resetAt
-					? new Date(zaiData.time_limit.resetAt).toISOString()
-					: null,
-			});
+			usages.push(zaiUsage(zaiData.time_limit, "time_limit"));
 		}
 	} else if (hasAnthropicStyleData && showWeekly) {
 		// Anthropic usage data - show 5-hour and weekly usage

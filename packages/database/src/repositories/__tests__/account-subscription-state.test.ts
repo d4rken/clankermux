@@ -58,6 +58,8 @@ function makeDb(): { db: Database; repo: AccountRepository } {
 			refresh_token_expires_at INTEGER,
 			consecutive_rate_limits INTEGER DEFAULT 0,
 			notes TEXT,
+			usage_ceiling_5h_pct INTEGER,
+			usage_ceiling_weekly_pct INTEGER,
 			renewal_anchor TEXT,
 			renewal_anchor_source TEXT,
 			renewal_cadence TEXT,

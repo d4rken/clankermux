@@ -264,6 +264,7 @@ export function AccountUtilizationCard({
 												servableClassFor(account.provider).classId,
 											) ?? []
 										}
+										usageCeilings={account.usageCeilings}
 										inlineProjection
 									/>
 									{extraSpend && !status.isOnCredits && (

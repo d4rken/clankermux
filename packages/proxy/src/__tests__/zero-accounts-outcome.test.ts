@@ -168,6 +168,11 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 		contextExcludedAccounts,
 		familyWeeklyExcludedAccounts,
 		familyWeeklyPacedAccounts,
+		usageCeilingExcludedAccounts: [],
+		isUsageCeilingHeld: () => false,
+		excludeIfUsageCeilingHeld: () => false,
+		fitsContextUnmargined: () => true,
+		stoppedOtherThanByUsageCeiling: () => false,
 		softDemotionReasons: new Map<string, string>(),
 	} as unknown as AdmissionGates;
 
@@ -182,6 +187,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 		burstAttemptedAccountId: null,
 		burstHoldDeclined: false,
 		burstHeldAccountForGiveUp: null,
+		burstHoldEndedAtUsageCeiling: false,
 		burstHeldId: null,
 		...holds,
 	} as unknown as RecoveryHolds;
@@ -219,14 +225,16 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 			recorded.push(error);
 		},
 		// No real upstream attempt is made through this harness.
-		getUpstreamAttempts: () => 0,
+		getDispatchedAttempts: () => 0,
 		createProviderOverloadedResponse: async () =>
 			new Response("{}", { status: 529 }),
 		logFinalOrderOnce: () => {},
 		attemptThroughProbeGate: async (_account, attempt) => ({
-			response: await attempt(),
+			response: await attempt(0),
 			suppressed: false,
 		}),
+		noteAttemptOutcome: () => {},
+		attemptsStoppedOtherwise: () => false,
 	};
 
 	const targets = new Map(

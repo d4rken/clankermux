@@ -2,10 +2,15 @@ import { isAccountAvailable } from "@clankermux/core";
 import type { Account, RequestMeta } from "@clankermux/types";
 import { createAdmissionGates } from "./admission-gates";
 import { cacheBodyStore } from "./cache-body-store";
-import { selectAccountsForRequest } from "./handlers/account-selector";
+import {
+	selectAccountsForRequest,
+	selectionDropsFor,
+} from "./handlers/account-selector";
 import { isAnthropicBurstThrottleActive } from "./handlers/burst-cooldown";
 import { createClientAbortResponse } from "./handlers/client-abort-response";
 import {
+	attemptFailureOf,
+	attemptSentNothing,
 	type ProxyAttemptOutcome,
 	proxyWithAccount,
 } from "./handlers/proxy-operations";
@@ -22,13 +27,19 @@ import {
 	RoutingPolicyError,
 	selectAliasRoute,
 } from "./resolved-route";
-import { recordRouteRejection } from "./routing-dispatch";
+import { recordRouteRejection, upstreamSendCount } from "./routing-dispatch";
 import { eligibleRouteAccounts } from "./routing-service";
 import {
 	recordSdkBridgeRefusalAnswer,
 	sdkBridgeRefusalTerminal,
 } from "./sdk-bridge-refusal";
 import { createSyntheticTerminalRecorder } from "./synthetic-terminal-recorder";
+import {
+	createUsageCeilingResponse,
+	USAGE_CEILING_LABEL,
+	type UsageCeilingExcludedAccount,
+	usageCeilingRequestFamily,
+} from "./usage-ceiling";
 
 const AFFINITY_TTL_MS = 60 * 60 * 1000;
 const MAX_AFFINITIES = 5000;
@@ -92,6 +103,12 @@ export function aliasFallbackReason(
 		// Another target may be a model or provider whose translator takes the body.
 		case "invalid_request":
 			return "request_untranslatable";
+		// The same account may serve another target whose family is not held.
+		// After a send the attempt stands for that send's failure.
+		case "usage_ceiling": {
+			const failure = attemptFailureOf(outcome);
+			return failure ? aliasFallbackReason(failure) : "usage_ceiling";
+		}
 		default:
 			return null;
 	}
@@ -156,6 +173,16 @@ export async function handleAliasProxy(
 		| undefined;
 	let servableReached = false;
 	let attempts = 0;
+	// Those attempts that sent something: the request's `failoverAttempts`.
+	// Every refusal before the send leaves it; only a ceiling refusal also
+	// leaves `attempts`.
+	let dispatchedAttempts = 0;
+	// What a usage ceiling held back in any stage, one alternative per account
+	// and family (the same account may serve another stage's family), and
+	// whether anything else stopped an alternative in its stage's own scope:
+	// the ceiling answers only for a request it alone stopped.
+	const ceilingHeld = new Map<string, UsageCeilingExcludedAccount>();
+	let stoppedOtherwise = false;
 	// The marker suppresses sibling diversion, not the first recovery attempt.
 	const oauthAccountIds = new Set(
 		(await ctx.dbOps.getAllAccounts())
@@ -216,7 +243,9 @@ export async function handleAliasProxy(
 			config: ctx.config,
 			strategy: ctx.strategy,
 		});
-		const provider = gates.applyProviderOverloadGate(selected);
+		const provider = gates.applyProviderOverloadGate(
+			gates.applyUsageCeilingGate(selected),
+		);
 		const throttle = gates.applyUsageThrottling(provider.available);
 		const family = gates.applyFamilyWeeklyGate(throttle.available);
 		const accounts = gates.applyFallbackCreditPlacement(
@@ -232,7 +261,29 @@ export async function handleAliasProxy(
 			meta.routing.primaryAttemptAccountId = accounts[0]?.id ?? null;
 			meta.routing.candidatesCount = accounts.length;
 		}
-		if (!accounts.length && gates.contextExcludedAccounts.length) {
+		const collectCeilingHeld = () => {
+			for (const entry of gates.usageCeilingExcludedAccounts) {
+				const family = usageCeilingRequestFamily(
+					gates.modelForAccount(entry.account),
+				);
+				ceilingHeld.set(`${entry.account.id}\u0000${family ?? ""}`, entry);
+			}
+		};
+		// This stage's own selection drops, within its authorized scope; the
+		// next stage's selection replaces them.
+		if (gates.stoppedOtherThanByUsageCeiling(selectionDropsFor(meta)))
+			stoppedOtherwise = true;
+		collectCeilingHeld();
+		// A held account that could take the request once its ceiling lifts
+		// makes this stage ceiling-stopped, not too large.
+		const ceilingHeldCouldFit = gates.usageCeilingExcludedAccounts.some(
+			({ account }) => gates.fitsContextUnmargined(account),
+		);
+		if (
+			!accounts.length &&
+			gates.contextExcludedAccounts.length &&
+			!ceilingHeldCouldFit
+		) {
 			unservable ??= { stage, reason, permission: null };
 			reason = "pool_unavailable";
 			everyStageRefused = false;
@@ -244,7 +295,9 @@ export async function handleAliasProxy(
 		let mayAdvance = true;
 		let stageReason = provider.overloaded.length
 			? "provider_overloaded"
-			: "pool_unavailable";
+			: gates.usageCeilingExcludedAccounts.length
+				? "usage_ceiling"
+				: "pool_unavailable";
 		if (gates.familyWeeklyExcludedAccounts.length || throttle.throttled.length)
 			stageReason = "quota_exhausted";
 		for (const [accountIndex, account] of accounts.entries()) {
@@ -253,8 +306,12 @@ export async function handleAliasProxy(
 				return createClientAbortResponse();
 			}
 			// Selection can race a sibling request applying an account cooldown.
-			if (!isAccountAvailable(account)) continue;
+			if (!isAccountAvailable(account)) {
+				stoppedOtherwise = true;
+				continue;
+			}
 			if (burstSuppressed(account.id)) {
+				stoppedOtherwise = true;
 				stageReason = "rate_limited";
 				continue;
 			}
@@ -269,8 +326,13 @@ export async function handleAliasProxy(
 				isLastAccountAttempt() &&
 				laterStages.every((next) => next.accountIds().every(burstSuppressed));
 			let outcome: ProxyAttemptOutcome | undefined;
+			// An attempt refused before its send restores both: it neither
+			// counts nor suppresses an OAuth sibling.
+			const oauthAttemptedBefore = oauthAttempted;
 			const result = await attemptThroughProbeGate(account, async () => {
+				const precedingAttempts = dispatchedAttempts;
 				attempts++;
+				dispatchedAttempts++;
 				if (isOAuthAnthropicAccount(account)) oauthAttempted = true;
 				return proxyWithAccount(
 					req,
@@ -279,7 +341,7 @@ export async function handleAliasProxy(
 					meta,
 					finalBodyBuffer,
 					finalCreateBodyStream,
-					attempts - 1,
+					precedingAttempts,
 					ctx,
 					getAttemptTarget(meta, account).upstreamModel,
 					apiKeyId,
@@ -292,6 +354,23 @@ export async function handleAliasProxy(
 						forwardTransientServerError: isLastAliasAttempt,
 						onOutcome: (o) => {
 							outcome = o;
+							if (attemptSentNothing(o)) {
+								dispatchedAttempts--;
+								oauthAttempted = oauthAttemptedBefore;
+							}
+							// Refused before anything was sent: a local skip, not
+							// one of the alias's dispatched attempts. After a send
+							// it stands for that send's failure.
+							if (o.kind === "usage_ceiling") {
+								if (!o.dispatched) attempts--;
+								else stoppedOtherwise = true;
+								gates.noteUsageCeilingRefusal(account, {
+									blockers: o.blockers,
+									recoveryAtMs: o.recoveryAtMs,
+									ceilings: o.ceilings,
+								});
+								collectCeilingHeld();
+							} else stoppedOtherwise = true;
 							if (o.kind === "invalid_request") {
 								untranslatable++;
 								untranslatableReasons.add(o.message);
@@ -309,6 +388,7 @@ export async function handleAliasProxy(
 				return result.response;
 			}
 			if (result.suppressed) {
+				stoppedOtherwise = true;
 				stageReason = "temporarily_unavailable";
 				continue;
 			}
@@ -342,6 +422,26 @@ export async function handleAliasProxy(
 		terminalLabel = "request_untranslatable";
 		terminalMessage = `The request could not be translated for any attempted account (${attempts}): ${[...untranslatableReasons].join("; ")}`;
 	}
+	// Every target's every candidate was held at its usage ceiling, and
+	// nothing was sent.
+	if (
+		terminalStatus === 503 &&
+		ceilingHeld.size > 0 &&
+		!stoppedOtherwise &&
+		attempts === 0 &&
+		upstreamSendCount(meta) === 0
+	) {
+		const ceilingResponse = createUsageCeilingResponse(
+			[...ceilingHeld.values()],
+			meta.requestedModel ?? null,
+			Date.now(),
+		);
+		if (!ctx.requestRecorder.hasRecord(meta.id))
+			await record(ceilingResponse, USAGE_CEILING_LABEL, {
+				failoverAttempts: dispatchedAttempts,
+			});
+		return ceilingResponse;
+	}
 	// As in the ordinary give-up: the bridge's own refusal answers.
 	const bridgeRefusal =
 		terminalStatus === 503 ? sdkBridgeRefusalTerminal(meta) : null;
@@ -350,7 +450,10 @@ export async function handleAliasProxy(
 		await recordSdkBridgeRefusalAnswer(
 			bridgeRefusal,
 			ctx.requestRecorder.hasRecord(meta.id),
-			(label) => record(refusalResponse, label, { failoverAttempts: attempts }),
+			(label) =>
+				record(refusalResponse, label, {
+					failoverAttempts: dispatchedAttempts,
+				}),
 		);
 		return refusalResponse;
 	}
@@ -377,7 +480,7 @@ export async function handleAliasProxy(
 				(terminalStatus === 400
 					? "alias_incompatible_request"
 					: "alias_targets_unavailable"),
-			{ failoverAttempts: attempts },
+			{ failoverAttempts: dispatchedAttempts },
 		);
 	return response;
 }

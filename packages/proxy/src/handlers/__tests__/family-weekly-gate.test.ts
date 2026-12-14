@@ -97,6 +97,25 @@ describe("resolveFamilyWeeklyPacing", () => {
 		expect(result?.resumeAt).toBe(WINDOW_START_MS + 0.8 * 7 * DAY_MS);
 	});
 
+	it("paces a family to the account's weekly ceiling", () => {
+		// 25% is behind an even burn to 100 (28.6%) and ahead of one to 70 (20%).
+		const args = [
+			"claude-fable-5",
+			usage([scoped("Fable", 25)]),
+			capacity(17),
+			NOW,
+		] as const;
+		expect(resolveFamilyWeeklyPacing(makeAccount(), ...args)).toBeNull();
+		const result = resolveFamilyWeeklyPacing(
+			makeAccount({ usage_ceiling_weekly_pct: 70 }),
+			...args,
+		);
+		expect(result?.resumeAt).toBeCloseTo(
+			WINDOW_START_MS + (25 / 70) * 7 * DAY_MS,
+			-1,
+		);
+	});
+
 	it("does not pace a DIFFERENT family on the same account", () => {
 		// The whole point of family-scoped pacing: an overpaced Fable must not
 		// delay Opus traffic on the account that carries both.

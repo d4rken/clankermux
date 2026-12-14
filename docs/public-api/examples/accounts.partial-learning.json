@@ -30,7 +30,8 @@
             "quality": "unavailable",
             "reason": "no_usage",
             "exhaustsAt": null,
-            "reassessAt": null
+            "reassessAt": null,
+            "targetPct": 100
           }
         },
         {
@@ -45,7 +46,8 @@
             "quality": "supported",
             "reason": null,
             "exhaustsAt": "2026-09-10T19:59:10.000Z",
-            "reassessAt": null
+            "reassessAt": null,
+            "targetPct": 100
           }
         }
       ]

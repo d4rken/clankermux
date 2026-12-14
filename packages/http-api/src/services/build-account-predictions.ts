@@ -19,6 +19,8 @@ export interface AccountPredictionInput {
 	fiveHour: LiveWindowUsage | null;
 	/** When the live reading was observed; null means it is not appended. */
 	observedAtMs: number | null;
+	/** The account's 5h usage ceiling, which the regression projects to. */
+	fiveHourCeilingPct?: number | null;
 }
 
 /**
@@ -96,7 +98,10 @@ export function buildAccountUsagePredictions(
 
 		if (fiveHourPoints.length === 0) continue;
 		result.set(input.accountId, {
-			fiveHour: computeUsagePrediction(fiveHourPoints),
+			fiveHour: computeUsagePrediction(
+				fiveHourPoints,
+				input.fiveHourCeilingPct ?? undefined,
+			),
 		});
 	}
 

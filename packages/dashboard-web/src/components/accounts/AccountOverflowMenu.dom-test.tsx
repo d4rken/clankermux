@@ -84,6 +84,7 @@ async function mountAccountItem(
 			onRemove={onRemove}
 			onRename={noop}
 			onPriorityChange={noop}
+			onUsageCeilingChange={noop}
 			onSaveNotes={noop}
 			onRenewalChange={noop}
 			onRecordPayment={noop}

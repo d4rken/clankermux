@@ -35,6 +35,23 @@ export interface ProjectedUsage {
 export const RESETS_BEFORE_EXHAUSTION_MESSAGE =
 	"On track to reset before running out";
 
+/** {@link RESETS_BEFORE_EXHAUSTION_MESSAGE} for a window projected to its usage ceiling. */
+export const RESETS_BEFORE_CEILING_MESSAGE =
+	"On track to reset before reaching the ceiling";
+
+/**
+ * Whether a projection target is a usage ceiling rather than the provider's
+ * 100%, which changes the copy from running out to reaching the ceiling.
+ */
+export function isCeilingTarget(targetPct: number | null | undefined): boolean {
+	return targetPct != null && targetPct > 0 && targetPct < 100;
+}
+
+/** "Runs out" or, projected to a usage ceiling, "Reaches ceiling". */
+export function exhaustionVerb(targetPct: number | null | undefined): string {
+	return isCeilingTarget(targetPct) ? "Reaches ceiling" : "Runs out";
+}
+
 /**
  * Formats a positive millisecond duration as "Xh Ym" (or "Ym" under an hour).
  * Shared with RateLimitProgress so the regression-backed projection copy reads
@@ -123,10 +140,20 @@ export function formatPredictionMessage(
 	now: number,
 	windowDurationMs: number | null,
 ): ProjectedUsage | null {
+	const verb = exhaustionVerb(pred.targetPct);
+	const ceiling = isCeilingTarget(pred.targetPct);
 	// Exhaustion is an observation rather than an extrapolation, so it is
 	// unconditionally the top severity — there is no margin to be uncertain about.
+	// Under a ceiling the state means the ceiling was reached; 100% still reads
+	// as the provider's own exhaustion.
 	if (pred.state === "exhausted")
-		return { message: "Quota exhausted", tone: "danger" };
+		return {
+			message:
+				ceiling && (pred.predictedAtReset ?? 0) < 100
+					? "At ceiling"
+					: "Quota exhausted",
+			tone: "danger",
+		};
 	// Stable (or a non-positive slope) has no exhaustion to project — the bar
 	// already shows the current %, so say nothing alarming.
 	if (pred.state === "stable" || pred.slopePerHour <= 0) return null;
@@ -135,19 +162,21 @@ export function formatPredictionMessage(
 			if (pred.etaExhaustMs < resetTimeMs) {
 				const marginMs = resetTimeMs - pred.etaExhaustMs;
 				return {
-					message: `Runs out ${formatDuration(marginMs)} before reset`,
+					message: `${verb} ${formatDuration(marginMs)} before reset`,
 					tone: earlyExhaustionTone(marginMs, windowDurationMs),
 				};
 			}
 			return {
-				message: RESETS_BEFORE_EXHAUSTION_MESSAGE,
+				message: ceiling
+					? RESETS_BEFORE_CEILING_MESSAGE
+					: RESETS_BEFORE_EXHAUSTION_MESSAGE,
 				tone: "safe",
 			};
 		}
 		// No reset to run out "before" means no margin at all to measure, so the
 		// tier rule cannot reach red however near the ETA is.
 		return {
-			message: `Runs out in ${formatDuration(pred.etaExhaustMs - now)}`,
+			message: `${verb} in ${formatDuration(pred.etaExhaustMs - now)}`,
 			tone: "warning",
 		};
 	}

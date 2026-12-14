@@ -100,6 +100,8 @@ describe("ensureSchema completeness", () => {
 			"renewal_price_usd_micros",
 			"renewal_auto_start_date",
 			"notes",
+			"usage_ceiling_5h_pct",
+			"usage_ceiling_weekly_pct",
 			"refresh_token_expires_at",
 			"identity_organization_uuid",
 		];

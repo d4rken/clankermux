@@ -12,7 +12,8 @@ import {
 	RESET_JITTER_TOLERANCE_MS,
 } from "@clankermux/types";
 import { TIME_CONSTANTS } from "./constants";
-import { windowResetsOnCalendar } from "./throttle-utils";
+import { windowResetsOnCalendar, windowTargetPct } from "./throttle-utils";
+import { fractionToPercent } from "./utils";
 
 /**
  * The outcome vocabulary lives in `@clankermux/types` (see `types/runway.ts`)
@@ -141,13 +142,18 @@ export interface WindowExhaustionInput {
 	 * on a drop.
 	 */
 	anchor?: UsageBurnAnchor | null;
+	/**
+	 * The utilization the window counts as spent at: the account's usage
+	 * ceiling, or 100 when absent. A value outside (0, 100] is ignored.
+	 */
+	targetPct?: number | null;
 }
 
 export interface WindowExhaustion {
 	source: WindowExhaustionSource;
 	/** %/hour. `null` when there is no evidence — never 0-as-unknown. */
 	slopePctPerHour: number | null;
-	/** Projected 100% instant, or null when not projected to exhaust. */
+	/** Projected instant the window reaches its target, or null when not projected to. */
 	exhaustsAtMs: number | null;
 	/**
 	 * True on the lifetime-average path and whenever the window or burn anchor
@@ -211,17 +217,39 @@ const NO_EVIDENCE: WindowExhaustion = {
 };
 
 /**
- * Estimate when one usage window reaches 100%.
+ * A regression's run-out moved from the target it was projected to onto
+ * `target`, along its own slope. Shifting the sample-anchored ETA keeps its
+ * anchor: e.g. 30% at 10 %/h projects 100% seven hours out, so 60% is four
+ * hours earlier.
+ */
+function predictionEtaAt(
+	prediction: UsagePrediction,
+	slopePctPerHour: number,
+	target: number,
+): number | null {
+	if (prediction.etaExhaustMs === null) return null;
+	const projectedTo = windowTargetPct(prediction.targetPct);
+	if (projectedTo === target) return prediction.etaExhaustMs;
+	return (
+		prediction.etaExhaustMs +
+		((target - projectedTo) / slopePctPerHour) * HOUR_MS
+	);
+}
+
+/**
+ * Estimate when one usage window reaches its target: 100%, or the account's
+ * usage ceiling ({@link WindowExhaustionInput.targetPct}).
  *
  * Branch order reproduces the behaviour the three call sites rendered before
  * they shared this function, and must not be reordered:
  *
- *  1. Already at/above 100 — decided BEFORE the reset guards, because a spent
+ *  1. Already at/above the target — decided BEFORE the reset guards, because a spent
  *     window with a stale or absent reset is still definitely spent.
  *  2. Structural guards. A reset that has already passed is rejected here, as
  *     all three legacy copies rejected it.
  *  3. A usable server regression owns the slope. `etaExhaustMs` is used
- *     VERBATIM and never recomputed: it is anchored to the newest sample inside
+ *     VERBATIM (shifted along the slope when it was projected to another
+ *     target) and never recomputed: it is anchored to the newest sample inside
  *     `computeUsagePrediction`, so recomputing it as `now + headroom / slope`
  *     would push projected exhaustion further out on every UI tick between
  *     refetches. A non-positive slope holds flat and must NOT fall through to
@@ -247,10 +275,11 @@ export function estimateWindowExhaustion(
 		observedAtMs,
 		anchor,
 	} = input;
+	const target = windowTargetPct(input.targetPct);
 
 	if (!Number.isFinite(pct)) return NO_EVIDENCE;
 
-	if (pct >= 100) {
+	if (pct >= target) {
 		return {
 			source: "already-exhausted",
 			slopePctPerHour: null,
@@ -293,7 +322,8 @@ export function estimateWindowExhaustion(
 		return {
 			source: "regression",
 			slopePctPerHour: slope,
-			exhaustsAtMs: slope > 0 ? prediction.etaExhaustMs : null,
+			exhaustsAtMs:
+				slope > 0 ? predictionEtaAt(prediction, slope, target) : null,
 			lowConfidence: span < ANCHOR_FULL_CONFIDENCE_MIN_SPAN_MS,
 			evidenceSpanMs: span,
 		};
@@ -360,7 +390,8 @@ export function estimateWindowExhaustion(
 			return {
 				source: "lifetime-primary",
 				slopePctPerHour: (burned / anchoredElapsed) * HOUR_MS,
-				exhaustsAtMs: observedAtMs + ((100 - pct) / burned) * anchoredElapsed,
+				exhaustsAtMs:
+					observedAtMs + ((target - pct) / burned) * anchoredElapsed,
 				// The arithmetic is corrected immediately; the TONE waits for an
 				// hour of post-anchor evidence before it may reach red — minutes
 				// after a gift the slope stands on a couple of samples.
@@ -373,7 +404,7 @@ export function estimateWindowExhaustion(
 		return {
 			source: "lifetime-primary",
 			slopePctPerHour: (pct / observedElapsed) * HOUR_MS,
-			exhaustsAtMs: observedAtMs + ((100 - pct) / pct) * observedElapsed,
+			exhaustsAtMs: observedAtMs + ((target - pct) / pct) * observedElapsed,
 			lowConfidence: observedElapsed < ANCHOR_FULL_CONFIDENCE_MIN_SPAN_MS,
 			evidenceSpanMs: observedElapsed,
 		};
@@ -398,7 +429,7 @@ export function estimateWindowExhaustion(
 			// Now-anchored, like every other low-path estimate: the low path is
 			// amber-capped, so the per-tick drift the observation anchor exists to
 			// stop cannot cross a red threshold here.
-			exhaustsAtMs: now + ((100 - pct) / burned) * anchoredElapsed,
+			exhaustsAtMs: now + ((target - pct) / burned) * anchoredElapsed,
 			lowConfidence: true,
 			anchored: true,
 			evidenceSpanMs: anchoredElapsed,
@@ -411,7 +442,7 @@ export function estimateWindowExhaustion(
 	return {
 		source: "lifetime-average",
 		slopePctPerHour: (pct / elapsed) * HOUR_MS,
-		exhaustsAtMs: now + ((100 - pct) / pct) * elapsed,
+		exhaustsAtMs: now + ((target - pct) / pct) * elapsed,
 		lowConfidence: true,
 		evidenceSpanMs: elapsed,
 	};
@@ -600,6 +631,11 @@ export interface RunwayWindowInput {
 	 * there, not here.
 	 */
 	anchor?: UsageBurnAnchor | null;
+	/**
+	 * Threaded verbatim to {@link WindowExhaustionInput.targetPct}. The window
+	 * is dead from its target to its reset, in this cycle and every later one.
+	 */
+	targetPct?: number | null;
 }
 
 /**
@@ -636,6 +672,25 @@ export interface RunwayAccountInput {
 	 * today's behaviour).
 	 */
 	codexResetCredits?: RunwayResetCreditBank | null;
+	/**
+	 * Windows a usage ceiling holds the account on now, each dead from now
+	 * until `untilMs`, on top of whatever the windows themselves project: the
+	 * account is unavailable until then and contributes again after, as far as
+	 * its windows project. With a window unreadable or learning it stays
+	 * unprojectable, held until then and unknown after.
+	 */
+	ceilingHolds?: readonly RunwayCeilingHold[];
+	/**
+	 * A usage ceiling holds the account on evidence nothing dates (unknown
+	 * usage). Unprojectable: neither available now nor known to stay out.
+	 */
+	ceilingUsageUnknown?: boolean;
+}
+
+/** One window a usage ceiling holds the account on. */
+export interface RunwayCeilingHold {
+	windowKind: string;
+	untilMs: number;
 }
 
 /** A half-open [startMs, endMs) span during which something has no quota. */
@@ -659,7 +714,7 @@ interface PooledAccount {
 /**
  * Dead intervals contributed by one window inside `[now, now + horizonMs)`.
  *
- * A window is "dead" from the moment it is projected to hit 100% until it
+ * A window is "dead" from the moment it is projected to hit its target until it
  * resets, and again for the same tail of every subsequent cycle it is projected
  * to spend. Without the later cycles, a pool whose 5-hour windows are all spent
  * every cycle but happen not to overlap in the current one would report no
@@ -708,7 +763,8 @@ function windowDeadIntervals(
 	if (slope == null || slope <= 0) return intervals;
 	const durationMs = resetsAtMs - window.windowStartMs;
 	if (durationMs <= 0) return intervals;
-	const timeToFullMs = (100 / slope) * HOUR_MS;
+	// Every later cycle starts from 0% and is dead from its target onwards.
+	const timeToFullMs = (windowTargetPct(window.targetPct) / slope) * HOUR_MS;
 	// A window that cannot be spent within a whole cycle is never dead in a later
 	// cycle, so it contributes nothing beyond the current one.
 	if (!(timeToFullMs < durationMs)) return intervals;
@@ -724,13 +780,13 @@ function windowDeadIntervals(
 }
 
 /**
- * How long a freshly revived weekly window takes to burn back to 100%, or null
- * when no honest pace exists.
+ * How long a freshly revived weekly window takes to burn back to its target
+ * (100%, or the usage ceiling), or null when no honest pace exists.
  *
  * Preference order mirrors the evidence quality: the estimator's own slope
  * (regression or lifetime); else, for an `already-exhausted` reading (null
  * slope), the time the CURRENT fill observably took — from the anchor when one
- * is valid (scaled by `100/(100 − anchorPct)`, since only that share was burned
+ * is valid (scaled by `target/(target − anchorPct)`, since only that share was burned
  * post-anchor), else from the structural start. Null when even that is unknown;
  * the caller then lets one credit suppress a dead span once without modeling a
  * re-exhaustion, which errs optimistic for at most that one span and is
@@ -749,10 +805,11 @@ export function weeklyTimeToFull(
 	now: number,
 	pace = 1,
 ): number | null {
+	const target = windowTargetPct(window.targetPct);
 	if (estimate.slopePctPerHour != null && estimate.slopePctPerHour > 0) {
 		// `estimate` arrives already pace-scaled (see `scaleEstimatePace`), so the
 		// slope path needs no further scaling.
-		return (100 / estimate.slopePctPerHour) * HOUR_MS;
+		return (target / estimate.slopePctPerHour) * HOUR_MS;
 	}
 	if (estimate.source !== "already-exhausted") return null;
 	// The fill was complete BY the reading's observation, so the elapsed time is
@@ -772,14 +829,16 @@ export function weeklyTimeToFull(
 	// not be scaled by the post-revision anchor.
 	if (
 		anchor !== null &&
-		anchor.anchorPct < 100 &&
+		anchor.anchorPct < target &&
 		observedAtMs !== null &&
 		observedAtMs > anchor.anchorMs
 	) {
 		// Observed elapsed time is historical fact; under a hypothetical pace
 		// multiplier the refill completes proportionally sooner.
 		return (
-			((observedAtMs - anchor.anchorMs) * 100) / (100 - anchor.anchorPct) / pace
+			((observedAtMs - anchor.anchorMs) * target) /
+			(target - anchor.anchorPct) /
+			pace
 		);
 	}
 	if (window.windowStartMs != null && filledByMs > window.windowStartMs) {
@@ -1158,7 +1217,7 @@ export function runwayPaceHeadroom(
 	// value ((1.12 - 1) * 100 === 12.000000000000004), and ceiling that raw
 	// product would overstate the grid point by a full percent.
 	const wholePct = (value: number): number =>
-		Math.ceil(Math.round(value * 100 * 1e6) / 1e6);
+		Math.ceil(fractionToPercent(value));
 
 	if (outcome.kind === "beyond-horizon") {
 		const margin = outcome.paceMargin;
@@ -1264,7 +1323,7 @@ export function computeCapacityRunwayBand(
 				if (
 					window.windowKind !== "seven_day" ||
 					!Number.isInteger(window.utilizationPct) ||
-					window.utilizationPct >= 100
+					window.utilizationPct >= windowTargetPct(window.targetPct)
 				) {
 					return window;
 				}
@@ -1328,6 +1387,35 @@ function buildPool(
 	const assumedCredits: RunwayAssumedCredits[] = [];
 
 	for (const account of accounts) {
+		// A hold is a fact about now, so it is never paced. It says nothing about
+		// the account once it ends.
+		const holdIntervals: WindowDeadInterval[] = [];
+		for (const hold of account.ceilingHolds ?? []) {
+			const endMs = Math.min(hold.untilMs, horizonEndMs);
+			if (endMs > now) {
+				holdIntervals.push({
+					windowKind: hold.windowKind,
+					startMs: now,
+					endMs,
+				});
+			}
+		}
+		// Held now and unprojectable after: dead for the whole horizon, as an
+		// excluded account is, but naming only the holds as causes.
+		const poolHeldNow = (): void => {
+			if (holdIntervals.length === 0) return;
+			pooled.push({
+				accountId: account.accountId,
+				windowIntervals: holdIntervals,
+				union: [{ startMs: now, endMs: horizonEndMs }],
+			});
+		};
+
+		if (account.ceilingUsageUnknown) {
+			unprojectableAccountIds.push(account.accountId);
+			poolHeldNow();
+			continue;
+		}
 		if (account.unmetered) {
 			// No account-wide quota window exists, so this account never runs out on
 			// quota grounds. Positively known to be alive, NOT unknown.
@@ -1369,6 +1457,7 @@ function buildPool(
 						lifetimeConfidence: window.lifetimeConfidence,
 						observedAtMs: window.observedAtMs,
 						anchor: window.anchor,
+						targetPct: window.targetPct,
 					},
 					now,
 				),
@@ -1408,19 +1497,15 @@ function buildPool(
 				windowIntervals.push(...intervals);
 			}
 		}
-
-		if (!readable) {
-			unprojectableAccountIds.push(account.accountId);
-			continue;
-		}
-
 		// The intervals collected from this account's CONFIDENT windows are
 		// discarded along with it — a partial constraint set is not a bound.
-		if (learning) {
+		if (!readable || learning) {
 			unprojectableAccountIds.push(account.accountId);
-			learningAccountIds.push(account.accountId);
+			if (learning) learningAccountIds.push(account.accountId);
+			poolHeldNow();
 			continue;
 		}
+		windowIntervals.push(...holdIntervals);
 
 		if (bank !== null && weeklyIntervals.length > 0) {
 			const applied = applyResetCreditsToWeeklyIntervals(
@@ -1486,8 +1571,12 @@ function firstAllOut(
 
 		const causes: RunwayCause[] = [];
 		for (const account of pooled) {
+			// A window projected spent and held at its ceiling is one cause.
+			const named = new Set<string>();
 			for (const interval of account.windowIntervals) {
+				if (named.has(interval.windowKind)) continue;
 				if (interval.startMs <= t && t < interval.endMs) {
+					named.add(interval.windowKind);
 					causes.push({
 						accountId: account.accountId,
 						windowKind: interval.windowKind,

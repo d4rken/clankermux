@@ -1005,6 +1005,41 @@ describe("claim", () => {
 		).toBe("pending");
 	});
 
+	it("sends no auto POST when a usage ceiling was set meanwhile", async () => {
+		const auto = await realDbOps.claimAnthropicBankedResetAutoAttempt({
+			accountId: ACCOUNT_ID,
+			accountName: "claude-one",
+			grantId: "g1",
+			grantEndsAt: null,
+			cause: "expiry",
+			now: NOW,
+		});
+		if (!auto) throw new Error("expected an auto claim");
+		accountReads = [{}, { usage_ceiling_weekly_pct: 90 }];
+		const outcome = await coordinator().claim(ACCOUNT_ID, {
+			grantId: "g1",
+			requestId: auto.requestId,
+			autoApply: { ledgerRowId: auto.id, cause: "expiry", replay: false },
+		});
+		expect(outcome.status).toBe("failed");
+		expect(claim).not.toHaveBeenCalled();
+	});
+
+	it("sends a manual claim on an account with a usage ceiling", async () => {
+		accountReads = Array.from({ length: 8 }, () => ({
+			usage_ceiling_5h_pct: 40,
+			usage_ceiling_weekly_pct: 90,
+		}));
+		const outcome = await coordinator().claim(ACCOUNT_ID, {
+			grantId: "g1",
+			requestId: "req-manual-ceiling",
+		});
+		expect(claim).toHaveBeenCalledTimes(1);
+		expect(outcome.status === "completed" && outcome.ledgerStatus).toBe(
+			"reset",
+		);
+	});
+
 	it("resolves an auto row through the ledger row id it was given", async () => {
 		const auto = await realDbOps.claimAnthropicBankedResetAutoAttempt({
 			accountId: ACCOUNT_ID,

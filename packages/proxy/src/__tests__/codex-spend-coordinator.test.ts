@@ -2004,6 +2004,39 @@ describe("CodexSpendCoordinator.readUsageStatus — in-flight isolation", () => 
 		expect(mockGetValidAccessToken).toHaveBeenCalledTimes(1);
 	});
 
+	it("names a scheduled poll's read on the reading it applies, and no other read", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(makeCodexAccount({ id: "a" }));
+		const pollRead = Symbol("poll read");
+
+		await coordinator.readUsageStatus("a", pollRead);
+		await coordinator.readUsageStatus("a");
+
+		expect(applyStatusCalls.map((c) => c.opts.pollRead)).toEqual([
+			pollRead,
+			null,
+		]);
+	});
+
+	it("a poll that joins a read in flight names the reading it applies", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(makeCodexAccount({ id: "a" }));
+		let release: () => void = () => {};
+		tokenImpl = () =>
+			new Promise<string>((resolve) => {
+				release = () => resolve("token");
+			});
+		const pollRead = Symbol("poll read");
+
+		const manual = coordinator.readUsageStatus("a");
+		const polled = coordinator.readUsageStatus("a", pollRead);
+		await flush();
+		release();
+		await Promise.all([manual, polled]);
+
+		expect(applyStatusCalls.map((c) => c.opts.pollRead)).toEqual([pollRead]);
+	});
+
 	it("clears the read in-flight entry after settling so a later read re-issues", async () => {
 		const { coordinator, setAccount } = makeCoordinator();
 		setAccount(makeCodexAccount({ id: "a" }));
@@ -3128,5 +3161,161 @@ describe("CodexSpendCoordinator.refreshManual — combined outcome", () => {
 			outcome.message.startsWith("Codex usage read failed for 'codex-c'"),
 		).toBe(true);
 		expect(outcome.message).toContain("banked-reset refresh also failed");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Usage ceilings: automatic spends and redemptions stop at the account's
+// ceiling; operator-initiated ones do not.
+// ---------------------------------------------------------------------------
+
+describe("CodexSpendCoordinator — usage ceiling", () => {
+	const seedWeekly = (id: string, utilization: number) => {
+		usageCache.set(seedId(id), {
+			seven_day: {
+				utilization,
+				resets_at: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+			},
+		} as UsageData);
+	};
+
+	it("skips a scheduled prime on an account held at its ceiling", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(
+			makeCodexAccount({ id: "ceiling-prime", usage_ceiling_weekly_pct: 50 }),
+		);
+		seedWeekly("ceiling-prime", 60);
+
+		const result = await coordinator.observe(
+			"ceiling-prime",
+			"scheduled-prime",
+		);
+
+		expect(result.status).toBe("skipped");
+		if (result.status === "skipped")
+			expect(result.reason).toContain("usage ceiling");
+		expect(fetchCalls.length).toBe(0);
+	});
+
+	it("skips a scheduled prime whose ceiling is reached during the token refresh", async () => {
+		const { coordinator, setAccount, mutateAccount } = makeCoordinator();
+		setAccount(makeCodexAccount({ id: "ceiling-prime-late" }));
+		seedWeekly("ceiling-prime-late", 60);
+		let release: () => void = () => {};
+		tokenImpl = () =>
+			new Promise<string>((resolve) => {
+				release = () => resolve("token");
+			});
+
+		const pending = coordinator.observe(
+			"ceiling-prime-late",
+			"scheduled-prime",
+		);
+		await flush();
+		mutateAccount("ceiling-prime-late", { usage_ceiling_weekly_pct: 50 });
+		release();
+
+		expect((await pending).status).toBe("skipped");
+		expect(fetchCalls.length).toBe(0);
+	});
+
+	it("still primes an account under its ceiling", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(
+			makeCodexAccount({ id: "ceiling-under", usage_ceiling_weekly_pct: 80 }),
+		);
+		seedWeekly("ceiling-under", 40);
+
+		const result = await coordinator.observe(
+			"ceiling-under",
+			"scheduled-prime",
+		);
+
+		expect(result.status).toBe("completed");
+		expect(fetchCalls.length).toBe(1);
+	});
+
+	it("lets a manual-refresh spend through a held account", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(
+			makeCodexAccount({ id: "ceiling-manual", usage_ceiling_weekly_pct: 50 }),
+		);
+		seedWeekly("ceiling-manual", 60);
+
+		const result = await coordinator.observe(
+			"ceiling-manual",
+			"manual-refresh",
+		);
+
+		expect(result.status).toBe("completed");
+		expect(fetchCalls.length).toBe(1);
+	});
+
+	it("refuses unsent an automatic redemption whose ceiling is set during the token refresh", async () => {
+		const { coordinator, setAccount, mutateAccount, resolveLedgerCalls } =
+			makeCoordinator();
+		const id = seedId("ceiling-consume-token");
+		setAccount(makeCodexAccount({ id }));
+		let release: () => void = () => {};
+		tokenImpl = () =>
+			new Promise<string>((resolve) => {
+				release = () => resolve("token");
+			});
+
+		const pending = coordinator.consumeResetCredit(id, {
+			idempotencyKey: "auto-key",
+			creditId: "credit-1",
+			autoApply: { ledgerRowId: "row-1" },
+		});
+		await flush();
+		mutateAccount(id, { usage_ceiling_5h_pct: 70 });
+		release();
+		const outcome = await pending;
+
+		expect(outcome).toMatchObject({ status: "failed", notSent: true });
+		expect(mockConsumeCodexRateLimitResetCredit).not.toHaveBeenCalled();
+		// The pending row is the applier's to withdraw or keep.
+		expect(resolveLedgerCalls).toEqual([]);
+	});
+
+	it("refuses unsent an automatic redemption whose ceiling is set during the metadata read it waits for", async () => {
+		const { coordinator, setAccount, mutateAccount } = makeCoordinator();
+		const id = seedId("ceiling-consume-metadata");
+		setAccount(makeCodexAccount({ id }));
+		let releaseRead: () => void = () => {};
+		resetCreditsFetchImpl = () =>
+			new Promise((resolve) => {
+				releaseRead = () =>
+					resolve({ summary: { availableCount: 1, credits: [] }, status: 200 });
+			});
+
+		const read = coordinator.refreshResetCredits(id, true);
+		await flush();
+		const pending = coordinator.consumeResetCredit(id, {
+			idempotencyKey: "auto-key",
+			creditId: "credit-1",
+			autoApply: { ledgerRowId: "row-1" },
+		});
+		await flush();
+		mutateAccount(id, { usage_ceiling_weekly_pct: 90 });
+		releaseRead();
+		await read;
+
+		expect(await pending).toMatchObject({ status: "failed", notSent: true });
+		expect(mockConsumeCodexRateLimitResetCredit).not.toHaveBeenCalled();
+	});
+
+	it("redeems a manual reset on an account with a ceiling", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		const id = seedId("ceiling-consume-manual");
+		setAccount(makeCodexAccount({ id, usage_ceiling_weekly_pct: 50 }));
+
+		const outcome = await coordinator.consumeResetCredit(id, {
+			idempotencyKey: "manual-key",
+			creditId: "credit-1",
+		});
+
+		expect(outcome.status).toBe("completed");
+		expect(mockConsumeCodexRateLimitResetCredit).toHaveBeenCalledTimes(1);
 	});
 });

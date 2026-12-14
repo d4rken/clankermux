@@ -17,6 +17,7 @@ import {
 	toRunwayAccountInput,
 	toScopedFamilyRunwayInput,
 	windowForecast,
+	windowTargetPct,
 } from "@clankermux/core";
 import type { DatabaseOperations } from "@clankermux/database";
 import { Logger } from "@clankermux/logger";
@@ -28,15 +29,18 @@ import {
 	gateRecoveryByAccountMs,
 	getProviderOverloadSnapshot,
 	getUsageRevisionAnchor,
+	resolveUsageCeiling,
 } from "@clankermux/proxy";
-import type {
-	Account,
-	AnthropicUsageData,
-	FullUsageData,
-	LoadBalancingStrategy,
-	RateLimitCause,
-	RunwayWindowForecast,
-	UsagePrediction,
+import {
+	type Account,
+	type AnthropicUsageData,
+	type FullUsageData,
+	type LoadBalancingStrategy,
+	type RateLimitCause,
+	type RunwayWindowForecast,
+	type UsageCeilings,
+	type UsagePrediction,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { resolveRateLimitPresentation } from "../handlers/accounts";
 // The public availability vocabulary is decided in ONE place, and the pool
@@ -113,6 +117,11 @@ export interface PublicWindowSnapshot {
 	/** When the reading behind `utilizationPct` was observed. */
 	observedAtMs: number | null;
 	resetsAtMs: number | null;
+	/**
+	 * The utilization the window counts as spent at: the account's usage
+	 * ceiling on it, or 100 without one.
+	 */
+	targetPct: number;
 	/**
 	 * The server regression for this window, or null when there is none. Only
 	 * the five-hour window has a regression estimator today.
@@ -191,6 +200,13 @@ export interface PublicAccountSnapshot {
 	 * second cause-to-state rule here would be free to disagree with it.
 	 */
 	availableAtMs: number | null;
+	/**
+	 * The usage ceiling holding the account from every request, with the
+	 * instant it lifts (null when undated, a ceiling on unknown usage), or null
+	 * when none does. A family's scoped hold is not here: it holds no request
+	 * for another family. Read beside `cause` by `resolvePublicAvailability`.
+	 */
+	usageCeilingHold: { recoveryAtMs: number | null } | null;
 	credentialState: PublicCredentialState;
 	/** The ACCESS token's expiry — the instant `credentialState` turns over. */
 	credentialExpiresAtMs: number | null;
@@ -471,9 +487,13 @@ function buildWindows(
 	usage: FullUsageData | null,
 	observedAtMs: number | null,
 	prediction: { fiveHour?: UsagePrediction; sevenDay?: UsagePrediction } | null,
+	ceilings: UsageCeilings,
 	now: number,
 ): PublicWindowSnapshot[] {
 	if (!isMetered(provider)) return [];
+	// The weekly ceiling covers every weekly window, the scoped ones included.
+	const fiveHourTargetPct = windowTargetPct(ceilings.fiveHourPct);
+	const weeklyTargetPct = windowTargetPct(ceilings.weeklyPct);
 	// The two account-wide windows read through the shape-dispatching
 	// extractors, so a metered provider whose payload is not Anthropic-shaped
 	// reports real numbers instead of a pair of nulls that would contradict the
@@ -494,6 +514,7 @@ function buildWindows(
 			utilizationPct: clampPct(fiveHour?.pct ?? null),
 			observedAtMs,
 			resetsAtMs: fiveHour?.resetMs ?? null,
+			targetPct: fiveHourTargetPct,
 			forecast: null,
 			prediction: servablePrediction(prediction?.fiveHour),
 		});
@@ -506,6 +527,7 @@ function buildWindows(
 			utilizationPct: clampPct(sevenDay?.pct ?? null),
 			observedAtMs,
 			resetsAtMs: sevenDay?.resetMs ?? null,
+			targetPct: weeklyTargetPct,
 			forecast: null,
 			prediction: servablePrediction(prediction?.sevenDay),
 		});
@@ -522,6 +544,7 @@ function buildWindows(
 			utilizationPct: clampPct(daily?.pct ?? null),
 			observedAtMs,
 			resetsAtMs: daily?.resetMs ?? null,
+			targetPct: windowTargetPct(null),
 			forecast: null,
 			// No server-side prediction: the daily window is not recorded into
 			// `usage_snapshots`, so there is no series to project from.
@@ -539,6 +562,7 @@ function buildWindows(
 			utilizationPct: clampPct(scoped.percent),
 			observedAtMs,
 			resetsAtMs: scoped.resetsAtMs,
+			targetPct: weeklyTargetPct,
 			// No regression exists per family; the canonical forecast is separate.
 			forecast: null,
 			prediction: null,
@@ -565,6 +589,7 @@ function buildWindows(
 			utilizationPct: clampPct(oauthApps.utilization),
 			observedAtMs,
 			resetsAtMs: parseResetMs(oauthApps.resets_at),
+			targetPct: weeklyTargetPct,
 			forecast: null,
 			prediction: null,
 		});
@@ -689,6 +714,8 @@ interface AccountHolds {
 	causeResetMs: number | null;
 	/** When this account's routing exclusions all lift, or null when it has none. */
 	gateRecoveryMs: number | null;
+	/** A routing exclusion holds it that no clock lifts (a ceiling on unknown usage). */
+	gateHeldIndefinitely?: boolean;
 }
 
 /**
@@ -743,6 +770,7 @@ export function earliestPoolRecoveryMs(
 		else if (state !== "available") lifts.push(account.causeResetMs);
 		if (account.cooldownLockMs !== null) lifts.push(account.cooldownLockMs);
 		if (account.gateRecoveryMs !== null) lifts.push(account.gateRecoveryMs);
+		if (account.gateHeldIndefinitely) lifts.push(null);
 
 		// Nothing holds it: it is routable now, so the pool waits on nothing here.
 		if (lifts.length === 0) continue;
@@ -874,6 +902,8 @@ interface PublicAccountRow {
 	rate_limit_reset: number | null;
 	rate_limit_status: string | null;
 	rate_limited: 0 | 1;
+	usage_ceiling_5h_pct: number | null;
+	usage_ceiling_weekly_pct: number | null;
 }
 
 /**
@@ -928,7 +958,9 @@ export function createPublicSnapshotReader(
 					rate_limited_reason,
 					rate_limit_reset,
 					rate_limit_status,
-					CASE WHEN rate_limited_until > ? THEN 1 ELSE 0 END as rate_limited
+					CASE WHEN rate_limited_until > ? THEN 1 ELSE 0 END as rate_limited,
+					usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct
 				FROM accounts
 				WHERE disabled = 0
 				ORDER BY name ASC
@@ -959,7 +991,11 @@ export function createPublicSnapshotReader(
 		// prediction, exactly as `/api/accounts` and `/api/runway` do.
 		const predictions = await buildPredictionsForAccounts(
 			dbOps,
-			rows.map((row) => ({ id: row.id, provider: row.provider ?? null })),
+			rows.map((row) => ({
+				id: row.id,
+				provider: row.provider ?? null,
+				usage_ceiling_5h_pct: row.usage_ceiling_5h_pct,
+			})),
 			new Map(
 				rows.map(
 					(row) =>
@@ -1005,6 +1041,8 @@ export function createPublicSnapshotReader(
 						row.session_start != null ? Number(row.session_start) : null,
 					priority: Number(row.priority) || 0,
 					auto_fallback_enabled: row.auto_fallback_enabled === 1,
+					usage_ceiling_5h_pct: row.usage_ceiling_5h_pct,
+					usage_ceiling_weekly_pct: row.usage_ceiling_weekly_pct,
 				}) as Account,
 		);
 
@@ -1078,6 +1116,15 @@ export function createPublicSnapshotReader(
 			// may be counting down on a different clock entirely.
 			const cooldownLockMs = activeCooldownLockMs(row, now);
 
+			// The ceiling routing applies to a request of any family, so only an
+			// account-wide hold.
+			const ceilings = usageCeilingsOf(row);
+			const ceiling = resolveUsageCeiling({ ...row, provider }, null, now);
+			const usageCeilingHold =
+				ceiling && !ceiling.eligible
+					? { recoveryAtMs: ceiling.recoveryAtMs }
+					: null;
+
 			const windows = buildWindows(
 				provider,
 				metered ? usage : null,
@@ -1087,6 +1134,7 @@ export function createPublicSnapshotReader(
 				// without a shape change.
 				entry?.observedAtMs ?? null,
 				row.paused === 1 ? null : (predictions.get(row.id) ?? null),
+				ceilings,
 				now,
 			);
 			if (fresh && measurementState === "fresh") {
@@ -1100,6 +1148,7 @@ export function createPublicSnapshotReader(
 						usageData: fresh,
 						usageObservedAtMs: entry?.observedAtMs ?? null,
 						prediction: predictions.get(row.id) ?? null,
+						usageCeilings: ceilings,
 						burnAnchors: {
 							fiveHour: getUsageRevisionAnchor(
 								row.id,
@@ -1128,6 +1177,7 @@ export function createPublicSnapshotReader(
 				cooldownLockMs,
 				causeResetMs: presentation.resetMs,
 				gateRecoveryMs: gateRecoveryByAccount.get(row.id) ?? null,
+				gateHeldIndefinitely: gateRecoveryByAccount.get(row.id) === null,
 			};
 
 			const snapshot: PublicAccountSnapshot = {
@@ -1153,6 +1203,7 @@ export function createPublicSnapshotReader(
 					row.paused === 1
 						? null
 						: maxOfPresent([presentation.resetMs, cooldownLockMs]),
+				usageCeilingHold,
 				credentialState: credential.state,
 				credentialExpiresAtMs: credential.expiresAtMs,
 				measurementState,

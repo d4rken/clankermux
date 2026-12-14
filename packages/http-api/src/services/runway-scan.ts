@@ -9,6 +9,7 @@ import {
 	extractSevenDay,
 	FIVE_HOUR_ELIGIBLE_PROVIDERS,
 	fiveHourKnownAbsent,
+	hasUsageCeiling,
 	isUnstartedWindow,
 	type KeyRunway,
 	normalizeAnthropicUsage,
@@ -28,15 +29,19 @@ import {
 	USAGE_CACHE_TTL_MS,
 	usageCache,
 } from "@clankermux/providers";
-import { getUsageRevisionAnchor } from "@clankermux/proxy";
-import type {
-	Account,
-	AccountUsagePrediction,
-	FullUsageData,
-	RunwayAccountSummary,
-	RunwayWindowKind,
-	RunwayWindowSummary,
-	UsagePrediction,
+import {
+	getUsageRevisionAnchor,
+	usageCeilingEvidence,
+} from "@clankermux/proxy";
+import {
+	type Account,
+	type AccountUsagePrediction,
+	type FullUsageData,
+	type RunwayAccountSummary,
+	type RunwayWindowKind,
+	type RunwayWindowSummary,
+	type UsagePrediction,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import {
 	buildPredictionsForAccounts,
@@ -169,9 +174,11 @@ const CREDIT_BANK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
  * The reset-credit bank the scan may model for one account, or null.
  *
- * Null unless ALL of: a Codex account, at least one auto-apply opt-in enabled
- * (the scan must never assume a redemption the applier would not perform), and
- * a fresh credit-cache reading with at least one available credit.
+ * Null unless ALL of: a Codex account with no usage ceiling, at least one
+ * auto-apply opt-in enabled (the scan must never assume a redemption the
+ * applier would not perform, and it never auto-applies on a ceilinged
+ * account), and a fresh credit-cache reading with at least one available
+ * credit.
  *
  * `availableCount` is the authoritative bank SIZE — in both directions. The
  * detail list only refines expiries: capped short of the count, the missing
@@ -187,6 +194,7 @@ function buildCreditBank(
 	now: number,
 ): RunwayResetCreditBank | null {
 	if (account.provider !== "codex") return null;
+	if (hasUsageCeiling(usageCeilingsOf(account))) return null;
 	const onExpiryEnabled =
 		account.codex_auto_apply_reset_credits_enabled === true;
 	const onWeeklyLimitEnabled =
@@ -516,8 +524,9 @@ export interface RunwayScan {
  *
  * PURE: DB and in-memory cache reads only, on any path. No provider I/O, and no
  * WRITE either — the usage cache is read through the non-evicting
- * `peekWithAge`, the persisted Codex column and the bounded (LIMIT 20)
- * stored-payload scan are ordinary reads resolved with `seedCache: false`, and
+ * `peekWithAge` and `peekUsageView`, the persisted Codex column and the
+ * bounded (LIMIT 20) stored-payload scan are ordinary reads resolved with
+ * `seedCache: false`, and
  * the predictions regress rows already in the database.
  */
 export async function computeRunwayScan(
@@ -560,7 +569,11 @@ export async function computeRunwayScan(
 	// column reports its utilization with `prediction: null`.
 	const predictionByAccount = await buildPredictionsForAccounts(
 		dbOps,
-		accounts.map((a) => ({ id: a.id, provider: a.provider ?? null })),
+		accounts.map((a) => ({
+			id: a.id,
+			provider: a.provider ?? null,
+			usage_ceiling_5h_pct: a.usage_ceiling_5h_pct,
+		})),
 		new Map(
 			accounts.map(
 				(a) => [a.id, predictionLiveReading(entryByAccount.get(a.id))] as const,
@@ -782,6 +795,10 @@ export async function computeRunwayScan(
 
 	const sources: RunwayAccountSource[] = accounts.map((account) => {
 		const scan = scanObservationsByAccount.get(account.id) ?? null;
+		// A ceiling is judged on the evidence routing reads, not on the reading
+		// projected here: a fresher header or the OAuth-apps window can hold the
+		// account while its windows still read under the ceiling.
+		const ceilings = usageCeilingsOf(account);
 		// Anchors are keyed to the SCAN WINNER's window resets — the reading the
 		// runway actually projects from. An anchor from another window instance
 		// returns null here rather than shipping something the estimator would
@@ -816,6 +833,10 @@ export async function computeRunwayScan(
 					? { fiveHour: fiveHourAnchor, sevenDay: sevenDayAnchor }
 					: null,
 			codexResetCredits: buildCreditBank(account, now),
+			usageCeilings: ceilings,
+			usageCeilingEvidence: hasUsageCeiling(ceilings)
+				? { atMs: now, axes: usageCeilingEvidence(account, now) }
+				: null,
 		};
 	});
 

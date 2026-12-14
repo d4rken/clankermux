@@ -234,3 +234,39 @@ describe("AccountPolicyChips — accessible state", () => {
 		expect(chip).toContain('aria-hidden="true"');
 	});
 });
+
+describe("AccountPolicyChips — usage ceiling", () => {
+	it("shows the set ceilings as the chip's label", () => {
+		const html = render(
+			makeAccount({
+				autoPauseOnOverageEnabled: true,
+				usageCeilingCapabilities: {
+					fiveHour: true,
+					weekly: true,
+					usageTracked: true,
+				},
+				usageCeilings: { fiveHourPct: 50, weeklyPct: 60 },
+			}),
+		);
+		expect(labelsOf(html)).toEqual(["Ceiling 5h 50% · wk 60%"]);
+		expect(chipFor(html, "Ceiling 5h 50% · wk 60%")).toContain(
+			"On — Stop starting new work",
+		);
+	});
+
+	it("renders nothing without a ceiling", () => {
+		expect(
+			render(
+				makeAccount({
+					autoPauseOnOverageEnabled: true,
+					usageCeilingCapabilities: {
+						fiveHour: true,
+						weekly: true,
+						usageTracked: true,
+					},
+					usageCeilings: { fiveHourPct: null, weeklyPct: null },
+				}),
+			),
+		).toBe("");
+	});
+});

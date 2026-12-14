@@ -68,6 +68,31 @@ export interface NormalizedAnthropicUsage {
 	 * something was spent and only the reset is missing.
 	 */
 	weeklyScopedIdle: ModelFamily[];
+	/**
+	 * Every `weekly_scoped` entry whose family resolves, one per entry and in
+	 * payload order, never merged by family: two windows of one family (e.g.
+	 * Fable and Mythos 5, both `fable`) are two constraints. The same pass
+	 * derives the three lists above.
+	 */
+	weeklyScopedEntries: ScopedWeeklyEntry[];
+}
+
+/**
+ * One `weekly_scoped` entry, classified:
+ * - `reading`: a finite percent and a future reset (in {@link
+ *   NormalizedAnthropicUsage.weeklyScoped});
+ * - `idle`: the idle form, 0% with no reset;
+ * - `unreadable`: anything else, such as a non-finite percent, an elapsed or
+ *   unparseable reset, or a non-zero percent with no reset.
+ * `percent` and `resetsAtMs` are what the entry carries when finite and
+ * parseable, whatever the state.
+ */
+export interface ScopedWeeklyEntry {
+	family: ModelFamily;
+	displayName: string;
+	state: "reading" | "idle" | "unreadable";
+	percent: number | null;
+	resetsAtMs: number | null;
 }
 
 /** Parse an ISO reset timestamp to epoch ms, or null when absent/unparseable. */
@@ -147,7 +172,8 @@ function normalizeWeeklyAll(
  * `present` is the weaker claim from the same pass: the family was NAMED by an
  * entry, usable or not. `idle` is the narrower claim that the entry is the form
  * Anthropic emits for a window with no usage this week (0%, no reset). All
- * three are computed in one loop so they cannot drift over which entries exist.
+ * three, and the per-entry list, are computed in one loop so they cannot
+ * drift over which entries exist.
  */
 function normalizeWeeklyScoped(
 	data: AnthropicUsageData,
@@ -156,10 +182,12 @@ function normalizeWeeklyScoped(
 	readings: ScopedFamilyLimit[];
 	present: ModelFamily[];
 	idle: ModelFamily[];
+	entries: ScopedWeeklyEntry[];
 } {
 	const readings: ScopedFamilyLimit[] = [];
 	const present: ModelFamily[] = [];
 	const idle: ModelFamily[] = [];
+	const entries: ScopedWeeklyEntry[] = [];
 	for (const entry of data.limits ?? []) {
 		if (entry.kind !== "weekly_scoped") continue;
 		// Family resolution comes FIRST: an entry naming no known family says
@@ -170,29 +198,46 @@ function normalizeWeeklyScoped(
 		const family = getModelFamily(displayName);
 		if (family === null) continue;
 		if (!present.includes(family)) present.push(family);
+		const percent = isFiniteNumber(entry.percent) ? entry.percent : null;
+		const resetsAtMs = parseResetMs(entry.resets_at);
 		// The idle form: nothing spent AND no reset instant, which is what an
 		// unopened window looks like when the provider lists it instead of
 		// omitting it. Tested before usability, because the entry is by
 		// definition not a reading — it has no reset to parse.
 		if (
 			entry.percent === 0 &&
-			(entry.resets_at === null || entry.resets_at === undefined) &&
-			!idle.includes(family)
+			(entry.resets_at === null || entry.resets_at === undefined)
 		) {
-			idle.push(family);
+			if (!idle.includes(family)) idle.push(family);
+			entries.push({ family, displayName, state: "idle", percent, resetsAtMs });
+			continue;
 		}
-		if (!isFiniteNumber(entry.percent)) continue;
-		const resetsAtMs = parseResetMs(entry.resets_at);
-		if (resetsAtMs === null || resetsAtMs <= nowMs) continue;
+		if (percent === null || resetsAtMs === null || resetsAtMs <= nowMs) {
+			entries.push({
+				family,
+				displayName,
+				state: "unreadable",
+				percent,
+				resetsAtMs,
+			});
+			continue;
+		}
+		entries.push({
+			family,
+			displayName,
+			state: "reading",
+			percent,
+			resetsAtMs,
+		});
 		readings.push({
 			family,
-			percent: entry.percent,
+			percent,
 			resetsAtMs,
 			isActive: entry.is_active,
 			displayName,
 		});
 	}
-	return { readings, present, idle };
+	return { readings, present, idle, entries };
 }
 
 /**
@@ -212,6 +257,7 @@ export function normalizeAnthropicUsage(
 			weeklyScoped: [],
 			weeklyScopedPresent: [],
 			weeklyScopedIdle: [],
+			weeklyScopedEntries: [],
 		};
 	}
 	const scoped = normalizeWeeklyScoped(data, nowMs);
@@ -221,6 +267,7 @@ export function normalizeAnthropicUsage(
 		weeklyScoped: scoped.readings,
 		weeklyScopedPresent: scoped.present,
 		weeklyScopedIdle: scoped.idle,
+		weeklyScopedEntries: scoped.entries,
 	};
 }
 

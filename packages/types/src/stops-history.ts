@@ -44,6 +44,8 @@ export type StopCause =
 	| "provider_overloaded"
 	/** The proxy's own pacing or burst-retry budget refused the request. */
 	| "usage_throttled"
+	/** Every candidate was held at the usage ceiling its owner set. */
+	| "usage_ceiling"
 	/** The request was larger than any eligible account's context window. */
 	| "context_window_exceeded"
 	/** A non-2xx forwarded from upstream that is none of the above. */
@@ -64,6 +66,7 @@ export const STOP_CAUSES: readonly StopCause[] = [
 	"pinned_target_unavailable",
 	"provider_overloaded",
 	"usage_throttled",
+	"usage_ceiling",
 	"context_window_exceeded",
 	"upstream_error",
 	"client_disconnected",
@@ -98,6 +101,7 @@ const EXACT_LABELS: Readonly<Record<string, StopCause>> = {
 	provider_overloaded: "provider_overloaded",
 	burst_retry_exhausted: "usage_throttled",
 	usage_throttled: "usage_throttled",
+	usage_ceiling: "usage_ceiling",
 	context_window_exceeded: "context_window_exceeded",
 };
 
@@ -199,6 +203,7 @@ const OUTCOME_BY_CAUSE: Record<StopCause, RequestOutcome> = {
 	pinned_target_unavailable: "blocked",
 	provider_overloaded: "blocked",
 	usage_throttled: "blocked",
+	usage_ceiling: "blocked",
 	context_window_exceeded: "blocked",
 	upstream_error: "failed",
 	client_disconnected: "disconnected",

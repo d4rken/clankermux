@@ -17,6 +17,7 @@ import {
 } from "./capacity-runway";
 import type { ModelFamily } from "./model-mappings";
 import { servableClassFor } from "./pool-classes";
+import { windowTargetPct } from "./throttle-utils";
 import {
 	extractSevenDay,
 	SEVEN_DAY_ELIGIBLE_PROVIDERS,
@@ -50,6 +51,11 @@ export function weeklyOnlySource(
 		...source,
 		usageData: null,
 		prediction: null,
+		// A 5h hold spends nothing of the week.
+		usageCeilings: source.usageCeilings && {
+			...source.usageCeilings,
+			fiveHourPct: null,
+		},
 		windowObservations: {
 			fiveHour: null,
 			sevenDay: weekly,
@@ -200,12 +206,18 @@ export function computeWeeklyWorkloads(
 		};
 		for (const member of members) {
 			const input = inputs.find((i) => i.accountId === member.id);
-			if (!input?.windows.length) {
-				risk.unknownAccounts++;
+			if (
+				input?.ceilingHolds?.length ||
+				input?.windows.some(
+					(w) => w.utilizationPct >= windowTargetPct(w.targetPct),
+				)
+			) {
+				risk.spentAccounts++;
 				continue;
 			}
-			if (input.windows.some((w) => w.utilizationPct >= 100)) {
-				risk.spentAccounts++;
+			// A ceiling on unknown usage says nothing about the budget.
+			if (!input?.windows.length || input.ceilingUsageUnknown) {
+				risk.unknownAccounts++;
 				continue;
 			}
 			const forecasts = input.windows.map((w) => ({

@@ -16,6 +16,7 @@ export {
 	type RunwayAccountSource,
 	type RunwayHeadline,
 	type RunwayKeyInput,
+	type RunwayUsageCeilingEvidence,
 	type RunwayWindowObservations,
 	scopedFamilyIdle,
 	scopedFamilyPresence,
@@ -73,6 +74,7 @@ export {
 	type RunwayAssumedCredits,
 	type RunwayBand,
 	type RunwayCause,
+	type RunwayCeilingHold,
 	type RunwayOutcome,
 	type RunwayResetCreditBank,
 	type RunwayWindowInput,
@@ -366,6 +368,7 @@ export {
 	FIXED_WINDOW_DURATION_MS,
 	isWeeklyPacedWindow,
 	type SupportedWindow,
+	windowTargetPct,
 } from "./throttle-utils";
 export {
 	type AccountTier,
@@ -398,6 +401,28 @@ export {
 	resetUpstreamUsagePresence,
 } from "./upstream-usage-presence";
 export {
+	capacityToUsageCeilings,
+	effectiveUsageEvidenceState,
+	evaluateUsageCeilings,
+	hasUsageCeiling,
+	isAccountWideUsageCeilingAxis,
+	isNearUsageCeiling,
+	poolUsageCeilingRecoveryAtMs,
+	USAGE_CEILING_NEAR_MARGIN_PCT,
+	type UsageAxisEvidence,
+	type UsageCeilingAxis,
+	type UsageCeilingAxisHeadroom,
+	type UsageCeilingBlocker,
+	type UsageCeilingBlockReason,
+	type UsageCeilingEvaluation,
+	type UsageEvidenceChannel,
+	type UsageEvidenceState,
+	usageCeilingForAxis,
+	usageCeilingHeadroom,
+	usageCeilingRecoveryAtMs,
+	usageCeilingRequestBlockers,
+} from "./usage-ceilings";
+export {
 	collectObservedWindows,
 	getRepresentativeUtilization as getNormalizedRepresentativeUtilization,
 	isAnthropicUsageShape,
@@ -406,6 +431,7 @@ export {
 	normalizeAnthropicUsage,
 	type ObservedWindow,
 	reportsNoSessionWindow,
+	type ScopedWeeklyEntry,
 } from "./usage-normalizer";
 export {
 	computeUsagePrediction,
@@ -432,7 +458,7 @@ export {
 	SEVEN_DAY_ELIGIBLE_PROVIDERS,
 	USAGE_HISTORY_PROVIDERS,
 } from "./usage-window-extract";
-export { levenshteinDistance } from "./utils";
+export { fractionToPercent, levenshteinDistance } from "./utils";
 export {
 	baseUrlShapeProblem,
 	patterns,

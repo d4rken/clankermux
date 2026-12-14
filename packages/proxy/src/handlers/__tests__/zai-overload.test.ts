@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { peekZaiOverload, recoverZaiOverload } from "../zai-overload";
+import { UsageCeilingError } from "../../usage-ceiling";
+import {
+	isZaiOverloadResponse,
+	peekZaiOverload,
+	recoverZaiOverload,
+} from "../zai-overload";
 
 const error = 'data: {"error":{"code":1305,"message":"overloaded"}}\n\n';
 function sse(chunks: string[]) {
@@ -109,6 +114,20 @@ describe("Zai leading SSE overload", () => {
 			sse([error]),
 		);
 		expect(result.status).toBe(529);
+		expect((await result.json()).error.code).toBe(1305);
+	});
+	it("answers with the first send's overload when the usage ceiling refuses the retry", async () => {
+		const first = sse([error]);
+		first.headers.set("x-request-id", "first-send");
+		const result = await recoverZaiOverload(first, async () => {
+			throw new UsageCeilingError([], null, {
+				fiveHourPct: 60,
+				weeklyPct: null,
+			});
+		});
+		expect(result.status).toBe(529);
+		expect(isZaiOverloadResponse(result)).toBe(true);
+		expect(result.headers.get("x-request-id")).toBe("first-send");
 		expect((await result.json()).error.code).toBe(1305);
 	});
 	it("does not inspect non-SSE retries or non-200 responses", async () => {

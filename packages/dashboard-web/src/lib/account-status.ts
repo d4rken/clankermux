@@ -5,6 +5,7 @@ import {
 import type {
 	AccountResponse,
 	RateLimitCause,
+	UsageCeilingHold,
 	UsageExhaustionBinding,
 } from "@clankermux/types";
 import { HARD_RATE_LIMIT_CAUSES } from "@clankermux/types";
@@ -16,6 +17,7 @@ import {
 	type RenewalUrgency,
 } from "./renewal";
 import { getExhaustedScopedFamilies } from "./secondary-limits";
+import { accountWideUsageCeilingHolds } from "./usage-ceilings";
 
 /**
  * Only these hard-limit statuses mean the account is actually blocked; soft
@@ -56,6 +58,62 @@ export function formatResetTime(iso: string): string {
 		day: "numeric",
 		hour: "2-digit",
 		minute: "2-digit",
+	});
+}
+
+function shouldShowResetDate(window: string | null): boolean {
+	return (
+		window === "seven_day" ||
+		window === "seven_day_opus" ||
+		window === "seven_day_sonnet" ||
+		window === "seven_day_scoped" ||
+		window === "weekly" ||
+		window === "monthly" ||
+		window === "time_limit" ||
+		window === "tokens_limit" ||
+		window === "tokens_limit_weekly"
+	);
+}
+
+export function isSameLocalDay(a: Date, b: Date): boolean {
+	return (
+		a.getFullYear() === b.getFullYear() &&
+		a.getMonth() === b.getMonth() &&
+		a.getDate() === b.getDate()
+	);
+}
+
+/**
+ * A window's reset moment as the usage bars show it, with no leading verb:
+ * "Aug 27, 08:59", or "08:59" for a same-day reset of a window whose stamp
+ * omits the date. Callers prefix "Resets " or place it where a verb would not
+ * fit (the compact caption puts the countdown first).
+ */
+export function formatResetStamp(
+	resetTime: string,
+	window: string | null,
+	now: number,
+): string {
+	const resetDate = new Date(resetTime);
+	// A bare time-of-day is misleading for any reset that isn't today (e.g. the
+	// fallback "Rate limit window" can carry a weekly reset days away), so the
+	// date is included whenever the reset falls on a different local day.
+	if (
+		shouldShowResetDate(window) ||
+		!isSameLocalDay(resetDate, new Date(now))
+	) {
+		return resetDate.toLocaleString(undefined, {
+			month: "short",
+			day: "numeric",
+			hour: "2-digit",
+			minute: "2-digit",
+			hour12: false,
+		});
+	}
+	return resetDate.toLocaleTimeString(undefined, {
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
 	});
 }
 
@@ -137,6 +195,30 @@ export interface AccountStatus {
 	staleLockDetected: boolean;
 	/** Proactive usage throttling is delaying requests right now. */
 	isUsageThrottled: boolean;
+	/**
+	 * Whether to render the plain "Throttled" text: throttling is active and no
+	 * account-wide usage-ceiling hold explains why the account is idle. Pacing
+	 * to the ceiling throttles a held account until its reset, which the hold
+	 * chip already states.
+	 */
+	showThrottled: boolean;
+	/**
+	 * The account is held at its usage ceiling on an account-wide window, as
+	 * {@link UsageCeilingHoldSummary}. Null when not held, and when the only
+	 * held readings are at 100%, where the rate-limit chip already states the
+	 * provider's own exhaustion.
+	 */
+	usageCeilingHold: UsageCeilingHoldSummary | null;
+	/**
+	 * Model families held at the weekly usage ceiling while other families keep
+	 * routing, one per family key. Omits families whose weekly-exhausted chip
+	 * already shows, and is empty while an account-wide hold shows.
+	 */
+	usageCeilingFamilyHolds: Array<
+		UsageCeilingHoldSummary & {
+			family: string;
+		}
+	>;
 	/** Provider-wide overload cooldown end (ms epoch) if active, else null. */
 	providerOverloadedUntil: number | null;
 	/** Whole minutes left on the provider-wide overload cooldown (min 1), else null. */
@@ -226,6 +308,68 @@ export interface AccountStatus {
 	isDuplicateAccount: boolean;
 	/** Ids of the other accounts this account duplicates (empty when not a duplicate). */
 	duplicateAccountIds: string[];
+}
+
+/**
+ * Blockers that hold together, as the one hold a chip states: `at_ceiling`
+ * until `untilMs`, or `usage_unknown` when a ceilinged window has no usable
+ * reading. `untilLabel` stamps `untilMs` as the usage bars stamp that window's
+ * reset; both are null when the hold has no date.
+ */
+export interface UsageCeilingHoldSummary {
+	reason: "at_ceiling" | "usage_unknown";
+	untilMs: number | null;
+	untilLabel: string | null;
+}
+
+/**
+ * Every blocker must clear before the account, or the family, serves again,
+ * so the hold lasts until the latest reset, and has no date when any blocker
+ * is undated. E.g. a 5h hold resetting at 14:00 and a weekly one on Friday
+ * read "until Friday".
+ */
+function combineUsageCeilingHolds(
+	holds: readonly UsageCeilingHold[],
+	now: number,
+): UsageCeilingHoldSummary {
+	if (holds.some((hold) => hold.reason === "usage_unknown")) {
+		return { reason: "usage_unknown", untilMs: null, untilLabel: null };
+	}
+	let latest: { resetAt: number; axis: UsageCeilingHold["axis"] } | null = null;
+	for (const { resetAt, axis } of holds) {
+		if (resetAt === null)
+			return { reason: "at_ceiling", untilMs: null, untilLabel: null };
+		if (latest === null || resetAt > latest.resetAt) latest = { resetAt, axis };
+	}
+	if (latest === null)
+		return { reason: "at_ceiling", untilMs: null, untilLabel: null };
+	return {
+		reason: "at_ceiling",
+		untilMs: latest.resetAt,
+		untilLabel: formatResetStamp(
+			new Date(latest.resetAt).toISOString(),
+			latest.axis === "five_hour" ? "five_hour" : "seven_day",
+			now,
+		),
+	};
+}
+
+/** The account-wide hold the chip states, from the server's blockers. */
+function deriveUsageCeilingHold(
+	holds: readonly UsageCeilingHold[],
+	isUsageExhausted: boolean,
+	now: number,
+): AccountStatus["usageCeilingHold"] {
+	if (holds.length === 0) return null;
+	if (
+		isUsageExhausted &&
+		holds.every(
+			(hold) => hold.utilizationPct !== null && hold.utilizationPct >= 100,
+		)
+	) {
+		return null;
+	}
+	return combineUsageCeilingHolds(holds, now);
 }
 
 /**
@@ -342,6 +486,14 @@ export function deriveAccountStatus(
 		? Math.max(1, Math.ceil((providerOverloadedUntil - now) / 60000))
 		: null;
 
+	const ceilingHolds = account.usageCeilingHolds ?? [];
+	const accountWideCeilingHolds = accountWideUsageCeilingHolds(account);
+	const usageCeilingHold = deriveUsageCeilingHold(
+		accountWideCeilingHolds,
+		isUsageExhausted,
+		now,
+	);
+
 	// Family-weekly exhaustion chips. Suppressed while the account-wide
 	// weekly-exhaustion chip is showing (binding "weekly", or legacy payloads
 	// with no binding) — one exhaustion story at a time; a SESSION (5h) binding
@@ -356,6 +508,28 @@ export function deriveAccountStatus(
 				resetsAtMs: entry.resetsAtMs,
 				hoursLeft: Math.max(1, Math.ceil((entry.resetsAtMs - now) / 3_600_000)),
 			}));
+	const exhaustedFamilyKeys = new Set(
+		exhaustedScopedFamilies.map((entry) => entry.familyKey),
+	);
+	const usageCeilingFamilyHolds: AccountStatus["usageCeilingFamilyHolds"] = [];
+	if (accountWideCeilingHolds.length === 0) {
+		// Several scoped windows can map to one family; each is a blocker.
+		const holdsByFamily = new Map<string, UsageCeilingHold[]>();
+		for (const hold of ceilingHolds) {
+			if (hold.axis !== "weekly_scoped" || hold.family === null) continue;
+			if (exhaustedFamilyKeys.has(hold.family)) continue;
+			const familyHolds = holdsByFamily.get(hold.family);
+			if (familyHolds) familyHolds.push(hold);
+			else holdsByFamily.set(hold.family, [hold]);
+		}
+		for (const [family, holds] of holdsByFamily) {
+			usageCeilingFamilyHolds.push({
+				family,
+				...combineUsageCeilingHolds(holds, now),
+			});
+		}
+		usageCeilingFamilyHolds.sort((a, b) => a.family.localeCompare(b.family));
+	}
 
 	// Peak / off-peak status. Only zai has a peak-hour window. Anthropic briefly
 	// drained 5h sessions faster on weekdays 5–11am PT (announced ~2026-03-27),
@@ -464,6 +638,9 @@ export function deriveAccountStatus(
 			(rateLimitCause ? rateLimitCause !== "ok" : rateLimitStatus !== "OK"),
 		staleLockDetected,
 		isUsageThrottled,
+		showThrottled: isUsageThrottled && accountWideCeilingHolds.length === 0,
+		usageCeilingHold,
+		usageCeilingFamilyHolds,
 		providerOverloadedUntil,
 		providerOverloadMinutes,
 		isProviderProbing,

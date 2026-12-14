@@ -10,12 +10,22 @@ import { eligibleRouteAccounts } from "./routing-service";
  * storm-degrade burst hold and its give-up 429, the context-window hold with
  * its last-resort relaxation and size 400, both family-weekly terminals (and
  * the cooled-sibling hold in front of them), the usage-throttled 529, the
- * provider-overload hold and its 529, and finally the pinned-target and
- * pool-exhausted terminals. Every path returns a Response; there is no
- * fall-through back to the caller.
+ * provider-overload hold and its 529, the usage-ceiling 429, and finally the
+ * pinned-target and pool-exhausted terminals. Every path returns a Response;
+ * there is no fall-through back to the caller.
  *
  * `accounts.length === 0` is a caller-enforced PRECONDITION, not something this
- * module re-checks: the gated candidate list is not even passed in.
+ * module re-checks: the gated candidate list is not even passed in. The one
+ * other caller is a request whose every attempt the usage ceiling refused at
+ * the send before anything was sent: its pool was empty all along. Its
+ * accounts the ceiling refused are still in the gate snapshots passed in, so
+ * the terminals here read the ceiling record as removing them.
+ *
+ * The usage-ceiling 429 says nothing was sent and the ceiling alone stopped
+ * the request, so it answers only then: no send reached the upstream, no
+ * attempt ended any other way, and no authorized alternative was stopped for
+ * another reason ({@link AdmissionGates.stoppedOtherThanByUsageCeiling}).
+ * Every other mix falls to the terminal for the other cause.
  *
  * `requestMeta`, `gates` and `holds` are deliberately the LIVE per-request
  * objects, not snapshots — this code writes `requestMeta.pinFailure` (the
@@ -57,11 +67,13 @@ import {
 	ERROR_MESSAGES,
 	isAnthropicBurstThrottleActive,
 	isOAuthAnthropicAccount,
+	type ProxyAttemptOutcome,
 	type ProxyContext,
 	proxyWithAccount,
 	type RequestBodyContext,
 	resolveFamilyWeeklyExclusion,
 	resolveTransientlyCooledFamilySibling,
+	selectionDropsFor,
 	type TransientlyCooledFamilySibling,
 } from "./handlers";
 // Direct leaf import (not via the `handlers` barrel) — see the module comment.
@@ -75,6 +87,11 @@ import {
 	type RecoveryHolds,
 } from "./recovery-holds";
 import { retryAfterFromDeadlines } from "./retry-after";
+import { upstreamSendCount } from "./routing-dispatch";
+import {
+	createUsageCeilingResponse,
+	USAGE_CEILING_LABEL,
+} from "./usage-ceiling";
 
 // Same channel name as handleProxy's own logger: this module was carved out of
 // it, and the log lines below must keep their historical prefix.
@@ -138,12 +155,12 @@ export interface ZeroAccountsOutcomeDeps {
 		opts?: { failoverAttempts?: number },
 	) => Promise<Response>;
 	/**
-	 * handleProxy's live count of real upstream attempts. Read at the moment a
+	 * handleProxy's live count of dispatched upstream attempts. Read when a
 	 * terminal fires, NOT captured at construction: the holds below make wake
 	 * attempts through the counted probe gate, so a zero-accounts request can
 	 * reach its terminal having genuinely tried upstream several times.
 	 */
-	getUpstreamAttempts: () => number;
+	getDispatchedAttempts: () => number;
 	/**
 	 * handleProxy's once-per-request post-gate routing log. Called from every
 	 * admission point here, exactly as it is from the ones outside.
@@ -156,8 +173,16 @@ export interface ZeroAccountsOutcomeDeps {
 	 */
 	attemptThroughProbeGate: (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 	) => Promise<{ response: Response | null; suppressed: boolean }>;
+	/** handleProxy's request-level outcome observer (see RecoveryHoldsDeps). */
+	noteAttemptOutcome: (outcome: ProxyAttemptOutcome, account: Account) => void;
+	/**
+	 * Whether any admitted attempt ended other than in a ceiling refusal
+	 * before its send, or a candidate was passed over behind another
+	 * request's recovery probe.
+	 */
+	attemptsStoppedOtherwise: () => boolean;
 }
 
 /**
@@ -188,9 +213,11 @@ export async function resolveZeroAccountsOutcome(
 		holds,
 		recordSyntheticErrorResponse,
 		createProviderOverloadedResponse,
-		getUpstreamAttempts,
+		getDispatchedAttempts,
 		logFinalOrderOnce,
 		attemptThroughProbeGate,
+		noteAttemptOutcome,
+		attemptsStoppedOtherwise,
 	} = deps;
 
 	// Re-check advice for the pinned terminals below: the earliest dated blocker
@@ -243,7 +270,9 @@ export async function resolveZeroAccountsOutcome(
 				if (
 					a.paused ||
 					!isPinAllowed(a) ||
-					a.rate_limited_reason === "org_permission_denied"
+					a.rate_limited_reason === "org_permission_denied" ||
+					// Its cooldown lifting would not make it servable.
+					gates.isUsageCeilingHeld(a)
 				)
 					return false;
 				const rl =
@@ -378,7 +407,8 @@ export async function resolveZeroAccountsOutcome(
 			heldAccount &&
 			!heldAccount.paused &&
 			isOAuthAnthropicAccount(heldAccount) &&
-			isAnthropicBurstThrottleActive()
+			isAnthropicBurstThrottleActive() &&
+			!gates.isUsageCeilingHeld(heldAccount)
 		) {
 			const heldCapacity = getFreshRoutingCapacity(
 				usageCache,
@@ -517,6 +547,9 @@ export async function resolveZeroAccountsOutcome(
 			let relaxSuppressed = 0;
 			for (let i = 0; i < relaxCandidates.length; i++) {
 				const { account } = relaxCandidates[i];
+				// Fits, but held: not evidence about the request's size either,
+				// and the ceiling is what stops this alternative.
+				if (gates.excludeIfUsageCeilingHeld(account)) continue;
 				log.info(
 					`Context-window last-resort: attempting excluded Codex account ` +
 						`"${account.name}" against full window (estimate=${gateTokenEstimate})`,
@@ -526,39 +559,43 @@ export async function resolveZeroAccountsOutcome(
 				// exactly one probe. Suppressed → skip to the next candidate;
 				// nothing was attempted, so it counts as neither a relaxation
 				// attempt nor (crucially) as evidence about the request's SIZE.
-				const gated = await attemptThroughProbeGate(account, () => {
-					logFinalOrderOnce(account.id);
-					relaxAttempted = true;
-					return proxyWithAccount(
-						req,
-						url,
-						account,
-						requestMeta,
-						finalBodyBuffer,
-						finalCreateBodyStream,
-						i,
-						ctx,
-						getAttemptTarget(requestMeta, account).upstreamModel,
-						apiKeyId,
-						apiKeyName,
-						requestBodyContext,
-						// On the last candidate, forward a real upstream
-						// rate-limit/overload as the honest terminal rather than
-						// collapsing it to null.
-						i === relaxCandidates.length - 1,
-						{
-							// Thread the client signal so a disconnect aborts the in-flight
-							// attempt instead of waiting for the upstream timeout.
-							signal: req.signal,
-							// This loop is a failover loop too: a transient 5xx on one
-							// relaxation candidate must try the next one rather than be
-							// forwarded as this path's answer. This IS the request's last
-							// resort, so the final candidate's 5xx is forwarded.
-							forwardTransientServerError: () =>
-								i === relaxCandidates.length - 1,
-						},
-					);
-				});
+				const gated = await attemptThroughProbeGate(
+					account,
+					(precedingAttempts) => {
+						logFinalOrderOnce(account.id);
+						relaxAttempted = true;
+						return proxyWithAccount(
+							req,
+							url,
+							account,
+							requestMeta,
+							finalBodyBuffer,
+							finalCreateBodyStream,
+							precedingAttempts,
+							ctx,
+							getAttemptTarget(requestMeta, account).upstreamModel,
+							apiKeyId,
+							apiKeyName,
+							requestBodyContext,
+							// On the last candidate, forward a real upstream
+							// rate-limit/overload as the honest terminal rather than
+							// collapsing it to null.
+							i === relaxCandidates.length - 1,
+							{
+								// Thread the client signal so a disconnect aborts the in-flight
+								// attempt instead of waiting for the upstream timeout.
+								signal: req.signal,
+								// This loop is a failover loop too: a transient 5xx on one
+								// relaxation candidate must try the next one rather than be
+								// forwarded as this path's answer. This IS the request's last
+								// resort, so the final candidate's 5xx is forwarded.
+								forwardTransientServerError: () =>
+									i === relaxCandidates.length - 1,
+								onOutcome: (o) => noteAttemptOutcome(o, account),
+							},
+						);
+					},
+				);
 				if (gated.suppressed) {
 					relaxSuppressed += 1;
 					continue;
@@ -587,7 +624,24 @@ export async function resolveZeroAccountsOutcome(
 			// request was too large whenever every fitting candidate was merely
 			// probe-suppressed — a non-retryable answer to a purely temporary,
 			// retryable condition.
-			if (relaxCandidates.length === 0) {
+			// An account held at its usage ceiling never reached the context
+			// gate. If it could hold this request once the ceiling lifts, the
+			// request is not too large for the pool and the size 400 must not
+			// answer for it. Read now: the hold and the relaxation can add one.
+			// Selection may have dropped one for a cooldown before any gate
+			// saw its ceiling; the precedence below decides which of the two
+			// it waits on.
+			const ceilingHeldCouldFit =
+				gates.usageCeilingExcludedAccounts.some(({ account }) =>
+					gates.fitsContextUnmargined(account),
+				) ||
+				selectionDropsFor(requestMeta).some(
+					({ account, reason }) =>
+						reason === "cooldown" &&
+						gates.fitsContextUnmargined(account) &&
+						gates.isUsageCeilingHeld(account),
+				);
+			if (relaxCandidates.length === 0 && !ceilingHeldCouldFit) {
 				// Assigned rather than returned: the recorder call below must run
 				// after this block's `finally` has stopped the idle re-arm.
 				contextWindowTerminal = createContextWindowExceededResponse(
@@ -618,7 +672,7 @@ export async function resolveZeroAccountsOutcome(
 				await recordSyntheticErrorResponse(
 					contextWindowTerminal,
 					"context_window_exceeded",
-					{ failoverAttempts: getUpstreamAttempts() },
+					{ failoverAttempts: getDispatchedAttempts() },
 				);
 			}
 			return contextWindowTerminal;
@@ -630,7 +684,8 @@ export async function resolveZeroAccountsOutcome(
 	// usage throttle applied). A genuine account-wide quota/throttle takes
 	// precedence and is surfaced by the checks around it. Returns a 429 with a
 	// Retry-After from the soonest family reset rather than routing to an
-	// account that will just 429.
+	// account that will just 429. Accounts held at their usage ceiling leave it
+	// in charge, as alternatives its recovery advice and message name.
 	if (
 		gates.familyWeeklyExcludedAccounts.length > 0 &&
 		gates.contextExcludedAccounts.length === 0 &&
@@ -638,6 +693,12 @@ export async function resolveZeroAccountsOutcome(
 		gates.familyWeeklyPacedAccounts.length === 0
 	) {
 		const family = gates.familyWeeklyExcludedAccounts[0].family;
+		// Read when the response is built: the hold below can add to it.
+		const ceilingHeld = () =>
+			gates.usageCeilingExcludedAccounts.map((e) => ({
+				name: e.account.name,
+				recoveryAtMs: e.recoveryAtMs,
+			}));
 
 		// The pool emptied because the requested family is weekly-exhausted on
 		// the reachable account(s). But a DIFFERENT Anthropic account that still
@@ -672,6 +733,7 @@ export async function resolveZeroAccountsOutcome(
 								overloadAttributionModelFor(a),
 							),
 							nowGate,
+							gates.isUsageCeilingHeld(a),
 						),
 					)
 					.filter((s): s is TransientlyCooledFamilySibling => s !== null);
@@ -716,6 +778,7 @@ export async function resolveZeroAccountsOutcome(
 					name: soonestSibling.account.name,
 					availableAt: soonestSibling.availableAt,
 				},
+				ceilingHeld(),
 			);
 			await recordSyntheticErrorResponse(
 				familyResponse,
@@ -731,6 +794,8 @@ export async function resolveZeroAccountsOutcome(
 			family,
 			effectiveRequestModel,
 			Date.now(),
+			null,
+			ceilingHeld(),
 		);
 		await recordSyntheticErrorResponse(
 			familyResponse,
@@ -752,15 +817,21 @@ export async function resolveZeroAccountsOutcome(
 		]);
 		if (!req.signal.aborted) {
 			await recordSyntheticErrorResponse(throttledResponse, "usage_throttled", {
-				failoverAttempts: getUpstreamAttempts(),
+				failoverAttempts: getDispatchedAttempts(),
 			});
 		}
 		return throttledResponse;
 	}
 
+	// The overload stopped every account still available: those past its
+	// gate that the usage ceiling then refused (at the send, or in a hold)
+	// are not alternatives either.
+	const ceilingRefused = new Set(
+		gates.usageCeilingExcludedAccounts.map((e) => e.account.id),
+	);
 	if (
 		selectedAccounts.length > 0 &&
-		providerAvailableAccounts.length === 0 &&
+		providerAvailableAccounts.every((a) => ceilingRefused.has(a.id)) &&
 		providerOverloadedAccounts.length > 0
 	) {
 		// Hold (bounded, capped) for the family to recover instead of bouncing
@@ -771,8 +842,34 @@ export async function resolveZeroAccountsOutcome(
 		if (held) return held;
 		return await createProviderOverloadedResponse(
 			holds.refreshOverloadUntils(providerOverloadedAccounts),
-			{ failoverAttempts: getUpstreamAttempts() },
+			{ failoverAttempts: getDispatchedAttempts() },
 		);
+	}
+
+	// The usage ceiling alone stopped this request (see the module comment).
+	// A ceiling stays until the window it caps resets or is observed under it
+	// again, so nothing here holds for it. Asked first: it records a dropped
+	// account its ceiling also holds.
+	const stoppedOtherwise =
+		gates.stoppedOtherThanByUsageCeiling(selectionDropsFor(requestMeta)) ||
+		attemptsStoppedOtherwise() ||
+		holds.overloadSuppressedAttempts.length > 0 ||
+		upstreamSendCount(requestMeta) > 0;
+	if (
+		!stoppedOtherwise &&
+		gates.usageCeilingExcludedAccounts.length > 0 &&
+		!req.signal.aborted
+	) {
+		cacheBodyStore.discardStaged(requestMeta.id);
+		const ceilingResponse = createUsageCeilingResponse(
+			gates.usageCeilingExcludedAccounts,
+			effectiveRequestModel ?? requestMeta.requestedModel ?? null,
+			Date.now(),
+		);
+		await recordSyntheticErrorResponse(ceilingResponse, USAGE_CEILING_LABEL, {
+			failoverAttempts: getDispatchedAttempts(),
+		});
+		return ceilingResponse;
 	}
 
 	// The client hung up while account selection was running. Both terminals
@@ -822,12 +919,20 @@ export async function resolveZeroAccountsOutcome(
 	// Log to request history via worker
 	// Re-fetch from DB — selectedAccounts is empty here (strategy already
 	// filtered out unavailable accounts), so we need fresh data to populate
-	// per-account cooldown info in the 503 body.
-	const allAccounts = (await eligibleRouteAccounts(requestMeta, ctx)).filter(
-		(a) => a.provider === ctx.provider.name,
-	);
+	// per-account cooldown info in the 503 body. Every alternative the route
+	// authorizes, whatever its provider: any of them can be the one whose
+	// cooldown decided this terminal.
+	const allAccounts = await eligibleRouteAccounts(requestMeta, ctx);
 
-	const poolExhaustedResponse = createPoolExhaustedResponse(allAccounts);
+	const poolExhaustedResponse = createPoolExhaustedResponse(
+		allAccounts,
+		new Map(
+			gates.usageCeilingExcludedAccounts.map((e) => [
+				e.account.id,
+				e.recoveryAtMs,
+			]),
+		),
+	);
 
 	// Skip request-history logging for synthetic auto-refresh probes that
 	// 503 because their target account is on a known cooldown. Logging

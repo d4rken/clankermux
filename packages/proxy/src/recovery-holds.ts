@@ -30,7 +30,9 @@ import type {
 import { cacheBodyStore } from "./cache-body-store";
 import {
 	abortableSleep,
+	attemptFailureOf,
 	HOLD_OVERFLOW,
+	HOLD_USAGE_CEILING,
 	holdAndRetryCacheAccount,
 	isTrustedSyntheticProbe,
 	type ProxyAttemptOutcome,
@@ -55,6 +57,7 @@ import {
 	getProviderOverloadUntil,
 	inspectProviderOverload,
 } from "./provider-overload-cooldown";
+import { upstreamSendCount } from "./routing-dispatch";
 
 // Same channel name as handleProxy's own logger: this module was carved out of
 // it, and the log lines below must keep their historical prefix.
@@ -119,21 +122,30 @@ const OVERLOAD_HOLD_PROBE_POLL_MS = 1_500;
  *
  * Shared so the hold's own per-round classification and the pre-hold seeding
  * cannot drift apart — they did, and the seeding folded `overload_529` in.
+ *
+ * A usage-ceiling refusal is judged by the failure it stands for
+ * (`attemptFailureOf`): before any send it is no failure, since the ceiling
+ * gate keeps the account out of every later selection anyway.
  */
 export function isOrdinaryAttemptFailure(
 	outcome: ProxyAttemptOutcome,
 ): boolean {
+	const failure = attemptFailureOf(outcome);
 	return (
-		outcome.kind !== "overload_suppressed" && outcome.kind !== "overload_529"
+		failure !== null &&
+		failure.kind !== "overload_suppressed" &&
+		failure.kind !== "overload_529"
 	);
 }
 
 /** Model-scoped quota and unclassified failures cannot exclude an entire account. */
 export function isAccountWideFailure(outcome: ProxyAttemptOutcome): boolean {
+	const failure = attemptFailureOf(outcome);
 	return (
-		isOrdinaryAttemptFailure(outcome) &&
-		outcome.kind !== "other" &&
-		outcome.kind !== "model_quota_exhausted"
+		failure !== null &&
+		isOrdinaryAttemptFailure(failure) &&
+		failure.kind !== "other" &&
+		failure.kind !== "model_quota_exhausted"
 	);
 }
 
@@ -214,9 +226,15 @@ export interface RecoveryHoldsDeps {
 	 */
 	attemptThroughProbeGate: (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 		options?: { reprobe?: boolean },
 	) => Promise<{ response: Response | null; suppressed: boolean }>;
+	/**
+	 * handleProxy's request-level outcome observer, told of every attempt a
+	 * hold makes before the hold's own classification runs: it owns the
+	 * attempt counts and the usage-ceiling record the terminals read.
+	 */
+	noteAttemptOutcome: (outcome: ProxyAttemptOutcome, account: Account) => void;
 }
 
 /** The per-request recovery holds, plus the state they accumulate. */
@@ -280,6 +298,12 @@ export interface RecoveryHolds {
 	readonly burstAttemptedAccountId: string | null;
 	readonly burstHoldDeclined: boolean;
 	readonly burstHeldAccountForGiveUp: Account | null;
+	/**
+	 * A burst hold ended because the held account reached its usage ceiling
+	 * before this request sent anything: a ceiling stop that no attempt
+	 * recorded, for the request's terminal.
+	 */
+	readonly burstHoldEndedAtUsageCeiling: boolean;
 	readonly burstHeldId: string | null;
 }
 
@@ -303,6 +327,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		nonCodexHoldTimingOverride,
 		logFinalOrderOnce,
 		attemptThroughProbeGate,
+		noteAttemptOutcome,
 	} = deps;
 
 	// Resolved once: the non-Codex hold's clock, jitter width and sleep. Production
@@ -331,6 +356,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 	// `burstHeldAccountForGiveUp`) rather than the generic ALL_ACCOUNTS_FAILED.
 	let burstHoldDeclined = false;
 	let burstHeldAccountForGiveUp: Account | null = null;
+	let burstHoldEndedAtUsageCeiling = false;
 	// Candidates an OVERLOAD stopped from reaching upstream, from either of two
 	// routes: refused by half-open probe admission (another request is probing,
 	// or an open bucket won a race against the gate), or dropped by the attempt
@@ -540,50 +566,54 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			}
 			// Same single-flight probe gate as every other upstream attempt: a hold
 			// wake must not stampede a freshly-recovered account either.
-			const gated = await attemptThroughProbeGate(candidate, () => {
-				logFinalOrderOnce(candidate.id);
-				return proxyWithAccount(
-					req,
-					url,
-					candidate,
-					requestMeta,
-					finalBodyBuffer,
-					finalCreateBodyStream,
-					i,
-					ctx,
-					resolvedModelForAccount(candidate),
-					apiKeyId,
-					apiKeyName,
-					requestBodyContext,
-					false,
-					{
-						...(options?.signal ? { signal: options.signal } : {}),
-						// A transient 5xx is reported to this sweep as an ordinary
-						// failure, NEVER forwarded — the sweep cannot declare the
-						// request exhausted from its own array index. Being last in
-						// THIS round is not being last for the request: an earlier
-						// candidate may have been skipped behind an in-flight probe
-						// whose verdict the hold is still waiting for, and the
-						// context-window hold has Codex relaxation candidates behind
-						// it. Forwarding here would end the hold and skip both.
-						forwardTransientServerError: () => false,
-						// Log-level only: inside a hold an admission refusal is the
-						// expected steady state, and the hold logs its own exit summary.
-						fromHold: true,
-						onOutcome: (o) => {
-							if (o.kind === "overload_suppressed") {
-								round.sawOverloadSuppression = true;
-							} else if (o.kind === "overload_529") {
-								round.sawRetrip = true;
-							} else if (isOrdinaryAttemptFailure(o)) {
-								// Attributed to the candidate, so a later poll can skip
-								// exactly this account rather than the whole round.
-								round.ordinaryFailedAccountIds.add(candidate.id);
-							}
+			const gated = await attemptThroughProbeGate(
+				candidate,
+				(precedingAttempts) => {
+					logFinalOrderOnce(candidate.id);
+					return proxyWithAccount(
+						req,
+						url,
+						candidate,
+						requestMeta,
+						finalBodyBuffer,
+						finalCreateBodyStream,
+						precedingAttempts,
+						ctx,
+						resolvedModelForAccount(candidate),
+						apiKeyId,
+						apiKeyName,
+						requestBodyContext,
+						false,
+						{
+							...(options?.signal ? { signal: options.signal } : {}),
+							// A transient 5xx is reported to this sweep as an ordinary
+							// failure, NEVER forwarded — the sweep cannot declare the
+							// request exhausted from its own array index. Being last in
+							// THIS round is not being last for the request: an earlier
+							// candidate may have been skipped behind an in-flight probe
+							// whose verdict the hold is still waiting for, and the
+							// context-window hold has Codex relaxation candidates behind
+							// it. Forwarding here would end the hold and skip both.
+							forwardTransientServerError: () => false,
+							// Log-level only: inside a hold an admission refusal is the
+							// expected steady state, and the hold logs its own exit summary.
+							fromHold: true,
+							onOutcome: (o) => {
+								noteAttemptOutcome(o, candidate);
+								if (o.kind === "overload_suppressed") {
+									round.sawOverloadSuppression = true;
+								} else if (o.kind === "overload_529") {
+									round.sawRetrip = true;
+								} else if (isOrdinaryAttemptFailure(o)) {
+									// Attributed to the candidate, so a later poll can skip
+									// exactly this account rather than the whole round.
+									round.ordinaryFailedAccountIds.add(candidate.id);
+								}
+							},
 						},
-					},
-				);
-			});
+					);
+				},
+			);
 			// Suppressed: another request is probing this candidate and NOTHING was
 			// attempted. Record the ACCOUNT — it is neither a failure nor a served
 			// round; the hold loops wait for this candidate's in-flight verdict and
@@ -809,8 +839,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 					ctx,
 					effectiveRequestModel ?? undefined,
 				);
-				const { available: reAvailable } =
-					gates.applyProviderOverloadGate(reSelected);
+				const { available: reAvailable } = gates.applyProviderOverloadGate(
+					gates.applyUsageCeilingGate(reSelected),
+				);
 				const { available: rePostThrottle } =
 					gates.applyUsageThrottling(reAvailable);
 				const candidates = gates.applyFallbackCreditPlacement(
@@ -1001,9 +1032,13 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		label: string,
 		opts?: { eligible?: (a: Account) => boolean; clearPinFailure?: boolean },
 	): Promise<Response | null> => {
+		// An account held at its usage ceiling is neither waited on nor retried:
+		// no cooldown it carries lifts the ceiling. Asking records nothing; the
+		// re-selection's gate records the ones it actually holds back.
 		const isEligible = (a: Account): boolean =>
 			a.rate_limited_reason !== "org_permission_denied" &&
-			(opts?.eligible ? opts.eligible(a) : a.provider !== "codex");
+			(opts?.eligible ? opts.eligible(a) : a.provider !== "codex") &&
+			!gates.isUsageCeilingHeld(a);
 		const holdStart = nonCodexNow();
 		// The candidates the PREVIOUS round skipped via the single-flight
 		// recovery-probe gate. Such a candidate has no cooldown deadline to wait
@@ -1107,8 +1142,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 				ctx,
 				effectiveRequestModel ?? undefined,
 			);
-			const { available: reAvailable } =
-				gates.applyProviderOverloadGate(reSelected);
+			const { available: reAvailable } = gates.applyProviderOverloadGate(
+				gates.applyUsageCeilingGate(reSelected),
+			);
 			const { available: rePostThrottle } =
 				gates.applyUsageThrottling(reAvailable);
 			const candidates = gates.applyFallbackCreditPlacement(
@@ -1182,7 +1218,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		const captured: { outcome: ProxyAttemptOutcome | null } = { outcome: null };
 		const gated = await attemptThroughProbeGate(
 			probeAccount,
-			() => {
+			(precedingAttempts) => {
 				logFinalOrderOnce(probeAccount.id);
 				return proxyWithAccount(
 					req,
@@ -1191,7 +1227,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 					requestMeta,
 					finalBodyBuffer,
 					finalCreateBodyStream,
-					0,
+					precedingAttempts,
 					ctx,
 					null,
 					apiKeyId,
@@ -1214,6 +1250,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 						// caller's disposition threaded in, which is not this change.
 						onOutcome: (outcome) => {
 							captured.outcome = outcome;
+							noteAttemptOutcome(outcome, probeAccount);
 						},
 					},
 				);
@@ -1224,6 +1261,8 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		);
 		if (gated.suppressed) return { kind: "suppressed" };
 		if (gated.response) return { kind: "response", response: gated.response };
+		if (captured.outcome?.kind === "usage_ceiling")
+			return { kind: "usage_ceiling" };
 		// A null response is not itself burst evidence. Quota failures without a
 		// memoizable family/reset, and other failed attempts, must end the hold.
 		return captured.outcome?.kind === "retryable_429"
@@ -1239,6 +1278,27 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		heldAccount: Account,
 		confidence: "fresh_headroom" | "stale_should_retry",
 	): Promise<BurstHoldOutcome> => {
+		// The burst give-up answers for a hold that ended on the burst, and for
+		// one the usage ceiling ended after this request had already sent: the
+		// real 429 that started or continued the hold. A ceiling that ended it
+		// before anything was sent leaves the terminal to the request.
+		const keepBurstGiveUp = (): void => {
+			burstHoldDeclined = true;
+			burstHeldAccountForGiveUp = heldAccount;
+		};
+		// Held at its usage ceiling, re-probing would be refused at every send.
+		// Skipped like an overload below, the ceiling recorded as the reason
+		// this alternative stops.
+		if (gates.excludeIfUsageCeilingHeld(heldAccount)) {
+			log.info(
+				`Burst-retry hold skipped for ${heldAccount.name}: held at its usage ceiling — deferring to normal failover`,
+			);
+			if (upstreamSendCount(requestMeta) > 0) {
+				cacheBodyStore.discardStaged(requestMeta.id);
+				keepBurstGiveUp();
+			} else burstHoldEndedAtUsageCeiling = true;
+			return { kind: "gave-up" };
+		}
 		// Provider-overload precedence: an open family/provider breaker means the
 		// upstream itself is sick — holding and re-probing the held account would
 		// only feed more requests into the incident. Skip the hold entirely (no
@@ -1264,6 +1324,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			// Family-scoped overload precedence inside the hold's reprobe loop
 			// (defense in depth for a breaker that opens mid-hold).
 			model: overloadAttributionModelFor(heldAccount),
+			usageCeilingHeld: () => gates.isUsageCeilingHeld(heldAccount),
 			// Deterministic-timing overrides (maxHoldMs/now/jitterMs). Undefined in
 			// production — the hold falls back to its fixed source-level defaults.
 			...(burstHoldTimingOverride ?? {}),
@@ -1273,12 +1334,15 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			return { kind: "served", response: holdResult };
 		}
 
-		// Hold declined/gave up (null) or overflowed (HOLD_OVERFLOW). Discard the
-		// held account's staged body so a later success on a sibling/Codex can't
-		// promote cache bookkeeping under the wrong account.
+		// Hold declined/gave up (null), overflowed (HOLD_OVERFLOW) or ended at the
+		// usage ceiling (HOLD_USAGE_CEILING). Discard the held account's staged
+		// body so a later success on a sibling/Codex can't promote cache
+		// bookkeeping under the wrong account.
 		cacheBodyStore.discardStaged(requestMeta.id);
-		burstHoldDeclined = true;
-		burstHeldAccountForGiveUp = heldAccount;
+		const atCeiling = holdResult === HOLD_USAGE_CEILING;
+		if (atCeiling) gates.excludeIfUsageCeilingHeld(heldAccount);
+		if (!atCeiling || upstreamSendCount(requestMeta) > 0) keepBurstGiveUp();
+		else burstHoldEndedAtUsageCeiling = true;
 		// Double-attempt guard: the held account was just re-probed by the hold. If
 		// its cooldown lapsed it may now be back in `accounts`, so mark it attempted
 		// to make the normal loop skip it (no wasteful duplicate request at the same
@@ -1300,7 +1364,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		}
 
 		log.warn(
-			`Burst-retry ${overflow ? "overflow" : "give-up"} for held account ${heldAccount.name} — falling through to normal failover (healthy siblings first, then Codex-if-fits)`,
+			`Burst-retry ${overflow ? "overflow" : atCeiling ? "end at the usage ceiling" : "give-up"} for held account ${heldAccount.name} — falling through to normal failover (healthy siblings first, then Codex-if-fits)`,
 		);
 		return { kind: "gave-up" };
 	};
@@ -1325,6 +1389,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		},
 		get burstHeldAccountForGiveUp() {
 			return burstHeldAccountForGiveUp;
+		},
+		get burstHoldEndedAtUsageCeiling() {
+			return burstHoldEndedAtUsageCeiling;
 		},
 		burstHeldId,
 	};

@@ -1,3 +1,4 @@
+import type { UsageCeilings } from "@clankermux/types";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Plus } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
@@ -26,6 +27,7 @@ import {
 	AccountModelPermissionsDialog,
 	AccountPriorityDialog,
 	AccountRenewalDialog,
+	AccountUsageCeilingDialog,
 	AnthropicReauthDialog,
 	CodexReauthDialog,
 	DeleteConfirmationDialog,
@@ -142,6 +144,13 @@ export function AccountsTab() {
 		account: null,
 	});
 	const [renewalDialog, setRenewalDialog] = useState<{
+		isOpen: boolean;
+		account: Account | null;
+	}>({
+		isOpen: false,
+		account: null,
+	});
+	const [usageCeilingDialog, setUsageCeilingDialog] = useState<{
 		isOpen: boolean;
 		account: Account | null;
 	}>({
@@ -583,6 +592,25 @@ export function AccountsTab() {
 		}
 	};
 
+	const handleUsageCeilingChange = (account: Account) => {
+		setUsageCeilingDialog({ isOpen: true, account });
+	};
+
+	const handleUpdateUsageCeiling = async (
+		accountId: string,
+		ceilings: UsageCeilings,
+	) => {
+		// Cleared on entry, not on success — see handleUpdatePriority.
+		setActionError(null);
+		try {
+			await api.updateAccountUsageCeiling(accountId, ceilings);
+			await loadAccounts();
+		} catch (err) {
+			setActionError(formatError(err));
+			throw err;
+		}
+	};
+
 	const handleSaveNotes = async (account: Account, notes: string | null) => {
 		try {
 			await api.updateAccountNotes(account.id, notes);
@@ -918,6 +946,7 @@ export function AccountsTab() {
 						onRemove={handleRemoveAccount}
 						onRename={handleRename}
 						onPriorityChange={handlePriorityChange}
+						onUsageCeilingChange={handleUsageCeilingChange}
 						onSaveNotes={handleSaveNotes}
 						onRenewalChange={handleRenewalChange}
 						onRecordPayment={handleRecordPayment}
@@ -989,6 +1018,20 @@ export function AccountsTab() {
 						})
 					}
 					onUpdatePriority={handleUpdatePriority}
+				/>
+			)}
+
+			{usageCeilingDialog.isOpen && usageCeilingDialog.account && (
+				<AccountUsageCeilingDialog
+					account={usageCeilingDialog.account}
+					isOpen={usageCeilingDialog.isOpen}
+					onOpenChange={(open) =>
+						setUsageCeilingDialog({
+							isOpen: open,
+							account: open ? usageCeilingDialog.account : null,
+						})
+					}
+					onUpdateUsageCeiling={handleUpdateUsageCeiling}
 				/>
 			)}
 

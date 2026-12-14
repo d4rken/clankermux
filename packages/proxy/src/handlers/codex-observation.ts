@@ -295,6 +295,7 @@ function applyCodexUsageBookkeeping(
 	codexUsage: UsageData,
 	freshCredits: CodexCreditsInfo | null,
 	weeklyUsedPct: number | null,
+	pollRead: symbol | null = null,
 ): {
 	usage: UsageData;
 	effectiveCredits: CodexCreditsInfo | null;
@@ -359,7 +360,7 @@ function applyCodexUsageBookkeeping(
 	}
 	const effectiveCredits = codexUsage.codexCredits ?? null;
 
-	usageCache.set(account.id, codexUsage);
+	usageCache.set(account.id, codexUsage, pollRead);
 	log.debug(
 		`Updated Codex usage cache for ${account.name}: 5h=${codexUsage.five_hour?.utilization ?? "n/a"}%, 7d=${codexUsage.seven_day.utilization}%`,
 	);
@@ -587,6 +588,8 @@ export interface ApplyCodexUsageStatusOptions {
 	 * same name). Defaults to the application instant (weaker).
 	 */
 	observationStartedAtMs?: number;
+	/** The scheduled poll read this is, if any; see `usageCache.set`. */
+	pollRead?: symbol | null;
 }
 
 /**
@@ -654,6 +657,7 @@ export function applyCodexUsageStatus(
 			status.usage,
 			freshCredits,
 			status.weeklyUsedPct,
+			opts.pollRead ?? null,
 		);
 		usage = bookkeeping.usage;
 		effectiveCredits = bookkeeping.effectiveCredits;

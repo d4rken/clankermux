@@ -33,6 +33,7 @@ export {
 } from "./registry";
 export * from "./types";
 // Export usage fetcher
+export * from "./usage-ceiling-evidence";
 export * from "./usage-fetcher";
 export * from "./usage-header-view";
 export * from "./usage-read-budget";

@@ -31,6 +31,7 @@ import { codexTransientHoldTotalBudgetMs } from "./codex-transient-hold";
 import { attachRequestId } from "./error-request-id";
 import { isFamilyWeeklyMemoExhausted } from "./family-weekly-memo";
 import {
+	attemptSentNothing,
 	BURST_RETRY_MAX_USAGE_AGE_MS,
 	ERROR_MESSAGES,
 	isAnthropicBurstThrottleActive,
@@ -80,7 +81,7 @@ import {
 } from "./resolved-route";
 import { CLIENT_REQUEST_ID_HEADER } from "./response-handler";
 import { retryAfterFromDeadlines } from "./retry-after";
-import { recordRouteRejection } from "./routing-dispatch";
+import { recordRouteRejection, upstreamSendCount } from "./routing-dispatch";
 import {
 	eligibleRouteAccounts,
 	initializeRequestRoute,
@@ -570,7 +571,9 @@ async function handleIngestedProxy(
 	const {
 		available: providerAvailableAccounts,
 		overloaded: providerOverloadedAccounts,
-	} = gates.applyProviderOverloadGate(selectedAccounts);
+	} = gates.applyProviderOverloadGate(
+		gates.applyUsageCeilingGate(selectedAccounts),
+	);
 
 	const { available: postThrottleAccounts, throttled: throttledAccounts } =
 		gates.applyUsageThrottling(providerAvailableAccounts);
@@ -681,6 +684,21 @@ async function handleIngestedProxy(
 	// neither `recordSyntheticErrorResponse`'s hardcoded 0 nor the candidate-list
 	// length the thrown message quotes.
 	let upstreamAttempts = 0;
+	// Those attempts that sent something: the request's `failoverAttempts`.
+	// Every refusal before the send (a usage ceiling, a refused overload
+	// probe admission) is taken back out of it; only a ceiling refusal also
+	// leaves `upstreamAttempts`, whose terminals judge the attempts that
+	// stopped at the upstream or its translator.
+	let dispatchedAttempts = 0;
+	// Every attempt admitted past the probe gate, those of them the usage
+	// ceiling refused before anything was sent, and whether a candidate was
+	// passed over behind another request's recovery probe. A refusal that sent
+	// nothing is taken back out of `upstreamAttempts`: it was a local skip,
+	// not an upstream attempt. Read by the zero-accounts terminal, which alone
+	// decides whether the ceiling stopped this request.
+	let admittedAttempts = 0;
+	let unsentCeilingRefusals = 0;
+	let probeSuppressedCandidate = false;
 	/** Both missing-model and plan-entitlement responses reject a frozen target.
 	 * Provider routing restrictions are separate and never count toward this terminal. */
 	let modelRejectedAttempts = 0;
@@ -701,6 +719,7 @@ async function handleIngestedProxy(
 		outcome: ProxyAttemptOutcome,
 		account: Account,
 	): void => {
+		if (attemptSentNothing(outcome)) dispatchedAttempts--;
 		if (outcome.kind === "invalid_request") {
 			untranslatableAttempts++;
 			untranslatableAccountIds.add(account.id);
@@ -715,21 +734,42 @@ async function handleIngestedProxy(
 			substitutedAttempts++;
 			substitutedServed.add(outcome.served);
 		}
+		if (outcome.kind === "usage_ceiling") {
+			gates.noteUsageCeilingRefusal(account, {
+				blockers: outcome.blockers,
+				recoveryAtMs: outcome.recoveryAtMs,
+				ceilings: outcome.ceilings,
+			});
+			if (!outcome.dispatched) {
+				upstreamAttempts--;
+				unsentCeilingRefusals++;
+			}
+		}
 	};
-	const countedAttemptThroughProbeGate = (
+	// `attempt` receives how many of this request's attempts were dispatched
+	// before it: its `failoverAttempts`, whichever loop or hold it runs in.
+	const countedAttemptThroughProbeGate = async (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 		options?: { reprobe?: boolean },
-	): Promise<{ response: Response | null; suppressed: boolean }> =>
-		attemptThroughProbeGate(
+	): Promise<{ response: Response | null; suppressed: boolean }> => {
+		const result = await attemptThroughProbeGate(
 			requestMeta,
 			account,
 			() => {
+				const precedingAttempts = dispatchedAttempts;
+				dispatchedAttempts++;
 				upstreamAttempts++;
-				return attempt();
+				admittedAttempts++;
+				return attempt(precedingAttempts);
 			},
 			options,
 		);
+		if (result.suppressed) probeSuppressedCandidate = true;
+		return result;
+	};
+	const attemptsStoppedOtherwise = (): boolean =>
+		probeSuppressedCandidate || admittedAttempts > unsentCeilingRefusals;
 
 	// Every hold that parks a live client connection and re-attempts is built ONCE
 	// per request here (see recovery-holds.ts): the overload hold, the shared
@@ -754,11 +794,11 @@ async function handleIngestedProxy(
 		burstHoldTimingOverride,
 		logFinalOrderOnce,
 		attemptThroughProbeGate: countedAttemptThroughProbeGate,
+		noteAttemptOutcome,
 	});
 
-	// 7. Handle no accounts case
-	if (accounts.length === 0) {
-		return resolveZeroAccountsOutcome({
+	const zeroAccountsOutcome = () =>
+		resolveZeroAccountsOutcome({
 			req,
 			url,
 			ctx,
@@ -779,11 +819,15 @@ async function handleIngestedProxy(
 			holds,
 			recordSyntheticErrorResponse,
 			createProviderOverloadedResponse,
-			getUpstreamAttempts: () => upstreamAttempts,
+			getDispatchedAttempts: () => dispatchedAttempts,
 			logFinalOrderOnce,
 			attemptThroughProbeGate: countedAttemptThroughProbeGate,
+			noteAttemptOutcome,
+			attemptsStoppedOtherwise,
 		});
-	}
+
+	// 7. Handle no accounts case
+	if (accounts.length === 0) return zeroAccountsOutcome();
 
 	// 8. Log selected accounts
 	log.info(
@@ -822,7 +866,10 @@ async function handleIngestedProxy(
 		if (
 			heldAccount &&
 			!heldAccount.paused &&
-			isOAuthAnthropicAccount(heldAccount)
+			isOAuthAnthropicAccount(heldAccount) &&
+			// Held at its ceiling, the pin is attempted by nothing: neither the
+			// preflight nor a hold, both of which bypass the gate chain.
+			!gates.isUsageCeilingHeld(heldAccount)
 		) {
 			// The hold uses the shared `reprobe` closure defined above.
 
@@ -1214,62 +1261,65 @@ async function handleIngestedProxy(
 			// freshly-recovered account admits exactly ONE probe. Concurrent requests
 			// that would re-select it are suppressed and skip to the next candidate
 			// instead of stampeding it.
-			const gated = await countedAttemptThroughProbeGate(list[i], () => {
-				logFinalOrderOnce(list[i].id);
-				return proxyWithAccount(
-					req,
-					url,
-					list[i],
-					requestMeta,
-					finalBodyBuffer,
-					finalCreateBodyStream,
-					i,
-					ctx,
-					modelOverride,
-					apiKeyId,
-					apiKeyName,
-					requestBodyContext,
-					// Evaluated when the 529 ARRIVES, not now: a later candidate can
-					// become attemptable while this attempt is in flight (a sibling's
-					// recovery-probe lease is released, an overload bucket closes), and
-					// a pre-fetch snapshot would forward the 529 to the client instead
-					// of failing over to it.
-					() =>
-						i === list.length - 1 ||
-						gates.shouldForwardProviderOverloadIfNoCrossProviderFallback(
-							list,
-							i,
-						) ||
-						gates.everyRemainingCandidateUnattemptable(list, i),
-					{
-						signal: req.signal,
-						isLastAccountAttempt: () =>
+			const gated = await countedAttemptThroughProbeGate(
+				list[i],
+				(precedingAttempts) => {
+					logFinalOrderOnce(list[i].id);
+					return proxyWithAccount(
+						req,
+						url,
+						list[i],
+						requestMeta,
+						finalBodyBuffer,
+						finalCreateBodyStream,
+						precedingAttempts,
+						ctx,
+						modelOverride,
+						apiKeyId,
+						apiKeyName,
+						requestBodyContext,
+						// Evaluated when the 529 ARRIVES, not now: a later candidate can
+						// become attemptable while this attempt is in flight (a sibling's
+						// recovery-probe lease is released, an overload bucket closes), and
+						// a pre-fetch snapshot would forward the 529 to the client instead
+						// of failing over to it.
+						() =>
 							i === list.length - 1 ||
+							gates.shouldForwardProviderOverloadIfNoCrossProviderFallback(
+								list,
+								i,
+							) ||
 							gates.everyRemainingCandidateUnattemptable(list, i),
-						// Same expression, separate option on purpose: see
-						// ProxyAttemptOptions.forwardTransientServerError.
-						forwardTransientServerError: () =>
-							i === list.length - 1 ||
-							gates.everyRemainingCandidateUnattemptable(list, i),
-						codexHoldBudget,
-						onOutcome: (o) => {
-							noteAttemptOutcome(o, list[i]);
-							holds.noteOverloadSuppression(list[i], o);
-							// An ORDINARY failure — no overload verdict to wait on.
-							// Recorded so a hold entered later in THIS request does not
-							// re-attempt, and get served by, the account that just
-							// failed, leaving the gated one it was waiting for untried.
-							//
-							// Uses the hold's OWN predicate rather than restating it: a
-							// 529 must not count here, or the hold would refuse to retry
-							// the account whose recovery it is waiting for.
-							if (isAccountWideFailure(o)) {
-								holds.noteOrdinaryFailure(list[i].id);
-							}
+						{
+							signal: req.signal,
+							isLastAccountAttempt: () =>
+								i === list.length - 1 ||
+								gates.everyRemainingCandidateUnattemptable(list, i),
+							// Same expression, separate option on purpose: see
+							// ProxyAttemptOptions.forwardTransientServerError.
+							forwardTransientServerError: () =>
+								i === list.length - 1 ||
+								gates.everyRemainingCandidateUnattemptable(list, i),
+							codexHoldBudget,
+							onOutcome: (o) => {
+								noteAttemptOutcome(o, list[i]);
+								holds.noteOverloadSuppression(list[i], o);
+								// An ORDINARY failure — no overload verdict to wait on.
+								// Recorded so a hold entered later in THIS request does not
+								// re-attempt, and get served by, the account that just
+								// failed, leaving the gated one it was waiting for untried.
+								//
+								// Uses the hold's OWN predicate rather than restating it: a
+								// 529 must not count here, or the hold would refuse to retry
+								// the account whose recovery it is waiting for.
+								if (isAccountWideFailure(o)) {
+									holds.noteOrdinaryFailure(list[i].id);
+								}
+							},
 						},
-					},
-				);
-			});
+					);
+				},
+			);
 			if (gated.suppressed) {
 				continue;
 			}
@@ -1323,7 +1373,7 @@ async function handleIngestedProxy(
 		cacheBodyStore.discardStaged(requestMeta.id);
 		return await createProviderOverloadedResponse(
 			holds.refreshOverloadUntils(holds.overloadSuppressedAttempts),
-			{ failoverAttempts: upstreamAttempts },
+			{ failoverAttempts: dispatchedAttempts },
 		);
 	}
 
@@ -1360,6 +1410,19 @@ async function handleIngestedProxy(
 	// attempted-accounts computation below (so it covers the needsReauth throw too).
 	if (req.signal.aborted) return createClientAbortResponse();
 
+	// Every attempt this request made was refused at the send by a usage
+	// ceiling the account reached after selection, before anything was sent,
+	// or a burst hold ended on one before its re-probe: the pool was empty all
+	// along, and the zero-accounts terminal answers as it would have had the
+	// gate seen the ceiling. A send or any other ending keeps the terminals
+	// below.
+	if (
+		(unsentCeilingRefusals > 0 || holds.burstHoldEndedAtUsageCeiling) &&
+		unsentCeilingRefusals === admittedAttempts &&
+		upstreamSendCount(requestMeta) === 0
+	)
+		return zeroAccountsOutcome();
+
 	// The SDK bridge refused with an answer of its own, as the last candidate
 	// tried or, for a safety refusal, at any point: a capacity 529 and
 	// Retry-After say when to come back, Anthropic's extra-usage 400 says why,
@@ -1373,7 +1436,7 @@ async function handleIngestedProxy(
 			ctx.requestRecorder.hasRecord(requestMeta.id),
 			(label) =>
 				recordSyntheticErrorResponse(response, label, {
-					failoverAttempts: upstreamAttempts,
+					failoverAttempts: dispatchedAttempts,
 				}),
 		);
 		return response;
@@ -1430,7 +1493,7 @@ async function handleIngestedProxy(
 			{ status, headers: { "Content-Type": "application/json" } },
 		);
 		await recordSyntheticErrorResponse(terminalResponse, label, {
-			failoverAttempts: upstreamAttempts,
+			failoverAttempts: dispatchedAttempts,
 		});
 	};
 

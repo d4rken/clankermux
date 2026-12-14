@@ -593,3 +593,83 @@ describe("computePoolHeadroom", () => {
 		}
 	});
 });
+
+describe("computePoolHeadroom with usage ceilings", () => {
+	function capped(
+		id: string,
+		ceilings: { fiveHour?: number; weekly?: number },
+		provider = "anthropic",
+	): Account {
+		return {
+			...account(id, provider),
+			usage_ceiling_5h_pct: ceilings.fiveHour ?? null,
+			usage_ceiling_weekly_pct: ceilings.weekly ?? null,
+		} as Account;
+	}
+
+	it("measures the serving account's wire reading to its ceiling", () => {
+		// The cache says 10%, the response 50%, the ceiling 60: 10 points left,
+		// which beats a peer with 5.
+		seed("ceil-serving", { weeklyPct: 10, weeklyResetMs: NOW + 48 * HOUR_MS });
+		seed("ceil-peer", { weeklyPct: 95, weeklyResetMs: NOW + 48 * HOUR_MS });
+		const serving = capped("ceil-serving", { weekly: 60 });
+
+		const figures = computePoolHeadroom(
+			serving,
+			[serving, account("ceil-peer")],
+			new Headers({
+				"anthropic-ratelimit-unified-7d-status": "allowed",
+				"anthropic-ratelimit-unified-7d-utilization": "0.50",
+				"anthropic-ratelimit-unified-7d-reset": String(
+					Math.floor((NOW + 48 * HOUR_MS) / 1000),
+				),
+			}),
+			NOW,
+		);
+
+		expect(figures.weekly?.headroomPct).toBeCloseTo(10, 9);
+	});
+
+	it("measures a candidate's cached 5h reading to its 5h ceiling", () => {
+		seed("ceil-5h", {
+			fiveHourPct: 20,
+			fiveHourResetMs: NOW + 2 * HOUR_MS,
+			weeklyPct: 10,
+			weeklyResetMs: NOW + 48 * HOUR_MS,
+		});
+		const member = capped("ceil-5h", { fiveHour: 50 });
+
+		const figures = computePoolHeadroom(member, [member], noHeaders, NOW);
+
+		expect(figures.session?.headroomPct).toBe(30);
+		// No weekly ceiling: the weekly window still runs to 100.
+		expect(figures.weekly?.headroomPct).toBe(90);
+	});
+
+	it("bounds a credit-bearing weekly window by its ceiling", () => {
+		seed("ceil-credits", {
+			weeklyPct: 70,
+			weeklyResetMs: NOW + 48 * HOUR_MS,
+			codexCredits: { hasCredits: true, unlimited: false },
+		});
+		const member = capped("ceil-credits", { weekly: 80 }, "codex");
+
+		const figures = computePoolHeadroom(member, [member], noHeaders, NOW);
+
+		expect(figures.weekly?.headroomPct).toBe(10);
+		expect(figures.weekly?.complete).toBe(true);
+	});
+
+	it("keeps a ceilinged account's verified-absent 5h window open", () => {
+		seed("ceil-ultra", {
+			fiveHourPct: null,
+			weeklyPct: 10,
+			weeklyResetMs: NOW + 48 * HOUR_MS,
+		});
+		const member = capped("ceil-ultra", { fiveHour: 50 });
+
+		const figures = computePoolHeadroom(member, [member], noHeaders, NOW);
+
+		expect(figures.session?.headroomPct).toBe(100);
+	});
+});

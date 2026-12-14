@@ -35,6 +35,7 @@
 
 import {
 	FAMILY_PRIORITY,
+	hasUsageCeiling,
 	intervalManager,
 	type ModelFamily,
 	normalizeAnthropicUsage,
@@ -60,6 +61,7 @@ import {
 	type AnthropicBankedResetStatus,
 	type AnthropicBankedResetWindow,
 	type AnthropicUsageData,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import {
 	isOveragePause,
@@ -73,6 +75,7 @@ import {
 	type AnthropicBankedResetClaimDispatchOutcome,
 	claimAnthropicBankedResetForAccount,
 } from "./handlers/token-manager";
+import { resolveUsageCeiling } from "./usage-ceiling";
 
 const log = new Logger("AnthropicBankedResetApplier");
 
@@ -128,6 +131,7 @@ export type BankedResetApplyDecision =
 				| "toggle-disabled"
 				| "not-anthropic-oauth"
 				| "needs-reauth"
+				| "usage-ceiling"
 				| "no-status"
 				| "ineligible"
 				| "no-next-grant"
@@ -238,7 +242,7 @@ function latestReset(resets: Array<number | null>): number | null {
 
 /**
  * Pure decision for one account. Shared gates first (a toggle on, Anthropic
- * OAuth, not needs-reauth), then the next grant's gates (usable now, not
+ * OAuth, not needs-reauth, no usage ceiling), then the next grant's gates (usable now, not
  * paused, not expired, server cooldown passed, clears a weekly window), then
  * EXPIRY before WEEKLY-LIMIT so a claim both would make is audited as expiry.
  * WEEKLY-LIMIT needs one of the windows it clears to reset on its own no
@@ -258,6 +262,8 @@ export function decideBankedResetAction(inputs: {
 		| "paused"
 		| "auto_pause_on_overage_enabled"
 		| "refresh_token"
+		| "usage_ceiling_5h_pct"
+		| "usage_ceiling_weekly_pct"
 	>;
 	status: AnthropicBankedResetStatus | null;
 	/** MAX resolved_at of auto reset/already_used rows; weekly trigger only. */
@@ -291,6 +297,9 @@ export function decideBankedResetAction(inputs: {
 	}
 	if (account.pause_reason === PAUSE_REASON_NEEDS_REAUTH) {
 		return { action: "skip", reason: "needs-reauth" };
+	}
+	if (hasUsageCeiling(usageCeilingsOf(account))) {
+		return { action: "skip", reason: "usage-ceiling" };
 	}
 	if (!status) return { action: "skip", reason: "no-status" };
 	if (!status.eligible) return { action: "skip", reason: "ineligible" };
@@ -503,7 +512,8 @@ export interface BankedResetApplyDeps {
 	getFamilyWeeklyMemo(accountId: string): FamilyWeeklyMemo;
 	/**
 	 * Whether other accounts can serve every one of these exhausted windows.
-	 * A usable account whose usage stays unknown counts as able to serve.
+	 * A usable account whose usage stays unknown counts as able to serve,
+	 * unless a usage ceiling holds it, as one does on unknown usage.
 	 * So does one with a `reset` or `already_used` claim resolved within
 	 * {@link BANKED_RESET_WEEKLY_LIMIT_COOLDOWN_MS}, for each window the claim
 	 * cleared (every window when `cleared` is unknown), until a usage reading
@@ -787,6 +797,10 @@ export class AnthropicBankedResetApplyScheduler {
 			return null;
 		}
 
+		// A ceiling's reserve is the owner's and is never auto-spent, so
+		// discovery reads nothing for it.
+		if (hasUsageCeiling(usageCeilingsOf(account))) return null;
+
 		const now = this.now();
 		const usage = this.deps.getUsage(id);
 		const memo = this.deps.getFamilyWeeklyMemo(id);
@@ -965,7 +979,8 @@ export class AnthropicBankedResetApplyScheduler {
 			account.disabled ||
 			account.provider !== "anthropic" ||
 			!account.refresh_token ||
-			account.pause_reason === PAUSE_REASON_NEEDS_REAUTH
+			account.pause_reason === PAUSE_REASON_NEEDS_REAUTH ||
+			hasUsageCeiling(usageCeilingsOf(account))
 		) {
 			return false;
 		}
@@ -1287,10 +1302,26 @@ export function createAnthropicBankedResetApplyScheduler(wiring: {
 						window,
 						at,
 					);
+					if (serves === null) anyUnknown = true;
+					// Routing holds an account at its ceiling whatever its quota; a
+					// hold on a stale reading gets the same usage read.
+					const ceiling = resolveUsageCeiling(
+						account,
+						bankedResetWindowFamily(window),
+						at,
+					);
+					if (ceiling && !ceiling.eligible) {
+						if (
+							ceiling.requestBlockers.some(
+								(blocker) => blocker.reason === "usage_unknown",
+							)
+						)
+							anyUnknown = true;
+						continue;
+					}
 					if (serves === true || (serves === null && unknownServes)) {
 						served.add(window);
 					}
-					if (serves === null) anyUnknown = true;
 				}
 				return anyUnknown;
 			};

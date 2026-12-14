@@ -35,6 +35,7 @@ import {
 	sdkBridgeRefusalLabel,
 } from "../sdk-bridge-refusal";
 import { createSyntheticTerminalRecorder } from "../synthetic-terminal-recorder";
+import { UsageCeilingError } from "../usage-ceiling";
 import { createClientAbortResponse } from "./client-abort-response";
 import type { ProxyContext } from "./proxy-types";
 
@@ -248,6 +249,8 @@ export async function proxyViaSdkBridge(input: {
 		return { kind: "response", response };
 	} catch (error) {
 		if (error instanceof RoutingPolicyError) throw error;
+		// Refused before the turn started; the attempt fails over.
+		if (error instanceof UsageCeilingError) throw error;
 		if (error instanceof SdkBridgeRefusalError)
 			return { kind: "unavailable", reason: error.message, refusal: error };
 		if (error instanceof SdkBridgeUnavailableError)

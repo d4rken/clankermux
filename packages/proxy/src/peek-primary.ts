@@ -7,10 +7,11 @@ import {
 	USAGE_CACHE_TTL_MS,
 	usageCache,
 } from "@clankermux/providers";
-import type {
-	Account,
-	CapacitySignal,
-	LoadBalancingStrategy,
+import {
+	type Account,
+	type CapacitySignal,
+	type LoadBalancingStrategy,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { FAMILY_WEEKLY_MAX_USAGE_AGE_MS } from "./handlers/family-weekly-gate";
 import {
@@ -21,6 +22,10 @@ import {
 import { hasCapacityRestoredProbePending } from "./handlers/rate-limit-cooldown";
 import { getUsageThrottleUntil } from "./handlers/usage-throttling";
 import { getProviderWideOverloadUntil } from "./provider-overload-cooldown";
+import {
+	resolveUsageCeiling,
+	usageCeilingRoutingCapacity,
+} from "./usage-ceiling";
 import { resolveEffectiveWeeklySlope } from "./weekly-burn-slope";
 
 const log = new Logger("PrimaryAccountPeek");
@@ -43,16 +48,21 @@ let lastPrimaryAccountId: string | null | undefined;
  */
 export const DEFAULT_ROUTING_CONTEXT = "fresh_unpinned_nominal";
 
-/** Why one of the two hard gates removed a ranked account from the candidates. */
-export type PeekExclusionReason = "provider_overload" | "usage_throttled";
+/** Why one of the hard gates removed a ranked account from the candidates. */
+export type PeekExclusionReason =
+	| "provider_overload"
+	| "usage_throttled"
+	| "usage_ceiling";
 
 /**
  * A ranked account the prediction excluded, and WHEN that ONE exclusion lifts.
  *
- * Both modelled exclusions are timed: the provider-wide overload breaker and
- * the proactive usage throttle each hold until a known instant. That is what
- * lets a caller publishing `candidateIds.length` also say when a pool of zero
- * recovers, instead of reporting an empty pool with no known recovery.
+ * The modelled exclusions are timed: the provider-wide overload breaker, the
+ * proactive usage throttle and a usage ceiling at a dated window each hold
+ * until a known instant. That is what lets a caller publishing
+ * `candidateIds.length` also say when a pool of zero recovers, instead of
+ * reporting an empty pool with no known recovery. A ceiling held on unknown
+ * usage is the one exception, and says so with a null instant.
  *
  * One entry per ACTIVE GATE, not per account: an account under a provider-wide
  * overload that is ALSO usage-throttled appears twice, once per gate. It is
@@ -63,8 +73,11 @@ export type PeekExclusionReason = "provider_overload" | "usage_throttled";
 export interface PeekExclusion {
 	accountId: string;
 	reason: PeekExclusionReason;
-	/** INSTANT the exclusion lifts, always in the future relative to `now`. */
-	recoversAtMs: number;
+	/**
+	 * INSTANT the exclusion lifts, in the future relative to `now`. Null only
+	 * for a usage ceiling nothing dates (usage unknown): no clock lifts it.
+	 */
+	recoversAtMs: number | null;
 }
 
 /**
@@ -100,7 +113,7 @@ interface ThrottleSettings {
 }
 
 /**
- * The two hard gates, evaluated for ONE account. Empty when neither holds it.
+ * The hard gates, evaluated for ONE account. Empty when none holds it.
  *
  * EVERY active gate is recorded, not just the first one that hits. The two
  * gates are independent holds on the same account and can run to different
@@ -129,6 +142,16 @@ function activeGateExclusions(
 		});
 	}
 
+	// A fresh request names no model, so only account-wide windows hold it.
+	const ceiling = resolveUsageCeiling(account, null, now);
+	if (ceiling && !ceiling.eligible) {
+		gates.push({
+			accountId: account.id,
+			reason: "usage_ceiling",
+			recoversAtMs: ceiling.recoveryAtMs,
+		});
+	}
+
 	if (throttlingActive) {
 		const tu = getUsageThrottleUntil(
 			getFreshRoutingUsage(
@@ -142,6 +165,7 @@ function activeGateExclusions(
 			now,
 			account.provider,
 			nonRenewingSubscriptionEnd(account, now),
+			usageCeilingsOf(account),
 		);
 		if (tu && tu > now) {
 			gates.push({
@@ -200,14 +224,14 @@ export function gateHoldsForAccounts(
 /**
  * The accounts a FRESH, no-affinity, unpinned, NOMINAL-size request would
  * consider RIGHT NOW, best first, applying the same proxy gates the real
- * request path applies in the same order: provider-overload (the shared 529
- * `anthropic-upstream` cooldown) THEN usage-throttle THEN the pool-liveness
- * reserve.
+ * request path applies in the same order: the usage ceiling, THEN
+ * provider-overload (the shared 529 `anthropic-upstream` cooldown) THEN
+ * usage-throttle THEN the pool-liveness reserve.
  *
  * Modeled scope (intentionally narrow — a single fresh nominal request):
  *  - Walks the strategy's `peekRanked()` ordering, which has already dropped
  *    everything `isPeekAvailable` rejects (paused without a simulatable
- *    auto-unpause, cooling off), and drops the accounts the two hard gates
+ *    auto-unpause, cooling off), and drops the accounts the hard gates
  *    reject. Because the ranking spans providers, **cross-provider fallback to
  *    Codex IS modeled**: when every Anthropic account is gated, a healthy Codex
  *    account further down the ranking becomes the candidate.
@@ -286,20 +310,25 @@ export function evaluateDefaultCandidates(
 	}
 
 	// PASS 2 — capacity snapshot for the surviving pool, through the same lookup
-	// and 180s FAMILY_WEEKLY_MAX_USAGE_AGE_MS bound routing's liveness path uses.
+	// and 180s FAMILY_WEEKLY_MAX_USAGE_AGE_MS bound routing's liveness path uses,
+	// measured to each account's usage ceilings as routing measures it.
 	// A looser bound would let the badge demote on evidence routing has already
 	// stopped acting on.
 	const capacityById = new Map<string, CapacitySignal | null>();
 	for (const account of survivors) {
 		capacityById.set(
 			account.id,
-			getFreshRoutingCapacity(
-				usageCache,
-				account.id,
-				account.provider,
+			usageCeilingRoutingCapacity(
+				account,
+				getFreshRoutingCapacity(
+					usageCache,
+					account.id,
+					account.provider,
+					now,
+					FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
+				),
 				now,
-				FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
-			),
+			).signal,
 		);
 	}
 
@@ -361,7 +390,9 @@ export function evaluateDefaultCandidates(
 }
 
 /**
- * When each gated account's LAST exclusion lifts, keyed by account id.
+ * When each gated account's LAST exclusion lifts, keyed by account id; null
+ * for an account one of whose exclusions nothing dates, since then no instant
+ * says when it is routable again.
  *
  * The max-within-account half of {@link earliestExclusionRecoveryMs}, exposed on
  * its own because a caller that folds these gates together with holds of its own
@@ -370,15 +401,20 @@ export function evaluateDefaultCandidates(
  * then maxing would answer a different question, and one place deriving the
  * per-account instant is what keeps the two callers agreeing.
  *
- * An account absent from the map has no timed gate on it.
+ * An account absent from the map has no gate on it.
  */
 export function gateRecoveryByAccountMs(
 	exclusions: readonly PeekExclusion[],
-): Map<string, number> {
-	const lastGateByAccount = new Map<string, number>();
+): Map<string, number | null> {
+	const lastGateByAccount = new Map<string, number | null>();
 	for (const exclusion of exclusions) {
 		const held = lastGateByAccount.get(exclusion.accountId);
-		if (held === undefined || exclusion.recoversAtMs > held) {
+		if (held === null) continue;
+		if (
+			exclusion.recoversAtMs === null ||
+			held === undefined ||
+			exclusion.recoversAtMs > held
+		) {
 			lastGateByAccount.set(exclusion.accountId, exclusion.recoversAtMs);
 		}
 	}
@@ -406,6 +442,8 @@ export function earliestExclusionRecoveryMs(
 
 	let earliest: number | null = null;
 	for (const recoversAtMs of lastGateByAccount.values()) {
+		// Held indefinitely: says nothing about when the pool is back.
+		if (recoversAtMs === null) continue;
 		if (earliest === null || recoversAtMs < earliest) earliest = recoversAtMs;
 	}
 	return earliest;
@@ -456,12 +494,16 @@ export function peekPrimaryAccountId(
 				.map((exclusion) => exclusion.accountId);
 		const overloaded = idsExcludedFor("provider_overload");
 		const throttled = idsExcludedFor("usage_throttled");
+		const ceilingHeld = idsExcludedFor("usage_ceiling");
 		const skips: string[] = [];
 		if (overloaded.length) {
 			skips.push(`overload-skipped=[${overloaded.join(", ")}]`);
 		}
 		if (throttled.length) {
 			skips.push(`throttle-skipped=[${throttled.join(", ")}]`);
+		}
+		if (ceilingHeld.length) {
+			skips.push(`ceiling-held=[${ceilingHeld.join(", ")}]`);
 		}
 		if (evaluation.livenessReservedIds.length) {
 			skips.push(

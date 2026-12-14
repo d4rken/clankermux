@@ -27,6 +27,7 @@ import {
 	SdkBridgeUnavailableError,
 	SdkBridgeVersionTooOldError,
 	type ServiceTierGroup,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { AccountIdentityChangedError } from "./account-model-permissions";
 import type { ProxyContext } from "./handlers/proxy-types";
@@ -49,6 +50,12 @@ import {
 	isModelSuppressedFor,
 } from "./routing-service";
 import { noteSdkBridgeInnerSend } from "./sdk-bridge-inner-outcome";
+import {
+	resolveUsageCeiling,
+	USAGE_CEILING_LABEL,
+	UsageCeilingError,
+	usageCeilingRequestFamily,
+} from "./usage-ceiling";
 
 /** Owned by one proxyWithAccount invocation, never shared across accounts. */
 export interface RoutingAttemptAudit {
@@ -149,6 +156,18 @@ export async function recordRouteRejection(
 		service_tier_reason: null,
 		ignored_fields: null,
 	});
+}
+
+/** Sends of each request that passed every check here and went to the wire. */
+const upstreamSends = new WeakMap<RequestMeta, number>();
+
+/**
+ * How many sends this request committed to the upstream, across every
+ * account, stage, hold and same-account retry: one per `upstream_send` attempt
+ * row. A terminal that says nothing was sent holds only while this is zero.
+ */
+export function upstreamSendCount(meta: RequestMeta): number {
+	return upstreamSends.get(meta) ?? 0;
 }
 
 /** Every client inference send (including retries and force) must pass here. */
@@ -342,10 +361,36 @@ export async function sendAuthorizedRequest(
 					? "local_success"
 					: "local_reject";
 		} else {
-			attempt.outgoing_model =
+			const outgoingModel =
 				account.provider === "devin" && devinProvenance?.kind === "inference"
 					? devinProvenance.model
 					: await enforceOutgoingModel(request, target.upstreamModel);
+			// The last read before the wire, after every await above: a ceiling
+			// set or reached since selection stops every send (the first, a
+			// repair or resend after it, a bridged turn), and so does a disable or
+			// an identity change that landed while this send was being prepared.
+			// A local answer spends nothing and is never held.
+			const latest = await ctx.dbOps.getAccount(account.id);
+			if (latest?.disabled)
+				throw new RoutingPolicyError("Account was disabled before dispatch");
+			if (!latest || !route.target(latest))
+				throw new RoutingPolicyError(
+					"Destination identity changed before dispatch",
+				);
+			// Accepted overshoot: the audit write awaited below can wait out a
+			// busy database, and a ceiling reached in that window lets this one
+			// send through.
+			const ceiling = resolveUsageCeiling(
+				latest,
+				usageCeilingRequestFamily(target.upstreamModel),
+			);
+			if (ceiling && !ceiling.eligible)
+				throw new UsageCeilingError(
+					ceiling.requestBlockers,
+					ceiling.recoveryAtMs,
+					usageCeilingsOf(latest),
+				);
+			attempt.outgoing_model = outgoingModel;
 			attempt.kind = "upstream_send";
 			const ignored =
 				chat && chatCapability
@@ -356,6 +401,8 @@ export async function sendAuthorizedRequest(
 		await ctx.dbOps.routing.recordAttempt(attempt);
 		recorded = true;
 		if (audit) audit.id = attempt.id;
+		if (attempt.kind === "upstream_send")
+			upstreamSends.set(meta, upstreamSendCount(meta) + 1);
 		noteSdkBridgeInnerSend(meta, account.id);
 		if (
 			attempt.kind === "upstream_send" &&
@@ -409,26 +456,30 @@ export async function sendAuthorizedRequest(
 			? answered.status
 			: error instanceof RoutingPolicyError
 				? 403
-				: error instanceof SdkBridgeRefusalError
-					? error.status
-					: error instanceof SdkBridgeUnavailableError
-						? 503
-						: 502;
+				: error instanceof UsageCeilingError
+					? 429
+					: error instanceof SdkBridgeRefusalError
+						? error.status
+						: error instanceof SdkBridgeUnavailableError
+							? 503
+							: 502;
 		attempt.error = answered
 			? `Upstream HTTP ${answered.status}`
 			: error instanceof RoutingPolicyError
 				? error.message
-				: error instanceof SdkBridgeCapacityError
-					? `${ATTEMPT_SDK_BRIDGE_AT_CAPACITY}${error.message}`
-					: error instanceof SdkBridgeExtraUsageError
-						? `${ATTEMPT_SDK_BRIDGE_EXTRA_USAGE}${error.message}`
-						: error instanceof SdkBridgeVersionTooOldError
-							? `${ATTEMPT_SDK_BRIDGE_VERSION_TOO_OLD}${error.message}`
-							: error instanceof SdkBridgeSafetyRefusalError
-								? `${ATTEMPT_SDK_BRIDGE_SAFETY_REFUSAL}${error.message}`
-								: error instanceof SdkBridgeUnavailableError
-									? `${ATTEMPT_SDK_BRIDGE_UNAVAILABLE}${error.message}`
-									: ATTEMPT_TRANSPORT_FAILED;
+				: error instanceof UsageCeilingError
+					? USAGE_CEILING_LABEL
+					: error instanceof SdkBridgeCapacityError
+						? `${ATTEMPT_SDK_BRIDGE_AT_CAPACITY}${error.message}`
+						: error instanceof SdkBridgeExtraUsageError
+							? `${ATTEMPT_SDK_BRIDGE_EXTRA_USAGE}${error.message}`
+							: error instanceof SdkBridgeVersionTooOldError
+								? `${ATTEMPT_SDK_BRIDGE_VERSION_TOO_OLD}${error.message}`
+								: error instanceof SdkBridgeSafetyRefusalError
+									? `${ATTEMPT_SDK_BRIDGE_SAFETY_REFUSAL}${error.message}`
+									: error instanceof SdkBridgeUnavailableError
+										? `${ATTEMPT_SDK_BRIDGE_UNAVAILABLE}${error.message}`
+										: ATTEMPT_TRANSPORT_FAILED;
 		try {
 			if (!recorded) await ctx.dbOps.routing.recordAttempt(attempt);
 			else

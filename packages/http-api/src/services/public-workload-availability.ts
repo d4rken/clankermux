@@ -9,8 +9,11 @@ import {
 	inspectProviderOverload,
 	resolveFamilyWeeklyExclusion,
 	resolveFamilyWeeklyPacing,
+	resolveUsageCeiling,
+	usageCeilingRequestFamily,
 } from "@clankermux/proxy";
 import type { Account } from "@clankermux/types";
+import { resolvePublicAvailability } from "../handlers/public/dto";
 import type { PublicAccountSnapshot } from "./public-snapshot";
 
 export interface WorkloadAvailability {
@@ -84,7 +87,12 @@ export function buildWorkloadAvailability(
 				continue;
 			}
 			let eligible = candidateIds.includes(a.id);
-			let recovery = eligible ? null : a.availableAtMs;
+			// When the account's own holds lift, as its availability publishes it:
+			// an account-wide ceiling included, a soft status's reset not.
+			let recovery = eligible
+				? null
+				: resolvePublicAvailability(a).availableAtMs;
+			// Out of the candidates with nothing dating it.
 			let unscheduled = !eligible && recovery === null;
 			const model = group.family;
 			const overload = model
@@ -124,6 +132,18 @@ export function buildWorkloadAvailability(
 					eligible = false;
 					recovery = Math.max(recovery ?? 0, until);
 				}
+			}
+			// The same ceiling routing applies, for this group's family; a hold
+			// nothing dates (usage unknown) has no recovery to publish.
+			const ceiling = resolveUsageCeiling(
+				routingAccount,
+				usageCeilingRequestFamily(model),
+				now,
+			);
+			if (ceiling && !ceiling.eligible) {
+				eligible = false;
+				if (ceiling.recoveryAtMs === null) unscheduled = true;
+				else recovery = Math.max(recovery ?? 0, ceiling.recoveryAtMs);
 			}
 			if (eligible) result.availableAccounts++;
 			else {

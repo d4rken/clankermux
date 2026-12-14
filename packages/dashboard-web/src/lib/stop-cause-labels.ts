@@ -19,6 +19,7 @@ export const STOP_CAUSE_LABELS: Record<StopCause, string> = {
 	pinned_target_unavailable: "Destination unavailable",
 	provider_overloaded: "Provider overloaded",
 	usage_throttled: "Usage throttled",
+	usage_ceiling: "Held at usage ceiling",
 	context_window_exceeded: "Context window exceeded",
 	upstream_error: "Upstream error",
 	client_disconnected: "Client disconnected",
@@ -52,6 +53,8 @@ export const STOP_CAUSE_COLORS: Record<StopCause, string> = {
 	// The one cause allowed the success hue: it is the proxy's own deliberate
 	// pacing, not a failure of anything.
 	usage_throttled: CHART_TOKENS.success,
+	usage_ceiling:
+		"color-mix(in oklch, var(--chart-indigo) 60%, var(--foreground))",
 	context_window_exceeded: CHART_TOKENS.indigo,
 	upstream_error: CHART_TOKENS.cyan,
 	client_disconnected:
