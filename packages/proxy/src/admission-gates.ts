@@ -154,9 +154,10 @@ export interface AdmissionGates {
 	/**
 	 * Whether an authorized alternative of this request was stopped by
 	 * something other than its usage ceiling: the overload, throttle or
-	 * family-weekly gate, or a selection drop (`drops`) on a cooldown that
-	 * would lift before its ceiling. A dropped account its ceiling also holds
-	 * is recorded as held instead. A context exclusion never counts: the
+	 * family-weekly gate, or a selection drop (`drops`) on a cooldown its
+	 * ceiling does not hold or that outlasts a dated ceiling. A dropped
+	 * account its ceiling also holds is recorded as held either way. A
+	 * context exclusion never counts: the
 	 * request's size is judged on its own (the size 400).
 	 */
 	stoppedOtherThanByUsageCeiling: (drops: readonly SelectionDrop[]) => boolean;
@@ -949,7 +950,22 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		for (const { account, reason } of drops) {
 			// Paused or disabled, it waits on an operator, not on a clock.
 			if (reason === "paused" || reason === "disabled") continue;
-			if (!usageCeilingHold(account, now)) otherwise = true;
+			if (!usageCeilingHold(account, now)) {
+				otherwise = true;
+				continue;
+			}
+			// Held and cooling, it waits on whichever lifts last: a cooldown
+			// outlasting a dated ceiling is what stops it.
+			const recoveryAtMs =
+				usageCeilingExcludedAccounts.find((e) => e.account.id === account.id)
+					?.recoveryAtMs ?? null;
+			const cooledUntil = account.rate_limited_until ?? null;
+			if (
+				recoveryAtMs !== null &&
+				cooledUntil !== null &&
+				cooledUntil > recoveryAtMs
+			)
+				otherwise = true;
 		}
 		return otherwise;
 	};

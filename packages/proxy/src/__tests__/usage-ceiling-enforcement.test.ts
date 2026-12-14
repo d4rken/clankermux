@@ -479,6 +479,109 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		expect(labels(ctx)).toEqual(["usage_ceiling"]);
 	});
 
+	it("answers the pool terminal when a held account's cooldown outlasts its ceiling", async () => {
+		const ownerReset = Date.now() + HOUR;
+		const cooledUntil = Date.now() + 30 * 60_000;
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const cooling = makeAccount({
+			name: "Cooling",
+			api_key: "key-cooling",
+			rate_limited_until: cooledUntil,
+			usage_ceiling_5h_pct: 60,
+		});
+		seedUsage(capped.id, 70, 10, { fiveHourResetMs: ownerReset });
+		seedUsage(cooling.id, 70, 10, {
+			fiveHourResetMs: Date.now() + 5 * 60_000,
+		});
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, cooling]);
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(503);
+		expect(isUsageCeilingResponse(response)).toBe(false);
+		const body = (await response.json()) as {
+			error: {
+				next_available_at: string | null;
+				accounts: Array<{
+					name: string;
+					reason: string;
+					available_at: string | null;
+				}>;
+			};
+		};
+		// The cooling account serves once its cooldown lifts, not when its
+		// ceiling's window resets five minutes from now.
+		expect(body.error.next_available_at).toBe(iso(cooledUntil));
+		expect(
+			Object.fromEntries(
+				body.error.accounts.map((a) => [a.name, [a.reason, a.available_at]]),
+			),
+		).toEqual({
+			Owner: ["usage_ceiling", iso(ownerReset)],
+			Cooling: ["rate_limited", iso(cooledUntil)],
+		});
+		expect(labels(ctx)).toEqual(["pool_exhausted"]);
+	});
+
+	it("advertises a cooling account's later or unknown ceiling recovery in the pool terminal", async () => {
+		const laterReset = Date.now() + 2 * HOUR;
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const cooling = makeAccount({
+			name: "Cooling",
+			api_key: "key-cooling",
+			rate_limited_until: Date.now() + 10 * 60_000,
+		});
+		const heldLater = makeAccount({
+			name: "HeldLater",
+			api_key: "key-held-later",
+			rate_limited_until: Date.now() + 5 * 60_000,
+			usage_ceiling_5h_pct: 60,
+		});
+		const heldUnknown = makeAccount({
+			name: "HeldUnknown",
+			api_key: "key-held-unknown",
+			rate_limited_until: Date.now() + 5 * 60_000,
+			usage_ceiling_5h_pct: 60,
+		});
+		seedUsage(capped.id, 70, 10, { fiveHourResetMs: Date.now() + 3 * HOUR });
+		seedUsage(cooling.id, 10, 10);
+		seedUsage(heldLater.id, 70, 10, { fiveHourResetMs: laterReset });
+		// No reading for HeldUnknown: its ceiling holds it on unknown usage.
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, cooling, heldLater, heldUnknown]);
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(503);
+		const body = (await response.json()) as {
+			error: {
+				next_available_at: string | null;
+				accounts: Array<{
+					name: string;
+					reason: string;
+					available_at: string | null;
+				}>;
+			};
+		};
+		const byName = Object.fromEntries(
+			body.error.accounts.map((a) => [a.name, [a.reason, a.available_at]]),
+		);
+		expect(byName.HeldLater).toEqual(["usage_ceiling", iso(laterReset)]);
+		expect(byName.HeldUnknown).toEqual(["usage_ceiling", null]);
+		expect(byName.Cooling?.[0]).toBe("rate_limited");
+		expect(body.error.next_available_at).toBe(byName.Cooling?.[1]);
+		expect(labels(ctx)).toEqual(["pool_exhausted"]);
+	});
+
 	it("answers the ceiling 429 beside a paused account, which no clock brings back", async () => {
 		const capped = makeAccount({
 			name: "Owner",

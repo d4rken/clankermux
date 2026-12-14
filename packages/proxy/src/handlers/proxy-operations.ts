@@ -3865,29 +3865,38 @@ export function createPoolExhaustedResponse(
 	ceilingHeld: ReadonlyMap<string, number | null> = new Map(),
 ): Response {
 	const now = Date.now();
-	const ceilingRecoveryOf = (account: Account): number | null => {
-		const at = ceilingHeld.get(account.id) ?? null;
-		return at !== null && at > now ? at : null;
+	// What holds the account and when it can serve again: the latest of its
+	// cooldown and its ceiling recovery, unknown while the ceiling is undated.
+	const availabilityOf = (
+		account: Account,
+	): {
+		reason: "paused" | "rate_limited" | "usage_ceiling" | "unavailable";
+		availableAtMs: number | null;
+	} => {
+		if (account.paused) return { reason: "paused", availableAtMs: null };
+		const cooledUntil =
+			account.rate_limited_until && account.rate_limited_until > now
+				? account.rate_limited_until
+				: null;
+		if (ceilingHeld.has(account.id)) {
+			const held = ceilingHeld.get(account.id) ?? null;
+			const ceilingAt = held !== null && held > now ? held : null;
+			if (
+				ceilingAt === null ||
+				cooledUntil === null ||
+				ceilingAt >= cooledUntil
+			)
+				return { reason: "usage_ceiling", availableAtMs: ceilingAt };
+		}
+		return cooledUntil !== null
+			? { reason: "rate_limited", availableAtMs: cooledUntil }
+			: { reason: "unavailable", availableAtMs: null };
 	};
+	const availability = accounts.map(availabilityOf);
 
 	// Build account info list
-	const accountInfos = accounts.map((account) => {
-		const cooled =
-			account.rate_limited_until && account.rate_limited_until > now;
-		const reason = account.paused
-			? "paused"
-			: cooled
-				? "rate_limited"
-				: ceilingHeld.has(account.id)
-					? "usage_ceiling"
-					: "unavailable";
-
-		const availableAtMs =
-			reason === "usage_ceiling"
-				? ceilingRecoveryOf(account)
-				: cooled
-					? account.rate_limited_until
-					: null;
+	const accountInfos = accounts.map((account, i) => {
+		const { reason, availableAtMs } = availability[i];
 		const availableAt =
 			availableAtMs != null ? new Date(availableAtMs).toISOString() : null;
 
@@ -3898,16 +3907,9 @@ export function createPoolExhaustedResponse(
 		};
 	});
 
-	// Calculate next_available_at from earliest rate_limited_until, or a
-	// usage ceiling's recovery on an account no cooldown holds
-	const rateLimitedTimes = accounts
-		.map((account) =>
-			account.rate_limited_until && account.rate_limited_until > now
-				? account.rate_limited_until
-				: account.paused
-					? null
-					: ceilingRecoveryOf(account),
-		)
+	// Calculate next_available_at from the earliest account availability
+	const rateLimitedTimes = availability
+		.map((a) => a.availableAtMs)
 		.filter((until): until is number => until != null && until > now);
 	const earliestRateLimitedUntil =
 		rateLimitedTimes.length > 0 ? Math.min(...rateLimitedTimes) : null;
