@@ -34,3 +34,11 @@ export function levenshteinDistance(str1: string, str2: string): number {
 
 	return matrix[str2.length][str1.length];
 }
+
+/**
+ * A fraction as a percent with binary-fraction noise rounded away:
+ * `0.29 * 100` is 28.999999999999996, `fractionToPercent(0.29)` is 29.
+ */
+export function fractionToPercent(fraction: number): number {
+	return Math.round(fraction * 100 * 1e6) / 1e6;
+}

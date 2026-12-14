@@ -458,7 +458,7 @@ export {
 	SEVEN_DAY_ELIGIBLE_PROVIDERS,
 	USAGE_HISTORY_PROVIDERS,
 } from "./usage-window-extract";
-export { levenshteinDistance } from "./utils";
+export { fractionToPercent, levenshteinDistance } from "./utils";
 export {
 	baseUrlShapeProblem,
 	patterns,

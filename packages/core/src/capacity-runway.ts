@@ -13,6 +13,7 @@ import {
 } from "@clankermux/types";
 import { TIME_CONSTANTS } from "./constants";
 import { windowResetsOnCalendar, windowTargetPct } from "./throttle-utils";
+import { fractionToPercent } from "./utils";
 
 /**
  * The outcome vocabulary lives in `@clankermux/types` (see `types/runway.ts`)
@@ -1214,7 +1215,7 @@ export function runwayPaceHeadroom(
 	// value ((1.12 - 1) * 100 === 12.000000000000004), and ceiling that raw
 	// product would overstate the grid point by a full percent.
 	const wholePct = (value: number): number =>
-		Math.ceil(Math.round(value * 100 * 1e6) / 1e6);
+		Math.ceil(fractionToPercent(value));
 
 	if (outcome.kind === "beyond-horizon") {
 		const margin = outcome.paceMargin;

@@ -1,3 +1,4 @@
+import { fractionToPercent } from "@clankermux/core";
 import { Logger } from "@clankermux/logger";
 import type { ZaiUsageData, ZaiUsageWindow } from "@clankermux/types";
 
@@ -68,7 +69,8 @@ const isFiniteNumber = (v: unknown): v is number =>
  * total and a remaining count within it, else null. `currentValue` is no
  * operand: it lags, as the live row on {@link windowFrom} shows.
  *
- * E.g. `{usage: 2000, remaining: 1500}` is 25; `{usage: 0, remaining: 0}`,
+ * E.g. `{usage: 2000, remaining: 1500}` is 25, `{usage: 100, remaining: 71}`
+ * is 29 (not 28.999999999999996); `{usage: 0, remaining: 0}`,
  * `{usage: 2000}` and `{}` are null.
  */
 function percentageOf(limit: ZaiLimitEntry): number | null {
@@ -79,7 +81,7 @@ function percentageOf(limit: ZaiLimitEntry): number | null {
 	if (!isFiniteNumber(total) || total <= 0) return null;
 	if (!isFiniteNumber(remaining) || remaining < 0 || remaining > total)
 		return null;
-	return ((total - remaining) / total) * 100;
+	return fractionToPercent((total - remaining) / total);
 }
 
 /**

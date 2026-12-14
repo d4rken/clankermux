@@ -10,6 +10,7 @@
 import {
 	type ExtractedClaimReading,
 	type FiveHourClaimShape,
+	fractionToPercent,
 	type NormalizedUsageWindow,
 	normalizeAnthropicUsage,
 	reportsNoSessionWindow,
@@ -104,11 +105,6 @@ export interface PollReading {
 /** The latest instant a `Date` can hold; a later reset cannot be formatted. */
 const MAX_DATE_MS = 8.64e15;
 
-/** Percent with the binary-fraction noise of `0.29 * 100` rounded away. */
-function toPercent(fraction: number): number {
-	return Math.round(fraction * 100 * 1e6) / 1e6;
-}
-
 /**
  * A claim as a reading, or null when it cannot be one: a status outside
  * {@link USAGE_READING_CLAIM_STATUSES}, a utilization that is missing or
@@ -139,7 +135,7 @@ export function headerWindowFromClaim(
 		return null;
 	}
 	return {
-		utilization: toPercent(utilization),
+		utilization: fractionToPercent(utilization),
 		resetMs,
 		status: claim.status,
 		observedAtMs,
