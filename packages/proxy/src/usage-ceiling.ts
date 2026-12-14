@@ -38,6 +38,9 @@ const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 90_000;
 /** Label of the ceiling terminal and of a refused attempt's routing row. */
 export const USAGE_CEILING_LABEL = "usage_ceiling";
 
+/** `x-clankermux-pool-status` of the ceiling 429, which every wire carries. */
+export const USAGE_CEILING_POOL_STATUS = "usage-ceiling";
+
 /**
  * The poll cadences behind the freshness bound that the usage cache cannot
  * report: the Codex poller's, and the configured active interval.
@@ -123,6 +126,28 @@ export function resolveUsageCeiling(
 		ceilings,
 		now,
 		requestFamily,
+	);
+}
+
+/**
+ * Whether the ceiling refuses `account` a request of `requestFamily` now.
+ * Without a family only account-wide windows hold it.
+ */
+export function isHeldAtUsageCeiling(
+	account: UsageCeilingAccount,
+	requestFamily: ModelFamily | null = null,
+	now: number = Date.now(),
+): boolean {
+	const ceiling = resolveUsageCeiling(account, requestFamily, now);
+	return ceiling !== null && !ceiling.eligible;
+}
+
+/** Whether `response` is the proxy's own ceiling 429: nothing was sent. */
+export function isUsageCeilingResponse(response: Response): boolean {
+	return (
+		response.status === 429 &&
+		response.headers.get("x-clankermux-pool-status") ===
+			USAGE_CEILING_POOL_STATUS
 	);
 }
 
@@ -248,7 +273,7 @@ export function createUsageCeilingResponse(
 			headers: {
 				"Content-Type": "application/json",
 				"Retry-After": String(retryAfterSeconds),
-				"x-clankermux-pool-status": "usage-ceiling",
+				"x-clankermux-pool-status": USAGE_CEILING_POOL_STATUS,
 			},
 		},
 	);

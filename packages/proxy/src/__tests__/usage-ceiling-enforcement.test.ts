@@ -15,19 +15,21 @@ import {
 	it,
 	mock,
 } from "bun:test";
+import { handleResponsesRequest } from "@clankermux/openai-responses-adapter";
 import { usageCache } from "@clankermux/providers";
 import type { Account } from "@clankermux/types";
 import { clearAnthropicBurstThrottle } from "../handlers/burst-cooldown";
 import { resetRateLimitProbeGatesForTests } from "../handlers/rate-limit-cooldown";
 import { resetOverloadHoldSlots } from "../overload-hold";
 import { clearProviderOverloadCooldown } from "../provider-overload-cooldown";
+import { isUsageCeilingResponse } from "../usage-ceiling";
 import {
 	callHandleProxy,
 	makeAccount,
 	makeContext,
 	upstreamOnlyFetch,
 } from "./fixtures/proxy-terminal-harness";
-import { routingAttempts } from "./fixtures/routing-harness";
+import { handleProxy, routingAttempts } from "./fixtures/routing-harness";
 
 const MODEL = "claude-sonnet-4-5";
 const HOUR = 3_600_000;
@@ -424,6 +426,96 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		expect(labels(ctx)).toEqual(["usage_throttled"]);
 		expect(response.status).not.toBe(429);
 	});
+
+	it("answers /v1/responses with the ceiling 429 in the OpenAI error shape", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			provider: "codex",
+			api_key: null,
+			refresh_token: "rt",
+			access_token: "at",
+			expires_at: Date.now() + HOUR,
+			usage_ceiling_weekly_pct: 50,
+		});
+		const resetMs = Date.now() + 90 * HOUR;
+		seeded.add(capped.id);
+		usageCache.set(capped.id, {
+			seven_day: { utilization: 60, resets_at: iso(resetMs) },
+		} as never);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped]);
+		const req = new Request("https://proxy.local/v1/responses", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				model: "gpt-5.5-codex",
+				input: "hello",
+				stream: false,
+			}),
+		});
+
+		const response = await handleResponsesRequest(
+			req,
+			new URL(req.url),
+			handleProxy as never,
+			ctx,
+		);
+
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(429);
+		expect(response.headers.get("x-clankermux-pool-status")).toBe(
+			"usage-ceiling",
+		);
+		expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(0);
+		const body = (await response.json()) as {
+			error: { type: string; code: string; message: string };
+		};
+		expect(body.error.type).toBe("rate_limit_error");
+		expect(body.error.code).toBe("rate_limit_error");
+		expect(body.error.message).toContain("usage ceiling");
+		expect(body.error.message).toContain("Owner");
+	});
+
+	for (const marker of [
+		"x-clankermux-auto-refresh",
+		"x-clankermux-keepalive",
+	] as const) {
+		it(`answers an internal ${marker} probe of a held account with the ceiling 429`, async () => {
+			const capped = makeAccount({
+				api_key: "key-capped",
+				usage_ceiling_5h_pct: 60,
+			});
+			seedUsage(capped.id, 70, 10);
+			const sends = upstream(() => ok200());
+			const ctx = contextFor([capped]);
+			const req = new Request("http://internal.clankermux/v1/messages", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"x-clankermux-account-id": capped.id,
+					"x-clankermux-bypass-session": "true",
+					[marker]: "true",
+				},
+				body: JSON.stringify({
+					model: MODEL,
+					messages: [{ role: "user", content: "hello" }],
+					max_tokens: 1,
+				}),
+			});
+
+			const response = await handleProxy(
+				req,
+				new URL(req.url),
+				ctx,
+				null,
+				null,
+				true,
+			);
+
+			expect(sends).toEqual([]);
+			expect(isUsageCeilingResponse(response)).toBe(true);
+		});
+	}
 
 	it("refuses a repair resend once the ceiling is reached after the first send", async () => {
 		const account = makeAccount({ api_key: "key-a" });

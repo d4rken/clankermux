@@ -124,6 +124,15 @@ bridged turns included), so a path that picks an account outside the gate
 chain (a hold, a pin, a last-resort loop) must ask `isUsageCeilingBlocked`
 itself rather than rely on the send to refuse it after it has waited.
 
+Automatic spends stop at the ceiling too, and a refusal by it is never a
+failure: the auto-refresh prime treats the ceiling 429
+(`isUsageCeilingResponse`) as neutral, the keepalive defers its slot without
+counting toward eviction, and the Codex scheduled ping is skipped. An account
+with any ceiling set never auto-applies a banked reset or reset credit, and a
+ceiling-held account is no alternative in either applier's pool check.
+Operator actions (manual claims, a `manual-refresh` spend) and free usage
+reads are not held.
+
 ## Background loops
 
 | Loop | Cadence | Behaviour with a LOCKED account |

@@ -1,5 +1,6 @@
 import {
 	FAMILY_PRIORITY,
+	hasUsageCeiling,
 	normalizeAnthropicUsage,
 	PAUSE_REASON_NEEDS_REAUTH,
 	reportsNoSessionWindow,
@@ -28,6 +29,7 @@ import {
 	type AnthropicBankedResetStatus,
 	type AnthropicBankedResetWindow,
 	type AnthropicUsageData,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { clearFamilyWeeklyExhausted } from "./family-weekly-memo";
 import type { ProxyContext } from "./handlers/proxy-types";
@@ -1031,6 +1033,14 @@ export class AnthropicBankedResetCoordinator {
 					status: "failed",
 					code: "account_state",
 					message: `Auto-apply (${request.autoApply.cause}) is turned off for '${account.name}'`,
+				};
+			}
+			// The reserve above a ceiling is the owner's to spend, by hand.
+			if (hasUsageCeiling(usageCeilingsOf(account))) {
+				return {
+					status: "failed",
+					code: "account_state",
+					message: `Auto-apply is off for '${account.name}' while it has a usage ceiling`,
 				};
 			}
 		}

@@ -32,6 +32,7 @@ import {
 import { refreshProactiveAccountToken } from "./proactive-token-refresh";
 import { isOfficialAnthropicProvider } from "./provider-overload-cooldown";
 import type { ProxyContext } from "./proxy";
+import { isUsageCeilingResponse } from "./usage-ceiling";
 
 const log = new Logger("AutoRefreshScheduler");
 
@@ -1122,6 +1123,15 @@ export class AutoRefreshScheduler {
 			if (response.status === 529) {
 				log.warn(
 					`Auto-refresh for ${accountRow.name} received 529 (overloaded); treating as neutral, not a failure`,
+				);
+				return false;
+			}
+
+			// The proxy held the account at its usage ceiling and sent nothing,
+			// which says nothing about its health: neutral, like a 529.
+			if (isUsageCeilingResponse(response)) {
+				log.info(
+					`Auto-refresh for ${accountRow.name} skipped: held at its usage ceiling`,
 				);
 				return false;
 			}

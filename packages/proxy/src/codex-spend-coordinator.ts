@@ -1,4 +1,5 @@
 import {
+	hasUsageCeiling,
 	PAUSE_REASON_NEEDS_REAUTH,
 	PAUSE_REASON_SUBSCRIPTION_EXPIRED,
 } from "@clankermux/core";
@@ -17,12 +18,13 @@ import {
 	sendCodexNativePing,
 	usageCache,
 } from "@clankermux/providers";
-import type {
-	Account,
-	CodexRateLimitResetCreditConsumeRequest,
-	CodexRateLimitResetCreditConsumeResult,
-	CodexResetCreditEventStatus,
-	InternalDispatchSpendRow,
+import {
+	type Account,
+	type CodexRateLimitResetCreditConsumeRequest,
+	type CodexRateLimitResetCreditConsumeResult,
+	type CodexResetCreditEventStatus,
+	type InternalDispatchSpendRow,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { invalidateCodexObservations } from "./codex-observation-fence";
 import {
@@ -41,6 +43,7 @@ import {
 	getValidAccessToken,
 	refreshAccessTokenSafe,
 } from "./handlers/token-manager";
+import { isHeldAtUsageCeiling } from "./usage-ceiling";
 
 const log = new Logger("CodexSpendCoordinator");
 
@@ -454,6 +457,20 @@ export class CodexSpendCoordinator {
 				await metadataRead;
 			} catch {
 				// The consume attempt remains valid even if the preceding read failed.
+			}
+		}
+
+		// Last look before the mutation, after every await above: an account
+		// given a usage ceiling meanwhile never auto-applies. Nothing has been
+		// sent, so the applier may withdraw a fresh claim.
+		if (request.autoApply) {
+			const current = await this.ctx.dbOps.getAccount(accountId);
+			if (current && hasUsageCeiling(usageCeilingsOf(current))) {
+				return {
+					status: "failed",
+					message: `Auto-apply is off for '${account.name}' while it has a usage ceiling`,
+					notSent: true,
+				};
 			}
 		}
 
@@ -1216,12 +1233,20 @@ export class CodexSpendCoordinator {
 		//    the prime must be suppressed WITHOUT issuing a request. A joined
 		//    manual-refresh cause is explicit operator consent and authorizes the
 		//    single request even if scheduling was disabled meanwhile.
+		//    The same consent overrides the usage ceiling, which holds back
+		//    automatic spends only.
 		if (!causes.has("manual-refresh")) {
 			const fresh = await this.ctx.dbOps.getAccount(accountId);
 			if (fresh?.disabled || !fresh?.auto_refresh_enabled) {
 				return {
 					status: "skipped",
 					reason: `Scheduled priming suppressed for '${account.name}': auto-refresh disabled`,
+				};
+			}
+			if (isHeldAtUsageCeiling(fresh)) {
+				return {
+					status: "skipped",
+					reason: `Scheduled priming suppressed for '${account.name}': held at its usage ceiling`,
 				};
 			}
 		}

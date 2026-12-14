@@ -10,7 +10,7 @@ import type {
 	AnthropicBankedResetAutoClaim,
 	AnthropicBankedResetEventRow,
 } from "@clankermux/database";
-import type { UsageData } from "@clankermux/providers";
+import { type UsageData, usageCache } from "@clankermux/providers";
 import { makeAccount } from "@clankermux/test-support";
 import type {
 	Account,
@@ -138,6 +138,16 @@ describe("decideBankedResetAction", () => {
 			"needs re-auth",
 			{ account: { paused: true, pause_reason: "oauth_invalid_grant" } },
 			"needs-reauth",
+		],
+		[
+			"a usage ceiling set",
+			{ account: { usage_ceiling_weekly_pct: 90 } },
+			"usage-ceiling",
+		],
+		[
+			"a 5h usage ceiling, status unknown",
+			{ account: { usage_ceiling_5h_pct: 50 }, status: null },
+			"usage-ceiling",
 		],
 		["no status", { status: null }, "no-status"],
 		["ineligible", { status: status({ eligible: false }) }, "ineligible"],
@@ -2355,5 +2365,85 @@ describe("owed overage-pause verdicts", () => {
 		expect(h.resumed).toEqual([]);
 		expect(h.cleared).toEqual(["owed-row"]);
 		expect(h.usageRefreshes).toEqual([]);
+	});
+});
+
+describe("usage ceilings", () => {
+	const capped = { ...weeklyOnly, usage_ceiling_weekly_pct: 90 };
+
+	it("never reads, claims or replays for an account with a ceiling", async () => {
+		const h = harness({
+			accounts: [capped],
+			pending: [pendingRow()],
+		});
+		await new AnthropicBankedResetApplyScheduler(h.deps).tick();
+		expect(h.forcedReads).toBe(0);
+		expect(h.cachedReads).toEqual([]);
+		expect(h.claims).toEqual([]);
+		expect(h.dispatched).toEqual([]);
+	});
+
+	it("never claims an expiring grant for an account with a ceiling", async () => {
+		const h = harness({
+			accounts: [{ ...expiryOnly, usage_ceiling_5h_pct: 50 }],
+			status: status({
+				grants: [grant({ endsAt: NOW + 60_000, useRequiresLimit: false })],
+			}),
+		});
+		await new AnthropicBankedResetApplyScheduler(h.deps).tick();
+		expect(h.claims).toEqual([]);
+		expect(h.dispatched).toEqual([]);
+	});
+
+	it("drops a claim whose ceiling is set before confirmation", async () => {
+		const h = harness({ accounts: [weeklyOnly, capped] });
+		await new AnthropicBankedResetApplyScheduler(h.deps).tick();
+		expect(h.forcedReads).toBe(1);
+		expect(h.claims).toEqual([]);
+		expect(h.dispatched).toEqual([]);
+	});
+
+	describe("pool gate", () => {
+		afterEach(() => usageCache.delete("other-0"));
+		// The ceiling reads the shared usage cache, stamped by the real clock.
+		const seedShared = (weekly: number) =>
+			usageCache.set("other-0", {
+				five_hour: {
+					utilization: 10,
+					resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+				},
+				seven_day: {
+					utilization: weekly,
+					resets_at: new Date(Date.now() + 4 * DAY).toISOString(),
+				},
+			} as UsageData);
+		const run = async (ceiling: number) => {
+			const h = poolScheduler({
+				exhausted: ["seven_day"],
+				clears: ["seven_day"],
+				others: [
+					{
+						account: { usage_ceiling_weekly_pct: ceiling },
+						usage: usageWith({ seven_day: 40 }),
+					},
+				],
+			});
+			await h.scheduler.tick();
+			return h.dispatched;
+		};
+
+		it("does not count an alternative held at its ceiling", async () => {
+			seedShared(60);
+			expect(await run(50)).toHaveLength(1);
+		});
+
+		it("does not count a ceilinged alternative whose usage is unknown", async () => {
+			expect(await run(80)).toHaveLength(1);
+		});
+
+		it("counts an alternative under its ceiling", async () => {
+			seedShared(40);
+			expect(await run(80)).toEqual([]);
+		});
 	});
 });

@@ -497,6 +497,29 @@ class SessionCacheStore {
 	}
 
 	/**
+	 * Put off a keepalive the proxy refused without sending (the account is
+	 * held at its usage ceiling) until the slot's next refresh. The account is
+	 * healthy and the session still worth keeping, so nothing is counted
+	 * toward eviction or charged. Same stale-outcome guard as below.
+	 */
+	deferKeepalive(
+		accountId: string,
+		sessionKey: string,
+		now: number,
+		expectedLastActivityTs?: number,
+	): void {
+		const slot = this.slots.get(SessionCacheStore.key(accountId, sessionKey));
+		if (!slot) return;
+		if (
+			expectedLastActivityTs !== undefined &&
+			slot.lastActivityTs !== expectedLastActivityTs
+		) {
+			return;
+		}
+		slot.lastKeepaliveTs = now;
+	}
+
+	/**
 	 * Record a FAILED keepalive (non-routable force-route, non-ok response, or a
 	 * thrown dispatch). Backs the slot off so it isn't immediately due again
 	 * (lastKeepaliveTs = now) and increments the consecutive-failure counter. Once

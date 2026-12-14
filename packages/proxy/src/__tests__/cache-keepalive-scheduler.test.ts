@@ -80,6 +80,7 @@ import {
 } from "../cache-keepalive-scheduler";
 import { sessionCacheStore } from "../session-cache-store";
 import { sessionPromotionTracker } from "../session-promotion";
+import { USAGE_CEILING_POOL_STATUS } from "../usage-ceiling";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -738,6 +739,51 @@ describe("CacheKeepaliveScheduler", () => {
 					.getAllSlots()
 					.find((s) => s.sessionKey === "session-zombie"),
 			).toBeUndefined();
+
+			scheduler.stop();
+		});
+
+		it("a slot the usage ceiling refuses is deferred, never evicted", async () => {
+			mockDispatchProxyRequest.mockImplementation(
+				async (req: Request, url: URL) => {
+					capturedDispatchCalls.push({ req, url });
+					return new Response("{}", {
+						status: 429,
+						headers: { "x-clankermux-pool-status": USAGE_CEILING_POOL_STATUS },
+					});
+				},
+			);
+
+			const { config } = makeConfig(true);
+			const scheduler = makeScheduler(makeProxyContext(), config);
+			scheduler.start();
+
+			seedSessionEntry("acc-ceiling", "session-ceiling");
+			const find = () =>
+				sessionCacheStore
+					.getAllSlots()
+					.find((s) => s.sessionKey === "session-ceiling");
+
+			for (let i = 0; i < MAX_KEEPALIVE_FAILURES + 1; i++) {
+				const slot = find();
+				if (slot) {
+					(slot as { lastKeepaliveTs: number }).lastKeepaliveTs =
+						Date.now() - (KEEPALIVE_REFRESH_MS + 60_000);
+					(slot as { lastActivityTs: number }).lastActivityTs =
+						Date.now() - (KEEPALIVE_REFRESH_MS + 60_000);
+				}
+				const before = Date.now();
+				await capturedCallback?.();
+				// Backed off to the next refresh, as a failure would be…
+				expect(find()?.lastKeepaliveTs).toBeGreaterThanOrEqual(before);
+			}
+
+			expect(mockDispatchProxyRequest).toHaveBeenCalledTimes(
+				MAX_KEEPALIVE_FAILURES + 1,
+			);
+			// …but never counted toward eviction or charged.
+			expect(find()?.keepaliveFailures).toBe(0);
+			expect(find()?.spentUsd).toBe(0);
 
 			scheduler.stop();
 		});

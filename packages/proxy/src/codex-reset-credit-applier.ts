@@ -46,7 +46,11 @@
  *    plain doubles + a fake clock — no mock.module.
  */
 
-import { intervalManager, PAUSE_REASON_NEEDS_REAUTH } from "@clankermux/core";
+import {
+	hasUsageCeiling,
+	intervalManager,
+	PAUSE_REASON_NEEDS_REAUTH,
+} from "@clankermux/core";
 import type {
 	CodexResetCreditAutoClaim,
 	CodexResetCreditEventRow,
@@ -61,15 +65,17 @@ import {
 	type UsageData,
 	usageCache,
 } from "@clankermux/providers";
-import type {
-	Account,
-	CodexRateLimitResetCreditConsumeRequest,
+import {
+	type Account,
+	type CodexRateLimitResetCreditConsumeRequest,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { cooldownRulesOutAlternative } from "./banked-reset-alternative";
 import {
 	type CodexResetCreditConsumeDispatchOutcome,
 	consumeCodexResetCreditForAccount,
 } from "./handlers/token-manager";
+import { isHeldAtUsageCeiling, resolveUsageCeiling } from "./usage-ceiling";
 
 const log = new Logger("CodexResetCreditApplier");
 
@@ -118,6 +124,7 @@ export type ResetCreditApplyDecision =
 				| "not-codex"
 				| "needs-reauth"
 				| "no-tokens"
+				| "usage-ceiling"
 				| "no-credit-near-expiry"
 				| "weekly-not-exhausted"
 				| "weekly-reset-unknown"
@@ -163,7 +170,8 @@ export function weeklyResetCanLiftPause(
 /**
  * Pure decision function — no I/O, injectable clock. Shared gates run first:
  * at least one opt-in toggle → codex provider → not needs-reauth (a dead
- * refresh token means no consume can succeed) → holds a refresh token. Then each enabled
+ * refresh token means no consume can succeed) → holds a refresh token → no
+ * usage ceiling (the owner's reserve is never auto-spent). Then each enabled
  * trigger is evaluated, EXPIRY first so a credit that satisfies both is
  * audited under the more urgent cause:
  *
@@ -197,6 +205,8 @@ export function decideResetCreditAction(inputs: {
 		| "auto_pause_on_overage_enabled"
 		| "refresh_token"
 		| "access_token"
+		| "usage_ceiling_5h_pct"
+		| "usage_ceiling_weekly_pct"
 	>;
 	credits: CodexRateLimitResetCredit[] | null;
 	terminallyResolvedCreditIds: ReadonlySet<string>;
@@ -238,6 +248,9 @@ export function decideResetCreditAction(inputs: {
 	}
 	if (!account.refresh_token) {
 		return { action: "skip", reason: "no-tokens" };
+	}
+	if (hasUsageCeiling(usageCeilingsOf(account))) {
+		return { action: "skip", reason: "usage-ceiling" };
 	}
 
 	// Unexpired `available` credits, soonest-expiring first, non-expiring last
@@ -599,10 +612,11 @@ export class CodexResetCreditApplyScheduler {
 			)
 				return null;
 			const mayReplay =
-				pending.cause === "weekly-limit"
+				!hasUsageCeiling(usageCeilingsOf(account)) &&
+				(pending.cause === "weekly-limit"
 					? account.codex_auto_apply_reset_on_weekly_limit_enabled &&
 						weeklyResetCanLiftPause(account)
-					: account.codex_auto_apply_reset_credits_enabled;
+					: account.codex_auto_apply_reset_credits_enabled);
 			if (mayReplay) {
 				replayedCreditId = pending.credit_id;
 				// Its outcome stays unknown until a replay lands, and meanwhile
@@ -927,8 +941,15 @@ export function createCodexResetCreditApplyScheduler(wiring: {
 					account.provider,
 					now,
 				);
-				if (capacity && capacity.minHeadroom > 0) return true;
-				if (!capacity) unknown.push(account);
+				// A ceiling held on a stale reading gets the same free read.
+				const ceiling = resolveUsageCeiling(account, null, now);
+				const unread =
+					ceiling?.requestBlockers.some(
+						(blocker) => blocker.reason === "usage_unknown",
+					) ?? false;
+				if (!capacity || unread) unknown.push(account);
+				else if (capacity.minHeadroom > 0 && ceiling?.eligible !== false)
+					return true;
 			}
 			for (const account of unknown) {
 				if (!usageRefreshAttempts.has(account.id)) {
@@ -944,6 +965,8 @@ export function createCodexResetCreditApplyScheduler(wiring: {
 				}
 				const current = await dbOps.getAccount(account.id);
 				if (!current || !usable(current, nowMs())) continue;
+				// Routing holds it whatever its quota, unknown usage included.
+				if (isHeldAtUsageCeiling(current, null, nowMs())) continue;
 				const capacity = getAccountCapacitySignal(
 					usageCache.get(account.id),
 					"codex",
