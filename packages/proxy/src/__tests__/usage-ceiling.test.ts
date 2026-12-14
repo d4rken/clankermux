@@ -294,6 +294,7 @@ describe("resolveUsageCeiling", () => {
 			usage_ceiling_weekly_pct: 80,
 		});
 		seeded.add(account.id);
+		const poll = usageCache.beginPollRead(account.id);
 		usageCache.setWithAgeForTests(
 			account.id,
 			{
@@ -304,7 +305,7 @@ describe("resolveUsageCeiling", () => {
 		try {
 			// No cadence recorded: the active one applies, 2 x 90 s.
 			expect(resolveUsageCeiling(account, null)?.eligible).toBe(false);
-			usageCache.notePollCadence(account.id, 9 * MIN);
+			usageCache.notePollCadence(account.id, 9 * MIN, poll);
 			expect(resolveUsageCeiling(account, null)?.eligible).toBe(true);
 			// A configured active interval only bounds unstamped readings.
 			setUsageCeilingCadenceSource({ activeIntervalMs: () => 10_000 });

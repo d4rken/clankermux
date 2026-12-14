@@ -77,11 +77,21 @@ export interface CodexUsagePollerDeps {
 	/** The configured active poll cadence (shared with the Anthropic poller). */
 	activeIntervalMs(): number;
 	/**
+	 * A read of the account is about to go out; `usageCache.beginPollRead`.
+	 * The token names it to {@link notePollCadence}.
+	 */
+	beginPollRead?(accountId: string): symbol;
+	/**
 	 * The account's next healthy read was armed on `cadenceMs`, or the poller
 	 * holds no schedule for it (null); `usageCache.notePollCadence`. Not called
-	 * for a failure backoff, which is not a cadence.
+	 * for a failure backoff, which is not a cadence. `pollRead` is the read
+	 * this arm follows, absent when the arm follows none.
 	 */
-	notePollCadence?(accountId: string, cadenceMs: number | null): void;
+	notePollCadence?(
+		accountId: string,
+		cadenceMs: number | null,
+		pollRead?: symbol,
+	): void;
 	/** Clock seam for tests. */
 	now?(): number;
 	/** Jitter seam: a value in [-0.2, 0.2]; tests pass () => 0. */
@@ -233,9 +243,14 @@ export class CodexUsagePoller {
 	private noteHealthySchedule(
 		accountId: string,
 		state: AccountPollState,
+		pollRead?: symbol,
 	): void {
 		if (state.failures > 0) return;
-		this.deps.notePollCadence?.(accountId, this.pollCadenceMs(accountId));
+		this.deps.notePollCadence?.(
+			accountId,
+			this.pollCadenceMs(accountId),
+			pollRead,
+		);
 	}
 
 	private jitterFraction(): number {
@@ -418,6 +433,7 @@ export class CodexUsagePoller {
 		// post-restart payload rebuild) never satisfies this and is replaced by a
 		// real read immediately.
 		const trafficFresh = isTrafficFresh();
+		let pollRead: symbol | undefined;
 
 		if (trafficFresh) {
 			// A fresh TIMED reading is positive evidence acquisition works, however
@@ -426,6 +442,7 @@ export class CodexUsagePoller {
 			state.failures = 0;
 			state.lastReadFailed = false;
 		} else {
+			pollRead = this.deps.beginPollRead?.(account.id);
 			const outcome = await this.deps.readUsage(account.id);
 			if (this.stopped) return;
 			if (outcome.success) {
@@ -473,6 +490,6 @@ export class CodexUsagePoller {
 		});
 		state.dueAt = this.now() + delayMs;
 		state.isIdle = isIdle;
-		this.noteHealthySchedule(account.id, state);
+		this.noteHealthySchedule(account.id, state, pollRead);
 	}
 }

@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Logger } from "@clankermux/logger";
 import {
 	IDLE_REFRESH_LEAD_MS,
 	USAGE_CACHE_TTL_MS,
+	type UsageData,
+	usageCache,
 } from "@clankermux/providers";
 import {
 	CodexUsagePoller,
@@ -573,6 +575,99 @@ describe("CodexUsagePoller", () => {
 		await second;
 		release?.();
 		await first;
+	});
+});
+
+describe("CodexUsagePoller — the cadence a reading is bound by", () => {
+	const ids: string[] = [];
+	afterEach(() => {
+		for (const id of ids.splice(0)) {
+			usageCache.delete(id);
+			usageCache.notePollCadence(id, null);
+		}
+	});
+	const reading = { five_hour: null, seven_day: null } as unknown as UsageData;
+
+	/** Deps wired to the real cache: a read writes a reading through it. */
+	function wired(label: string) {
+		const account = makeAccount({ id: `codex-cadence-${label}-${Date.now()}` });
+		ids.push(account.id);
+		let nowMs = T0;
+		let readSucceeds = true;
+		const observedAt = new Map<string, number>();
+		const poller = new CodexUsagePoller({
+			listCodexAccounts: async () => [account],
+			readUsage: async (accountId) => {
+				if (!readSucceeds) return { success: false, message: "down" };
+				usageCache.set(accountId, reading);
+				observedAt.set(accountId, nowMs);
+				return { success: true, message: "ok" };
+			},
+			peekObservedAtMs: (accountId) => observedAt.get(accountId) ?? null,
+			activeIntervalMs: () => ACTIVE_MS,
+			beginPollRead: (accountId) => usageCache.beginPollRead(accountId),
+			notePollCadence: (accountId, cadenceMs, read) =>
+				usageCache.notePollCadence(accountId, cadenceMs, read),
+			now: () => nowMs,
+			jitterFraction: () => 0,
+		});
+		return {
+			account,
+			poller,
+			setNow: (ms: number) => {
+				nowMs = ms;
+			},
+			setReadSucceeds: (value: boolean) => {
+				readSucceeds = value;
+			},
+			/** A reading written outside the poller's read: traffic or a manual refresh. */
+			traffic: () => {
+				usageCache.set(account.id, reading);
+				observedAt.set(account.id, nowMs);
+			},
+		};
+	}
+
+	it("a polled reading takes the cadence armed after its read", async () => {
+		const w = wired("polled");
+		await w.poller.tick();
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(IDLE_MS);
+		w.account.last_used = T0 + IDLE_MS;
+		w.setNow(T0 + IDLE_MS);
+		await w.poller.tick();
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+	});
+
+	it("a traffic reading keeps the idle cadence it was taken under when the poller goes active", async () => {
+		const w = wired("traffic");
+		await w.poller.tick();
+		w.setNow(T0 + 120_000);
+		w.account.last_used = T0 + 119_000;
+		w.traffic();
+		// Pulled in by the traffic, then skipped because the traffic is fresh.
+		await w.poller.tick();
+		expect(w.poller.pollCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(IDLE_MS);
+	});
+
+	it("a manual reading keeps the active cadence it was taken under when the poller recovers idle", async () => {
+		const w = wired("manual-active");
+		w.account.last_used = T0;
+		await w.poller.tick();
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+		// Reads fail from here: backoff, due at +270 s, +630 s, then +1350 s.
+		w.setReadSucceeds(false);
+		for (const at of [ACTIVE_MS, 270_000, 630_000]) {
+			w.setNow(T0 + at);
+			await w.poller.tick();
+		}
+		// 17 min after the last request, a manual refresh lands.
+		w.setNow(T0 + 17 * 60_000);
+		w.traffic();
+		await w.poller.tick();
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(IDLE_MS);
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(ACTIVE_MS);
 	});
 });
 

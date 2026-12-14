@@ -610,11 +610,12 @@ describe("through the usage cache", () => {
 	});
 
 	describe("the cadence a reading is bound by", () => {
-		it("is the one armed after it, kept when traffic moves the account to active", () => {
+		it("is the one its poll armed after it, kept when traffic moves the account to active", () => {
 			const id = freshId("idle-to-active");
 			register(id);
+			const poll = usageCache.beginPollRead(id);
 			usageCache.setWithAgeForTests(id, reading(), 8 * MIN);
-			usageCache.notePollCadence(id, 9 * MIN);
+			usageCache.notePollCadence(id, 9 * MIN, poll);
 			usageCache.notePollCadence(id, 90_000);
 			expect(usageCache.pollCadenceMs(id)).toBe(90_000);
 			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
@@ -625,21 +626,61 @@ describe("through the usage cache", () => {
 		it("does not grow when a later arm goes idle without a new reading", () => {
 			const id = freshId("active-to-idle");
 			register(id);
+			const poll = usageCache.beginPollRead(id);
 			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
-			usageCache.notePollCadence(id, 90_000);
+			usageCache.notePollCadence(id, 90_000, poll);
 			usageCache.notePollCadence(id, 9 * MIN);
 			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
 			expect(eligible(id)).toBe(false);
 		});
 
-		it("is the one in force until the arm after the write settles it", () => {
+		it("is the one in force until its own poll's arm settles it", () => {
 			const id = freshId("pending");
 			register(id);
 			usageCache.notePollCadence(id, 90_000);
+			const poll = usageCache.beginPollRead(id);
 			usageCache.set(id, reading());
 			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
-			usageCache.notePollCadence(id, 9 * MIN);
+			usageCache.notePollCadence(id, 9 * MIN, poll);
 			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
+		});
+
+		it("a reading taken outside a poll keeps the idle cadence it was taken under when an arm goes active", () => {
+			const id = freshId("traffic-idle");
+			register(id);
+			usageCache.notePollCadence(id, 9 * MIN);
+			usageCache.setWithAgeForTests(id, reading(), 8 * MIN);
+			usageCache.notePollCadence(id, 90_000);
+			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
+			expect(read(id).map((e) => [e.state, e.freshForMs])).toEqual([
+				["observed", 18 * MIN],
+				["observed", 18 * MIN],
+			]);
+			expect(eligible(id)).toBe(true);
+		});
+
+		it("a reading taken outside a poll keeps the active cadence it was taken under when an arm goes idle", () => {
+			const id = freshId("traffic-active");
+			register(id);
+			usageCache.notePollCadence(id, 90_000);
+			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
+			usageCache.notePollCadence(id, 9 * MIN);
+			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
+			// Twice the read gap, which floors a 90 s cadence.
+			expect(read(id).map((e) => e.freshForMs)).toEqual([5 * MIN, 5 * MIN]);
+			expect(eligible(id)).toBe(false);
+		});
+
+		it("a later poll's arm does not settle a reading an earlier poll wrote", () => {
+			const id = freshId("other-poll");
+			register(id);
+			usageCache.notePollCadence(id, 90_000);
+			usageCache.beginPollRead(id);
+			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
+			const later = usageCache.beginPollRead(id);
+			usageCache.notePollCadence(id, 9 * MIN, later);
+			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
+			expect(eligible(id)).toBe(false);
 		});
 
 		it("outlives a replaced poller generation", () => {
@@ -667,11 +708,12 @@ describe("through the usage cache", () => {
 
 		it("is the Codex poller's for a Codex reading", () => {
 			const id = freshId("codex");
+			const poll = usageCache.beginPollRead(id);
 			usageCache.set(id, {
 				five_hour: null,
 				seven_day: { utilization: 20, resets_at: iso(Date.now() + 90 * HOUR) },
 			} as UsageData);
-			usageCache.notePollCadence(id, 9 * MIN);
+			usageCache.notePollCadence(id, 9 * MIN, poll);
 			expect(pick(read(id, "codex"), "weekly")?.freshForMs).toBe(18 * MIN);
 		});
 	});

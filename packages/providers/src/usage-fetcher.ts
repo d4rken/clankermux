@@ -1343,8 +1343,16 @@ interface UsageCacheEntry {
 	 * null when unknown. See {@link UsageCache.observationCadenceMs}.
 	 */
 	cadenceMs: number | null;
-	/** `cadenceMs` is the one in force at the write, until the next healthy arm. */
-	cadencePending?: true;
+	/**
+	 * The scheduled read that wrote this reading, until that read's own healthy
+	 * re-arm settles `cadenceMs`. Absent for any other writer.
+	 */
+	pollRead?: symbol;
+}
+
+/** The scheduled read a fetch's reading belongs to, if any. */
+interface FetchOrigin {
+	pollRead: symbol | null;
 }
 
 /** Where Anthropic usage reads outlive the process. Must not throw. */
@@ -1437,6 +1445,7 @@ class UsageCache {
 			generation: number;
 			fence: number;
 			promise: Promise<UsageFetchOutcome>;
+			origin: FetchOrigin;
 		}
 	>();
 	// Per-account fence counter, advanced by fenceAndRefetch. A fetch records the
@@ -1480,6 +1489,8 @@ class UsageCache {
 	// The healthy cadence the account was last armed on (see pollCadenceMs).
 	// Kept while a backoff timer runs, since a backoff is not a cadence.
 	private pollCadences = new Map<string, number>();
+	// The read a poller outside this cache has open (see beginPollRead).
+	private externalPollReads = new Map<string, symbol>();
 	private anthropicReadStore: AnthropicUsageReadStore | null = null;
 	// Kept across stopPolling: restarting an account's poller must not reopen
 	// its read gap.
@@ -1498,13 +1509,17 @@ class UsageCache {
 	 * NOT come through here are reconstructions with no trustworthy observation
 	 * time — see {@link UsageCache.setUntimed}.
 	 */
-	private writeFetchedEntry(accountId: string, data: AnyUsageData): number {
+	private writeFetchedEntry(
+		accountId: string,
+		data: AnyUsageData,
+		pollRead: symbol | null,
+	): number {
 		const observedAtMs = Date.now();
 		this.cache.set(accountId, {
 			data,
 			timestamp: observedAtMs,
 			observedAtMs,
-			...this.pendingCadence(accountId),
+			...this.acquisitionCadence(accountId, pollRead),
 		});
 		// A poll's explicit absence raises the header store's absence watermark,
 		// so a 5h header reading observed before it never outlives it. The shape
@@ -1530,7 +1545,8 @@ class UsageCache {
 	/**
 	 * Schedule the next poll with exponential backoff on failures.
 	 * If retryAfterMs is provided (from a 429 retry-after header), it takes
-	 * precedence over the calculated backoff delay.
+	 * precedence over the calculated backoff delay. `pollRead` is the scheduled
+	 * read this arm follows; a healthy arm settles the reading it wrote.
 	 */
 	private scheduleNextPoll(
 		accountId: string,
@@ -1540,6 +1556,7 @@ class UsageCache {
 		provider?: string,
 		customEndpoint?: string | null,
 		retryAfterMs?: number | null,
+		pollRead: symbol | null = null,
 	) {
 		// Generation guard: a superseded poll loop must never (re)schedule.
 		if (this.pollGenerations.get(accountId) !== generation) return;
@@ -1561,6 +1578,8 @@ class UsageCache {
 				customEndpoint,
 				retryAfterMs ?? null,
 				null,
+				false,
+				pollRead,
 			);
 			return;
 		}
@@ -1582,6 +1601,8 @@ class UsageCache {
 				customEndpoint,
 				null,
 				mapActivity ?? null,
+				false,
+				pollRead,
 			);
 			return;
 		}
@@ -1609,6 +1630,7 @@ class UsageCache {
 					customEndpoint,
 					resolved ?? null,
 					hold === true,
+					pollRead,
 				),
 			)
 			.catch((error) =>
@@ -1637,6 +1659,7 @@ class UsageCache {
 		customEndpoint: string | null | undefined,
 		resolved: number | null,
 		holdActive: boolean,
+		pollRead: symbol | null,
 	) {
 		if (this.pollGenerations.get(accountId) !== generation) return;
 		if (this.tokenProviders.get(accountId) !== tokenProvider) return;
@@ -1654,6 +1677,7 @@ class UsageCache {
 			null,
 			observed ?? resolved,
 			holdActive,
+			pollRead,
 		);
 	}
 
@@ -1673,6 +1697,7 @@ class UsageCache {
 		retryAfterMs: number | null,
 		lastActivityMs: number | null,
 		holdActive = false,
+		pollRead: symbol | null = null,
 	) {
 		// Generation guard: never arm a timer for a superseded poll loop.
 		if (this.pollGenerations.get(accountId) !== generation) return;
@@ -1713,6 +1738,7 @@ class UsageCache {
 				policy?.demandAware
 					? Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS)
 					: intervalMs,
+				pollRead,
 			);
 		}
 
@@ -1744,6 +1770,7 @@ class UsageCache {
 			let success = false;
 			let superseded = false;
 			let nextRetryAfterMs: number | null = null;
+			const pollRead = Symbol("poll read");
 			try {
 				const outcome = await this.fetchAndCache(
 					accountId,
@@ -1751,6 +1778,7 @@ class UsageCache {
 					generation,
 					provider,
 					customEndpoint,
+					pollRead,
 				);
 				// A superseded result is NOT a failure of the live poller — counting
 				// it would push a perfectly healthy poller into exponential backoff
@@ -1792,6 +1820,7 @@ class UsageCache {
 					provider,
 					customEndpoint,
 					nextRetryAfterMs,
+					pollRead,
 				);
 			} catch (error) {
 				log.error(
@@ -1955,44 +1984,75 @@ class UsageCache {
 	}
 
 	/**
-	 * A poller outside this cache (the Codex one) armed the account's next
-	 * healthy read on `cadenceMs`, or holds no schedule for it (null). Its
-	 * readings are then stamped as this cache's own pollers' are.
+	 * A poller outside this cache (the Codex one) is about to read the account.
+	 * Readings written until its next read begins are that read's, settled by
+	 * {@link notePollCadence} with the returned token.
 	 */
-	notePollCadence(accountId: string, cadenceMs: number | null): void {
-		if (cadenceMs === null) this.pollCadences.delete(accountId);
-		else this.recordPollCadence(accountId, cadenceMs);
+	beginPollRead(accountId: string): symbol {
+		const pollRead = Symbol("external poll read");
+		this.externalPollReads.set(accountId, pollRead);
+		return pollRead;
 	}
 
 	/**
-	 * The cadence of the poll that replaces the cached reading: set by the
-	 * first healthy arm after its write (the one in force until then), never
-	 * moved after. Null without a reading, for a restored one, or before any
-	 * arm. E.g. a reading armed idle (9 min) keeps 9 min when traffic re-arms
-	 * to active (90 s); one armed at 90 s keeps 90 s when a later arm goes idle
-	 * without a new reading.
+	 * A poller outside this cache armed the account's next healthy read on
+	 * `cadenceMs`, or holds no schedule for it (null). `pollRead`, from
+	 * {@link beginPollRead}, is the read this arm follows.
+	 */
+	notePollCadence(
+		accountId: string,
+		cadenceMs: number | null,
+		pollRead: symbol | null = null,
+	): void {
+		if (cadenceMs === null) {
+			this.pollCadences.delete(accountId);
+			this.externalPollReads.delete(accountId);
+			return;
+		}
+		this.recordPollCadence(accountId, cadenceMs, pollRead);
+		if (pollRead !== null && this.externalPollReads.get(accountId) === pollRead)
+			this.externalPollReads.delete(accountId);
+	}
+
+	/**
+	 * The cadence of the poll that replaces the cached reading, never moved by
+	 * an arm the reading did not come from. A scheduled read's reading takes
+	 * the cadence that read's own healthy re-arm sets; any other reading
+	 * (traffic, an on-demand or manual refresh) keeps the one in force when it
+	 * was taken. Null without a reading, for a restored one, or before any arm.
+	 * E.g. a refresh taken while armed idle (9 min) keeps 9 min when traffic
+	 * re-arms to active (90 s); one taken at 90 s keeps 90 s when a later arm
+	 * goes idle.
 	 */
 	observationCadenceMs(accountId: string): number | null {
 		return this.cache.get(accountId)?.cadenceMs ?? null;
 	}
 
-	/** The healthy cadence just armed, which settles a pending reading's. */
-	private recordPollCadence(accountId: string, cadenceMs: number): void {
+	/**
+	 * The healthy cadence just armed. `pollRead` settles the reading that read
+	 * wrote, if it is still the cached one.
+	 */
+	private recordPollCadence(
+		accountId: string,
+		cadenceMs: number,
+		pollRead: symbol | null = null,
+	): void {
 		this.pollCadences.set(accountId, cadenceMs);
 		const entry = this.cache.get(accountId);
-		if (entry?.cadencePending) {
+		if (pollRead !== null && entry?.pollRead === pollRead) {
 			entry.cadenceMs = cadenceMs;
-			delete entry.cadencePending;
+			delete entry.pollRead;
 		}
 	}
 
-	/** A reading written now: the cadence in force, until the next arm. */
-	private pendingCadence(
+	/** A reading written now: the cadence in force, and the read it came from. */
+	private acquisitionCadence(
 		accountId: string,
-	): Pick<UsageCacheEntry, "cadenceMs" | "cadencePending"> {
+		pollRead: symbol | null,
+	): Pick<UsageCacheEntry, "cadenceMs" | "pollRead"> {
 		return {
 			cadenceMs: this.pollCadences.get(accountId) ?? null,
-			cadencePending: true,
+			...(pollRead !== null ? { pollRead } : {}),
 		};
 	}
 
@@ -2170,12 +2230,14 @@ class UsageCache {
 		// (see its doc: the boot stagger defers only the fetch; registration
 		// above already happened, so refreshNow works during the delay).
 		const runFirstFetch = () => {
+			const pollRead = Symbol("poll read");
 			this.fetchAndCache(
 				accountId,
 				tokenProvider,
 				generation,
 				provider,
 				customEndpoint,
+				pollRead,
 			).then(({ success, retryAfterMs, superseded, deferred }) => {
 				// A superseded result says nothing about THIS poller, so it must not
 				// seed a failure streak, and neither does a fetch deferred by the
@@ -2199,6 +2261,7 @@ class UsageCache {
 						provider,
 						customEndpoint,
 						retryAfterMs,
+						pollRead,
 					);
 				}
 			});
@@ -2497,6 +2560,7 @@ class UsageCache {
 		generation: number,
 		provider?: string,
 		customEndpoint?: string | null,
+		pollRead: symbol | null = null,
 	): Promise<UsageFetchOutcome> {
 		// The usage endpoint's rate limit is shared with every other reader of it,
 		// so while its deadline stands no fetch is sent; the poll re-arms for it.
@@ -2523,18 +2587,29 @@ class UsageCache {
 			log.debug(
 				`Reusing in-flight fetch for account ${accountId} — skipping duplicate request`,
 			);
+			// A scheduled read that joins an on-demand fetch re-arms after it, so a
+			// reading the fetch has yet to write is that read's.
+			if (pollRead !== null && inflight.origin.pollRead === null)
+				inflight.origin.pollRead = pollRead;
 			return inflight.promise;
 		}
 
+		const origin: FetchOrigin = { pollRead };
 		const promise = this._doFetchAndCache(
 			accountId,
 			tokenProvider,
 			generation,
 			fence,
+			origin,
 			provider,
 			customEndpoint,
 		);
-		this.inFlightFetches.set(accountId, { generation, fence, promise });
+		this.inFlightFetches.set(accountId, {
+			generation,
+			fence,
+			promise,
+			origin,
+		});
 		// Identity-guarded: a restart (stopPolling + startPolling) during this
 		// fetch may have installed a newer in-flight entry for the same account;
 		// only clear our own so we don't wipe the current generation's dedup.
@@ -2575,6 +2650,7 @@ class UsageCache {
 		tokenProvider: AccessTokenProvider,
 		generation: number,
 		fence: number,
+		origin: FetchOrigin,
 		provider?: string,
 		customEndpoint?: string | null,
 	): Promise<UsageFetchOutcome> {
@@ -2701,7 +2777,7 @@ class UsageCache {
 				const callback = this.windowResetCallbacks.get(accountId);
 				if (callback)
 					this.notifyWindowReset(accountId, data, "devin", callback);
-				this.writeFetchedEntry(accountId, data);
+				this.writeFetchedEntry(accountId, data, origin.pollRead);
 				return { success: true, retryAfterMs: null };
 			} else if (provider === "zai") {
 				// Fetch Zai usage data. `fetchStartedAt` is the causal boundary the
@@ -2731,7 +2807,7 @@ class UsageCache {
 					const callback = this.windowResetCallbacks.get(accountId);
 					if (callback)
 						this.notifyWindowReset(accountId, data, "zai", callback);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeZaiUtilization(
 						data as ZaiUsageData,
 					);
@@ -2766,7 +2842,7 @@ class UsageCache {
 				data = await fetchKiloUsageData(token);
 				if (!isCurrent()) return superseded;
 				if (data) {
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeKiloUtilization(
 						data as KiloUsageData,
 					);
@@ -2790,7 +2866,7 @@ class UsageCache {
 					const callback = this.windowResetCallbacks.get(accountId);
 					if (callback)
 						this.notifyWindowReset(accountId, data, "minimax", callback);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeMinimaxUtilization(
 						data as MinimaxUsageData,
 					);
@@ -2807,7 +2883,7 @@ class UsageCache {
 				data = await fetchAlibabaCodingPlanUsageData(token);
 				if (!isCurrent()) return superseded;
 				if (data) {
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const utilization = getRepresentativeAlibabaCodingPlanUtilization(
 						data as AlibabaCodingPlanUsageData,
 					);
@@ -2850,7 +2926,7 @@ class UsageCache {
 							"grok-subscription",
 							callback,
 						);
-					this.writeFetchedEntry(accountId, data);
+					this.writeFetchedEntry(accountId, data, origin.pollRead);
 					const reading = data as GrokSubscriptionUsageData;
 					const weekly = reading.weeklyUtilization;
 					// Report capacity-restored evidence on EVERY successful poll that
@@ -2993,7 +3069,11 @@ class UsageCache {
 					) {
 						limitReached(accountId);
 					}
-					const observedAt = this.writeFetchedEntry(accountId, result.data);
+					const observedAt = this.writeFetchedEntry(
+						accountId,
+						result.data,
+						origin.pollRead,
+					);
 					this.anthropicReadStore?.recordReading(
 						accountId,
 						result.data as UsageData,
@@ -3198,7 +3278,11 @@ class UsageCache {
 	 * {@link UsageCache.setUntimed}.
 	 */
 	set(accountId: string, data: AnyUsageData): void {
-		this.writeFetchedEntry(accountId, data);
+		this.writeFetchedEntry(
+			accountId,
+			data,
+			this.externalPollReads.get(accountId) ?? null,
+		);
 
 		// Periodic cleanup of stale entries to prevent memory bloat
 		// Run cleanup every 100 sets to balance performance and memory
@@ -3225,7 +3309,7 @@ class UsageCache {
 			data,
 			timestamp: Date.now(),
 			observedAtMs: null,
-			...this.pendingCadence(accountId),
+			...this.acquisitionCadence(accountId, null),
 		});
 
 		if (this.cache.size % 100 === 0) {
@@ -3248,7 +3332,7 @@ class UsageCache {
 		accountId: string,
 		data: AnyUsageData,
 		ageMs: number,
-		/** The arm after it settled this cadence; omitted, it is still pending. */
+		/** The cadence it is bound by; omitted, as {@link set} would bind it. */
 		cadenceMs?: number | null,
 	): void {
 		// A live fetch that happened `ageMs` ago: both instants move back together,
@@ -3259,7 +3343,10 @@ class UsageCache {
 			timestamp: writtenAt,
 			observedAtMs: writtenAt,
 			...(cadenceMs === undefined
-				? this.pendingCadence(accountId)
+				? this.acquisitionCadence(
+						accountId,
+						this.externalPollReads.get(accountId) ?? null,
+					)
 				: { cadenceMs }),
 		});
 	}
@@ -3596,6 +3683,7 @@ class UsageCache {
 		this.quotaUseInFlight.clear();
 		this.lastQuotaUseAt.clear();
 		this.resolvedLastActivityAt.clear();
+		this.externalPollReads.clear();
 		this.anthropicReadBudget.clear();
 		log.info("Cleared all usage cache and stopped polling");
 	}

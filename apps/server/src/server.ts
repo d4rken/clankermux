@@ -1461,8 +1461,9 @@ export default async function startServer(options?: {
 		peekObservedAtMs: (accountId) =>
 			usageCache.peekWithAge(accountId)?.observedAtMs ?? null,
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
-		notePollCadence: (accountId, cadenceMs) =>
-			usageCache.notePollCadence(accountId, cadenceMs),
+		beginPollRead: (accountId) => usageCache.beginPollRead(accountId),
+		notePollCadence: (accountId, cadenceMs, pollRead) =>
+			usageCache.notePollCadence(accountId, cadenceMs, pollRead),
 	});
 	codexUsagePoller.start();
 	setUsageCeilingCadenceSource({

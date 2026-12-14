@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mockFetch } from "@clankermux/test-support";
+import { readUsageCeilingEvidence } from "../usage-ceiling-evidence";
 import {
 	computeDemandAwareInterval,
 	computePollDelay,
@@ -258,6 +259,127 @@ describe("prefersActiveCadence on a live poller", () => {
 			await wait(120);
 			expect(observedAt(id)).not.toBe(first);
 			expect(usageCache.observationCadenceMs(id)).toBe(40);
+		});
+
+		const weeklyBound = (id: string) =>
+			readUsageCeilingEvidence(
+				usageCache,
+				id,
+				"anthropic",
+				Date.now(),
+				5 * 60_000,
+			).find((e) => e.axis === "weekly")?.freshForMs;
+		const IDLE_HOUR = 60 * 60_000;
+		// Twice the per-account read gap, which floors the 40 ms test cadence.
+		const ACTIVE_BOUND = 2 * 150_000;
+
+		it("a scheduled read takes the cadence its own re-arm sets", async () => {
+			let hold = true;
+			const id = start("own-arm", {
+				idleIntervalMs: IDLE_HOUR,
+				prefersActiveCadence: () => hold,
+			});
+			await wait(30);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+			hold = false;
+			await wait(120);
+			expect(schedule(id)?.isIdle).toBe(true);
+			expect(usageCache.observationCadenceMs(id)).toBe(IDLE_CAP);
+			expect(weeklyBound(id)).toBe(2 * IDLE_CAP);
+		});
+
+		it("an on-demand read keeps the idle cadence it was taken under when traffic re-arms to active", async () => {
+			const id = start("on-demand-idle", { idleIntervalMs: IDLE_HOUR });
+			await wait(30);
+			expect(usageCache.pollCadenceMs(id)).toBe(IDLE_CAP);
+			const scheduled = observedAt(id);
+			await wait(5);
+			expect(await usageCache.refreshNow(id)).toBe(true);
+			const onDemand = observedAt(id);
+			expect(onDemand).not.toBe(scheduled);
+			usageCache.noteActivity(id);
+			expect(usageCache.pollCadenceMs(id)).toBe(40);
+			expect(observedAt(id)).toBe(onDemand);
+			expect(usageCache.observationCadenceMs(id)).toBe(IDLE_CAP);
+			expect(weeklyBound(id)).toBe(2 * IDLE_CAP);
+		});
+
+		it("an on-demand read keeps the active cadence it was taken under when its poll re-arms idle", async () => {
+			let hold = true;
+			const id = start("on-demand-active", {
+				idleIntervalMs: IDLE_HOUR,
+				prefersActiveCadence: () => hold,
+			});
+			await wait(30);
+			expect(usageCache.pollCadenceMs(id)).toBe(40);
+			// The next scheduled read hangs until released.
+			let release: () => void = () => {};
+			const gate = new Promise<void>((r) => {
+				release = r;
+			});
+			let gated = false;
+			fetchSpy.mockImplementation(
+				mockFetch(async () => {
+					fetchCalls++;
+					if (!gated) {
+						gated = true;
+						await gate;
+					}
+					return Response.json({
+						five_hour: { utilization: 10, resets_at: null },
+						seven_day: { utilization: 20, resets_at: null },
+					});
+				}),
+			);
+			await wait(60);
+			expect(gated).toBe(true);
+			hold = false;
+			// Fenced past the hanging read, so it fetches on its own.
+			expect(await usageCache.fenceAndRefetch(id)).toBe(true);
+			const onDemand = observedAt(id);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+			release();
+			await wait(30);
+			expect(schedule(id)?.isIdle).toBe(true);
+			expect(usageCache.pollCadenceMs(id)).toBe(IDLE_CAP);
+			expect(observedAt(id)).toBe(onDemand);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+			expect(weeklyBound(id)).toBe(ACTIVE_BOUND);
+		});
+
+		it("an on-demand fetch a scheduled read joins is that read's", async () => {
+			let hold = true;
+			const id = start("joined", {
+				idleIntervalMs: IDLE_HOUR,
+				prefersActiveCadence: () => hold,
+			});
+			await wait(30);
+			let release: () => void = () => {};
+			const gate = new Promise<void>((r) => {
+				release = r;
+			});
+			fetchSpy.mockImplementation(
+				mockFetch(async () => {
+					fetchCalls++;
+					await gate;
+					return Response.json({
+						five_hour: { utilization: 10, resets_at: null },
+						seven_day: { utilization: 20, resets_at: null },
+					});
+				}),
+			);
+			const before = fetchCalls;
+			const refreshed = usageCache.refreshNow(id);
+			// The next 40 ms tick joins the hanging on-demand fetch.
+			await wait(80);
+			expect(schedule(id)).toBeUndefined();
+			hold = false;
+			release();
+			expect(await refreshed).toBe(true);
+			await wait(20);
+			expect(fetchCalls).toBe(before + 1);
+			expect(schedule(id)?.isIdle).toBe(true);
+			expect(usageCache.observationCadenceMs(id)).toBe(IDLE_CAP);
 		});
 
 		it("a failed poll leaves the earlier reading's cadence as it was", async () => {
