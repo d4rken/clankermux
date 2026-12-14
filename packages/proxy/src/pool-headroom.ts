@@ -97,7 +97,12 @@ type WindowKind = "session" | "weekly";
  * exhausted pool.
  */
 type MemberReading =
-	| { pct: number; resetMs: number | null }
+	| {
+			pct: number;
+			resetMs: number | null;
+			/** The account's payload states it has no such window. */
+			absent?: true;
+	  }
 	| "unknown"
 	| "unbounded";
 
@@ -113,6 +118,9 @@ type MemberReading =
  * An account whose own fresh payload reports no 5h window (verified Ultra,
  * codex) is the exception: it reads as an unused 5h window, because nothing
  * there bounds it on that axis.
+ *
+ * Credits never make a weekly window with a usage ceiling unbounded: the
+ * ceiling stops the account whatever it could buy past 100%.
  */
 function readWindow(
 	account: Account,
@@ -137,14 +145,18 @@ function readWindow(
 	// misread — which is exactly what the widening cast has to guarantee.
 	const data = view.data as FullUsageData;
 	if (kind === "session" && fiveHourKnownAbsent(data)) {
-		return { pct: 0, resetMs: null };
+		return { pct: 0, resetMs: null, absent: true };
 	}
 
 	const credits = (view.data as { codexCredits?: unknown }).codexCredits as
 		| { hasCredits?: boolean; unlimited?: boolean }
 		| null
 		| undefined;
-	if (kind === "weekly" && (credits?.hasCredits || credits?.unlimited)) {
+	if (
+		kind === "weekly" &&
+		(credits?.hasCredits || credits?.unlimited) &&
+		ceilingPctFor(account, kind) === null
+	) {
 		return "unbounded";
 	}
 
@@ -231,6 +243,31 @@ function preferWire(
 	return wire ?? cached;
 }
 
+function ceilingPctFor(account: Account, kind: WindowKind): number | null {
+	return (
+		(kind === "session"
+			? account.usage_ceiling_5h_pct
+			: account.usage_ceiling_weekly_pct) ?? null
+	);
+}
+
+/**
+ * A member's reading measured to its usage ceiling on that window, so its
+ * headroom is what it may still spend: 50% under a ceiling of 60 reads as 90%.
+ * Applied after the wire has replaced the cache, so the serving account's own
+ * fresh reading is measured too.
+ */
+function measureToCeiling(
+	reading: MemberReading,
+	account: Account,
+	kind: WindowKind,
+): MemberReading {
+	const ceilingPct = ceilingPctFor(account, kind);
+	if (ceilingPct === null || typeof reading === "string" || reading.absent)
+		return reading;
+	return { ...reading, pct: Math.min(100, reading.pct + (100 - ceilingPct)) };
+}
+
 function foldWindow(
 	readings: readonly MemberReading[],
 	nowMs: number,
@@ -306,9 +343,13 @@ export function computePoolHeadroom(
 		foldWindow(
 			[...members.values()].map((account) => {
 				const cached = readWindow(account, kind, nowMs);
-				return account.id === servingAccount.id
-					? preferWire(cached, readWire(upstreamHeaders, kind))
-					: cached;
+				return measureToCeiling(
+					account.id === servingAccount.id
+						? preferWire(cached, readWire(upstreamHeaders, kind))
+						: cached,
+					account,
+					kind,
+				);
 			}),
 			nowMs,
 		);
