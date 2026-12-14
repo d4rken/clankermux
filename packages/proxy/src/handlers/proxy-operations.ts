@@ -454,6 +454,13 @@ export interface ProxyAttemptOptions {
 	 * attempt hit contention and failed over.
 	 */
 	fromHold?: boolean;
+	/**
+	 * Set on a same-account retry (stale-token refresh, Codex transient hold)
+	 * of an attempt whose earlier send reached the upstream: the retry is part
+	 * of that attempt, so a refusal by the usage ceiling still reports it as
+	 * dispatched.
+	 */
+	dispatchedBefore?: boolean;
 }
 
 /**
@@ -1513,6 +1520,12 @@ export async function proxyWithAccount(
 	// Sends of this attempt that reached the upstream, so a later send the
 	// usage ceiling refuses can say whether anything left the proxy.
 	let upstreamSends = 0;
+	// The options a same-account retry of this attempt runs under: it only
+	// happens after a send reached the upstream.
+	const retryOptions = (): ProxyAttemptOptions => ({
+		...options,
+		dispatchedBefore: true,
+	});
 	// The client left after the response head arrived but before any byte was
 	// forwarded: the same pre-head terminal as an abort that throws, with the
 	// cleanup a forward would otherwise have owned. The stamp goes first, as in
@@ -3270,7 +3283,7 @@ export async function proxyWithAccount(
 							apiKeyName,
 							requestBodyContext,
 							returnRateLimitedResponseOnExhaustion,
-							options,
+							retryOptions(),
 							staleTokenRetryAttempt + 1,
 							// Carried, not reset: a refresh does not refund the held retry
 							// this attempt may already have spent, or "fail in-band, hold,
@@ -3340,7 +3353,7 @@ export async function proxyWithAccount(
 						apiKeyName,
 						requestBodyContext,
 						returnRateLimitedResponseOnExhaustion,
-						options,
+						retryOptions(),
 						staleTokenRetryAttempt + 1,
 						// Carried for the same reason as the Devin recursion above.
 						codexTransientRetryAttempt,
@@ -3487,7 +3500,7 @@ export async function proxyWithAccount(
 						apiKeyName,
 						requestBodyContext,
 						returnRateLimitedResponseOnExhaustion,
-						options,
+						retryOptions(),
 						staleTokenRetryAttempt,
 						codexTransientRetryAttempt + 1,
 					);
@@ -3737,7 +3750,7 @@ export async function proxyWithAccount(
 					blockers: err.blockers,
 					recoveryAtMs: err.recoveryAtMs,
 					ceilings: err.ceilings,
-					dispatched: upstreamSends > 0,
+					dispatched: upstreamSends > 0 || options?.dispatchedBefore === true,
 				},
 				liveUpstream,
 				undefined,

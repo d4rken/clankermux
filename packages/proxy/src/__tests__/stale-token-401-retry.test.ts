@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { ServiceUnavailableError } from "@clankermux/core";
-import { getProvider } from "@clankermux/providers";
+import { getProvider, usageCache } from "@clankermux/providers";
 import { makeAccount as canonicalAccount } from "@clankermux/test-support";
 import type { Account } from "@clankermux/types";
 import type { ProxyContext } from "../handlers";
@@ -446,6 +446,55 @@ describe("reactive stale-token 401 refresh + same-account retry", () => {
 		expect(recorder.messageAuthHeaders.length).toBe(1);
 		// The stored access token was NOT clobbered with the refresh token.
 		expect(account.access_token).toBe("qwen-access");
+	});
+
+	it("counts the 401'd send when the usage ceiling refuses the refreshed retry", async () => {
+		const account = makeOAuthAccount({ id: "oauth-ceiling-retry" });
+		const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+		usageCache.set(account.id, {
+			five_hour: { utilization: 70, resets_at: at(3_600_000) },
+			seven_day: { utilization: 10, resets_at: at(86_400_000) },
+		} as never);
+		try {
+			const recorder = installFetch(
+				() => {
+					// The owner's use reaches the ceiling while the token is refreshed.
+					account.usage_ceiling_5h_pct = 60;
+					return new Response(AUTH_ERROR_BODY, {
+						status: 401,
+						headers: { "content-type": "application/json" },
+					});
+				},
+				() =>
+					new Response(
+						JSON.stringify({
+							access_token: "fresh-token",
+							expires_in: 3600,
+							refresh_token: "refresh-new",
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					),
+			);
+
+			const ctx = makeContext([account]);
+			const response = await runProxy(ctx);
+
+			expect(recorder.oauthRefreshCount).toBe(1);
+			expect(recorder.messageAuthHeaders).toEqual(["Bearer stale-token"]);
+			expect(response?.status).toBe(429);
+			const calls = (
+				ctx.requestRecorder as unknown as {
+					recordSynthetic: ReturnType<typeof mock>;
+				}
+			).recordSynthetic.mock.calls as unknown[][];
+			expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
+			// The first send reached the upstream.
+			expect(
+				(calls[0][0] as { failoverAttempts: number }).failoverAttempts,
+			).toBe(1);
+		} finally {
+			usageCache.delete(account.id);
+		}
 	});
 });
 
