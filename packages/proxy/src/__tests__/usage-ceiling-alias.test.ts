@@ -566,4 +566,82 @@ describe("the alias terminal with usage ceilings and other stops", () => {
 		expect(labels(ctx)).toEqual(["alias_targets_unavailable"]);
 		expect(failoverAttempts(ctx)).toEqual([1]);
 	});
+	it("does not fall back past a sent attempt's non-retryable failure when the ceiling refuses its retry", async () => {
+		const account = makeAccount({
+			id: "alias-oauth-stale-fallback",
+			name: "Owner",
+			api_key: null,
+			refresh_token: "refresh-old",
+			access_token: "stale-token",
+			expires_at: Date.now() + 8 * HOUR,
+		});
+		const healthy = makeAccount({
+			id: "alias-healthy-second-stage",
+			name: "Healthy",
+			custom_endpoint: "https://upstream-1.test",
+		});
+		seeded.push(account.id);
+		usageCache.set(account.id, {
+			five_hour: { utilization: 70, resets_at: iso(Date.now() + 2 * HOUR) },
+			seven_day: { utilization: 10, resets_at: iso(Date.now() + 90 * HOUR) },
+		} as never);
+		const ctx = await setupPool(
+			[account, healthy],
+			[
+				{ model: FABLE, accountIds: [account.id] },
+				{ model: SONNET, accountIds: [healthy.id] },
+			],
+		);
+		Object.assign(ctx.dbOps, {
+			updateAccountTokens: mock(async () => true),
+			pauseAccountIfActive: mock(async () => false),
+		});
+		const sent: string[] = [];
+		globalThis.fetch = mockFetch(async (input) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes("/v1/oauth/token"))
+				return Response.json({
+					access_token: "fresh-token",
+					expires_in: 3600,
+					refresh_token: "refresh-new",
+				});
+			if (!(input instanceof Request))
+				return new Response("unavailable", { status: 503 });
+			if (url.includes("upstream-1.test")) {
+				sent.push("healthy");
+				return Response.json({
+					id: "msg-test",
+					type: "message",
+					role: "assistant",
+					model: SONNET,
+					content: [{ type: "text", text: "hello" }],
+					stop_reason: "end_turn",
+					usage: { input_tokens: 2, output_tokens: 1 },
+				});
+			}
+			if (!url.includes("anthropic.com"))
+				return new Response("unavailable", { status: 503 });
+			sent.push(input.headers.get("authorization") ?? "");
+			// The owner's use reaches the 5h ceiling with this send.
+			account.usage_ceiling_5h_pct = 60;
+			return Response.json(
+				{
+					type: "error",
+					error: { type: "authentication_error", message: "stale token" },
+				},
+				{ status: 401 },
+			);
+		});
+
+		const response = await run(ctx);
+		// The sent attempt failed authentication, which alias fallback does
+		// not advance past, so the healthy second stage is never tried.
+		expect(sent).toEqual(["Bearer stale-token"]);
+		expect(response.status).not.toBe(200);
+		expect(response.headers.get("x-clankermux-pool-status")).not.toBe(
+			"usage-ceiling",
+		);
+		expect(labels(ctx)).toEqual(["alias_targets_unavailable"]);
+		expect(failoverAttempts(ctx)).toEqual([1]);
+	});
 });

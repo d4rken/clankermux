@@ -9,6 +9,7 @@ import {
 import { isAnthropicBurstThrottleActive } from "./handlers/burst-cooldown";
 import { createClientAbortResponse } from "./handlers/client-abort-response";
 import {
+	attemptFailureOf,
 	type ProxyAttemptOutcome,
 	proxyWithAccount,
 } from "./handlers/proxy-operations";
@@ -102,8 +103,11 @@ export function aliasFallbackReason(
 		case "invalid_request":
 			return "request_untranslatable";
 		// The same account may serve another target whose family is not held.
-		case "usage_ceiling":
-			return "usage_ceiling";
+		// After a send the attempt stands for that send's failure.
+		case "usage_ceiling": {
+			const failure = attemptFailureOf(outcome);
+			return failure ? aliasFallbackReason(failure) : "usage_ceiling";
+		}
 		default:
 			return null;
 	}
