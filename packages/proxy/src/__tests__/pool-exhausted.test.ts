@@ -284,7 +284,7 @@ describe("pool exhausted — 503 response", () => {
 		expect(response.headers.get("Retry-After")).toBe("60");
 	});
 
-	it("filters accounts by provider in multi-provider setup", async () => {
+	it("lists every account the route authorizes, whatever its provider", async () => {
 		const codexAccount = makeAccount({
 			id: "acc-codex",
 			name: "codex-account",
@@ -302,7 +302,7 @@ describe("pool exhausted — 503 response", () => {
 			pause_reason: "manual",
 		});
 
-		// Both accounts in DB, but only codex accounts should appear in response
+		// The context's provider is codex; the route authorizes both.
 		const ctx = makeContext([codexAccount, zaiAccount]);
 		const response = await handleProxy(
 			makeRequest(),
@@ -316,9 +316,10 @@ describe("pool exhausted — 503 response", () => {
 		const error = body.error as Record<string, unknown>;
 		const accounts = error.accounts as Array<Record<string, unknown>>;
 
-		// Only codex account should appear
-		expect(accounts.length).toBe(1);
-		expect(accounts[0].name).toBe("codex-account");
+		expect(accounts.map((a) => a.name).sort()).toEqual([
+			"codex-account",
+			"zai-account",
+		]);
 	});
 
 	it("answers pool_exhausted to a key with no pin", async () => {

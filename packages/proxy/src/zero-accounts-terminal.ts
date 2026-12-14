@@ -909,10 +909,10 @@ export async function resolveZeroAccountsOutcome(
 	// Log to request history via worker
 	// Re-fetch from DB — selectedAccounts is empty here (strategy already
 	// filtered out unavailable accounts), so we need fresh data to populate
-	// per-account cooldown info in the 503 body.
-	const allAccounts = (await eligibleRouteAccounts(requestMeta, ctx)).filter(
-		(a) => a.provider === ctx.provider.name,
-	);
+	// per-account cooldown info in the 503 body. Every alternative the route
+	// authorizes, whatever its provider: any of them can be the one whose
+	// cooldown decided this terminal.
+	const allAccounts = await eligibleRouteAccounts(requestMeta, ctx);
 
 	const poolExhaustedResponse = createPoolExhaustedResponse(
 		allAccounts,

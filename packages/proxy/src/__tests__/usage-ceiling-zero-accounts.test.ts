@@ -416,6 +416,59 @@ describe("the usage-ceiling 429 among the zero-accounts terminals", () => {
 		expect(labels(ctx)).toEqual(["provider_overloaded"]);
 	});
 
+	it("names every provider's account in the pool terminal a cooling Codex account answers", async () => {
+		// Anthropic waits an hour for its ceiling; Codex's ceiling lifts in five
+		// minutes but its cooldown runs for thirty. The context's provider is
+		// Anthropic.
+		const anthropicReset = Date.now() + HOUR;
+		const codexCooledUntil = Date.now() + 30 * 60_000;
+		const anthropic = makeAccount({ name: "Owner", usage_ceiling_5h_pct: 60 });
+		const codex = makeAccount({
+			name: "Codex",
+			provider: "codex",
+			rate_limited_until: codexCooledUntil,
+			usage_ceiling_weekly_pct: 50,
+		});
+		seeded.add(anthropic.id).add(codex.id);
+		usageCache.set(anthropic.id, {
+			five_hour: { utilization: 70, resets_at: iso(anthropicReset) },
+			seven_day: { utilization: 10, resets_at: iso(Date.now() + 90 * HOUR) },
+		} as never);
+		usageCache.set(codex.id, {
+			seven_day: {
+				utilization: 60,
+				resets_at: iso(Date.now() + 5 * 60_000),
+			},
+		} as never);
+		const ctx = makeContext([anthropic, codex]);
+
+		const response = await callHandleProxy(sizedRequest(1_000), ctx);
+
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(503);
+		expect(isUsageCeilingResponse(response)).toBe(false);
+		const body = (await response.json()) as {
+			error: {
+				next_available_at: string | null;
+				accounts: Array<{
+					name: string;
+					reason: string;
+					available_at: string | null;
+				}>;
+			};
+		};
+		expect(
+			Object.fromEntries(
+				body.error.accounts.map((a) => [a.name, [a.reason, a.available_at]]),
+			),
+		).toEqual({
+			Owner: ["usage_ceiling", iso(anthropicReset)],
+			Codex: ["rate_limited", iso(codexCooledUntil)],
+		});
+		expect(body.error.next_available_at).toBe(iso(codexCooledUntil));
+		expect(labels(ctx)).toEqual(["pool_exhausted"]);
+	});
+
 	it("ignores a cooling account outside the key's pin", async () => {
 		const held = makeAccount({ name: "Owner", usage_ceiling_5h_pct: 60 });
 		const outside = makeAccount({
