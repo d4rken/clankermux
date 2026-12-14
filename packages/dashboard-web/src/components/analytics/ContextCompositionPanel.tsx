@@ -80,7 +80,7 @@ function projectLabel(project: string | null): string {
 }
 
 // Stable identity for series keys. Prefixed domains so no real project name
-// (arbitrary via the x-project header) can collide with the NULL bucket.
+// (arbitrary via the project header) can collide with the NULL bucket.
 function projectKey(project: string | null): string {
 	return project === null ? "null:bucket" : `project:${project}`;
 }

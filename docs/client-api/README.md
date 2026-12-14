@@ -104,6 +104,22 @@ A tag is not a project, not a routing hint, and appears nowhere in the
 dashboard. The search validates the query parameter with the same rule the
 ingest header uses, so a tag that can be stored can always be searched for.
 
+## Project names
+
+Send `x-clankermux-project` on a Messages request (`POST /v1/messages`,
+`/v1/messages/count_tokens`), or on a Responses or Chat Completions request
+that the proxy serves through its Messages pipeline, to name the request's
+project yourself instead of leaving the proxy to infer it from the prompt.
+
+- 1 to 64 printable US-ASCII characters (0x20 to 0x7E), not starting with `.`.
+  Spaces, slashes, dots and mixed case are kept: `acme/Web App-6JQQAW` is
+  stored as sent.
+- Stored verbatim or not at all. A value that fails the test is ignored and the
+  project is inferred as if the header were absent.
+- Never forwarded to a provider, like every `x-clankermux-` header. An
+  unprefixed `x-project` header is not read and is removed from the outbound
+  request.
+
 ## Reading one request
 
 `GET /client/v1/requests/{id}` answers with the `request` resource:

@@ -19,7 +19,8 @@ import type { SessionProjectCache } from "./session-project-cache";
 /**
  * Tiered project-name extraction for routing affinity:
  *
- *   1. `x-project` header (explicit client opt-in, highest priority)
+ *   1. The `x-clankermux-project` header (explicit client opt-in, highest
+ *      priority), taken verbatim or not at all (see validateProjectHeader).
  *   2. An operator-configured path override (see `ProjectRules`) matching the
  *      working directory the request claims. Never second-guessed: the
  *      configured name is used verbatim, dot-leading rejection included.
@@ -85,9 +86,8 @@ const CWD_SCAN_MAX_CHARS = 4096;
  *     trimming first is what keeps a pretty-printed `<cwd>\n/home/u/repo\n</cwd>`
  *     working.
  *  b. Reject — never truncate — a candidate over `PROJECT_NAME_MAX_LEN`
- *     (enforced in `normalizeProjectCandidate`, which also covers the
- *     `x-project` header). Truncation is the mechanism that manufactured
- *     plausible names out of prompt tails.
+ *     (enforced in `normalizeProjectCandidate`). Truncation is the mechanism
+ *     that manufactured plausible names out of prompt tails.
  *  c. Reject whitespace in an UNQUOTED capture, allow it when the capture was
  *     quoted. An unquoted path containing spaces is indistinguishable from a
  *     path followed by same-line prose, so no heuristic can separate them;
@@ -458,6 +458,29 @@ export function extractProjectFromBody(
 	return { ...NO_BODY_PROJECT, unmatchedPath: candidates[0].path };
 }
 
+/**
+ * The client's own name for the project, e.g. `acme/Web App-6JQQAW`.
+ * Inside the `x-clankermux-` prefix, so the outbound sweep keeps it away from
+ * every provider.
+ */
+export const PROJECT_HEADER = "x-clankermux-project";
+
+const PRINTABLE_ASCII_RE = /^[\x20-\x7E]+$/;
+
+/**
+ * Accept the header value unchanged, or refuse it. A client chose this name, so
+ * none of the prompt-capture cleanup applies: it would cut
+ * `acme/eggshell-ABC123` down to `acme/egg`. 1 to
+ * `PROJECT_NAME_MAX_LEN` printable ASCII characters, not dot-leading.
+ */
+export function validateProjectHeader(
+	raw: string | null | undefined,
+): string | null {
+	if (!raw || raw.length > PROJECT_NAME_MAX_LEN) return null;
+	if (!PRINTABLE_ASCII_RE.test(raw) || raw.startsWith(".")) return null;
+	return raw;
+}
+
 // Paths eligible for project attribution (anchored tiers AND session
 // inheritance).
 //
@@ -493,7 +516,7 @@ export function extractProjectFromRequest(
 	}
 
 	// Tier 1: explicit header.
-	const headerProject = normalizeProjectCandidate(headers.get("x-project"));
+	const headerProject = validateProjectHeader(headers.get(PROJECT_HEADER));
 	if (headerProject) return { project: headerProject, source: "header" };
 
 	return extractProjectFromBody(body, rules);

@@ -10,7 +10,7 @@ import type { ProjectAttributionSource } from "@clankermux/types";
  */
 
 const SOURCE_LABELS: Record<ProjectAttributionSource, string> = {
-	header: "x-project header",
+	header: "project header",
 	path_override: "configured path override",
 	repo_root: "repository root",
 	wd_primary: "primary working directory",

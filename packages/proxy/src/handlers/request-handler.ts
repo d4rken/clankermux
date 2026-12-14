@@ -54,13 +54,15 @@ async function tryUnwrapSyntheticResponse(
 }
 
 /**
- * Matches every internal control header this proxy uses, current and future.
+ * The internal `x-clankermux-*` namespace, current and future, and the exact
+ * legacy name `x-project`, so a client's project labels stay off the upstream
+ * request (counterpart: the sweep tests in request-handler.test.ts).
  */
-const INTERNAL_HEADER_PREFIX_PATTERN = /^x-clankermux-/i;
+const STRIPPED_HEADER_PATTERN = /^(?:x-clankermux-|x-project$)/i;
 
 /**
- * Deletes every internal control header from the FINAL outbound headers, as the
- * last mutation before `fetch`.
+ * Deletes every header matching STRIPPED_HEADER_PATTERN from the FINAL outbound
+ * headers, as the last mutation before `fetch`.
  *
  * This generalizes the existing per-header policy in `proxy-operations.ts`
  * ("DELETE the internal header so it never reaches the upstream Codex backend"):
@@ -74,7 +76,7 @@ const INTERNAL_HEADER_PREFIX_PATTERN = /^x-clankermux-/i;
  */
 function stripInternalControlHeaders(headers: Headers): void {
 	for (const key of [...headers.keys()]) {
-		if (INTERNAL_HEADER_PREFIX_PATTERN.test(key)) {
+		if (STRIPPED_HEADER_PATTERN.test(key)) {
 			headers.delete(key);
 		}
 	}
