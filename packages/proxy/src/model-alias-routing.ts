@@ -10,6 +10,7 @@ import { isAnthropicBurstThrottleActive } from "./handlers/burst-cooldown";
 import { createClientAbortResponse } from "./handlers/client-abort-response";
 import {
 	attemptFailureOf,
+	attemptSentNothing,
 	type ProxyAttemptOutcome,
 	proxyWithAccount,
 } from "./handlers/proxy-operations";
@@ -172,6 +173,10 @@ export async function handleAliasProxy(
 		| undefined;
 	let servableReached = false;
 	let attempts = 0;
+	// Those attempts that sent something: the request's `failoverAttempts`.
+	// Every refusal before the send leaves it; only a ceiling refusal also
+	// leaves `attempts`.
+	let dispatchedAttempts = 0;
 	// What a usage ceiling held back in any stage, one alternative per account
 	// and family (the same account may serve another stage's family), and
 	// whether anything else stopped an alternative in its stage's own scope:
@@ -325,7 +330,9 @@ export async function handleAliasProxy(
 			// counts nor suppresses an OAuth sibling.
 			const oauthAttemptedBefore = oauthAttempted;
 			const result = await attemptThroughProbeGate(account, async () => {
+				const precedingAttempts = dispatchedAttempts;
 				attempts++;
+				dispatchedAttempts++;
 				if (isOAuthAnthropicAccount(account)) oauthAttempted = true;
 				return proxyWithAccount(
 					req,
@@ -334,7 +341,7 @@ export async function handleAliasProxy(
 					meta,
 					finalBodyBuffer,
 					finalCreateBodyStream,
-					attempts - 1,
+					precedingAttempts,
 					ctx,
 					getAttemptTarget(meta, account).upstreamModel,
 					apiKeyId,
@@ -347,6 +354,7 @@ export async function handleAliasProxy(
 						forwardTransientServerError: isLastAliasAttempt,
 						onOutcome: (o) => {
 							outcome = o;
+							if (attemptSentNothing(o)) dispatchedAttempts--;
 							// Refused before anything was sent: a local skip, not
 							// one of the alias's dispatched attempts. After a send
 							// it stands for that send's failure.
@@ -429,7 +437,7 @@ export async function handleAliasProxy(
 		);
 		if (!ctx.requestRecorder.hasRecord(meta.id))
 			await record(ceilingResponse, USAGE_CEILING_LABEL, {
-				failoverAttempts: attempts,
+				failoverAttempts: dispatchedAttempts,
 			});
 		return ceilingResponse;
 	}
@@ -441,7 +449,10 @@ export async function handleAliasProxy(
 		await recordSdkBridgeRefusalAnswer(
 			bridgeRefusal,
 			ctx.requestRecorder.hasRecord(meta.id),
-			(label) => record(refusalResponse, label, { failoverAttempts: attempts }),
+			(label) =>
+				record(refusalResponse, label, {
+					failoverAttempts: dispatchedAttempts,
+				}),
 		);
 		return refusalResponse;
 	}
@@ -468,7 +479,7 @@ export async function handleAliasProxy(
 				(terminalStatus === 400
 					? "alias_incompatible_request"
 					: "alias_targets_unavailable"),
-			{ failoverAttempts: attempts },
+			{ failoverAttempts: dispatchedAttempts },
 		);
 	return response;
 }

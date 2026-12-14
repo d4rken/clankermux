@@ -21,7 +21,12 @@ import {
 	markAnthropicBurstThrottle,
 } from "../handlers/burst-cooldown";
 import { clearAliasAffinity } from "../model-alias-routing";
-import { clearProviderOverloadCooldown } from "../provider-overload-cooldown";
+import {
+	applyProviderOverloadCooldown,
+	clearProviderOverloadCooldown,
+	inspectProviderOverload,
+	tryAcquireProviderOverloadProbe,
+} from "../provider-overload-cooldown";
 import { handleProxy } from "../proxy";
 import {
 	hashCreditToken,
@@ -472,6 +477,47 @@ it("suppresses OAuth sibling diversion after a burst reprobe fails", async () =>
 	);
 	expect((await run(ctx)).status).toBe(200);
 	expect(seen.map((s) => s.model)).toEqual(["primary-model", "backup-model"]);
+});
+
+it("does not count a target refused at overload probe admission as a failover", async () => {
+	const { ctx, accounts, modelAliases } = await setup(undefined, [
+		"claude-haiku-4-5",
+		"claude-sonnet-4-5",
+	]);
+	const alias = await modelAliases.get("alias:good");
+	if (!alias) throw new Error("missing alias");
+	await modelAliases.save({
+		...alias,
+		targets: [
+			{ model: "claude-haiku-4-5", accountIds: [accounts[0].id] },
+			{ model: "claude-sonnet-4-5", accountIds: [accounts[2].id] },
+		],
+	});
+	// A half-open Haiku bucket whose probe another holder keeps.
+	applyProviderOverloadCooldown(
+		"anthropic",
+		Date.now() + 5,
+		"claude-haiku-4-5",
+	);
+	await Bun.sleep(15);
+	expect(inspectProviderOverload("anthropic", "claude-haiku-4-5").state).toBe(
+		"half-open",
+	);
+	const probe = tryAcquireProviderOverloadProbe(
+		"anthropic",
+		"claude-haiku-4-5",
+	);
+	expect(probe.admitted).toBe(true);
+	const seen = upstream((model) => success(model));
+
+	expect((await run(ctx)).status).toBe(200);
+	expect(seen.map((s) => s.model)).toEqual(["claude-sonnet-4-5"]);
+	const begin = ctx.recorder.begin.mock.calls as unknown[][];
+	expect(begin).toHaveLength(1);
+	expect(begin[0][0]).toMatchObject({
+		accountId: accounts[2].id,
+		failoverAttempts: 0,
+	});
 });
 
 it("preserves the upstream error when remaining alias targets share the burst throttle", async () => {
