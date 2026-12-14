@@ -390,3 +390,60 @@ describe("computeWindowForecast — pool aggregation across mixed accounts", () 
 		expect(pctAt(pool, NOW + HOUR)).toBeCloseTo(80, 6);
 	});
 });
+
+describe("computeWindowForecast — usage ceiling", () => {
+	it("climbs to the ceiling and holds there, flagged at risk", () => {
+		// 20 %/h from 20%: 100 is beyond the reset, a 50% ceiling 1.5h out.
+		const uncapped = accountSeries(
+			computeWindowForecast(
+				[makeAccount({ usageData: anthropicUsage(20, RESET_5H) })],
+				"five_hour",
+				NOW,
+				CADENCE,
+				HORIZON,
+			),
+			"a1",
+		);
+		expect(uncapped.isSafe).toBe(true);
+
+		const capped = accountSeries(
+			computeWindowForecast(
+				[
+					makeAccount({
+						usageData: anthropicUsage(20, RESET_5H),
+						usageCeilings: { fiveHourPct: 50, weeklyPct: null },
+					}),
+				],
+				"five_hour",
+				NOW,
+				CADENCE,
+				HORIZON,
+			),
+			"a1",
+		);
+		expect(capped.isSafe).toBe(false);
+		expect(capped.exhaustsAtMs).toBeCloseTo(NOW + 1.5 * HOUR, -3);
+		expect(pctAt(capped, NOW + HOUR)).toBeCloseTo(40, 5);
+		expect(pctAt(capped, NOW + 3 * HOUR)).toBe(50);
+	});
+
+	it("holds an account already at its ceiling flat", () => {
+		const series = accountSeries(
+			computeWindowForecast(
+				[
+					makeAccount({
+						usageData: anthropicUsage(55, RESET_5H),
+						usageCeilings: { fiveHourPct: 50, weeklyPct: null },
+					}),
+				],
+				"five_hour",
+				NOW,
+				CADENCE,
+				HORIZON,
+			),
+			"a1",
+		);
+		expect(series.isSafe).toBe(false);
+		expect(pctAt(series, NOW + HOUR)).toBe(55);
+	});
+});

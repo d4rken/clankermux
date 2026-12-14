@@ -66,6 +66,22 @@ function forecastWindowKind(window: ForecastWindow): ForecastWindowKind {
 }
 
 /**
+ * Where the account's line tops out: its usage ceiling on this window (the
+ * weekly one covers family windows too), else 100. A ceilinged account serves
+ * nothing past it, so its line climbs to the ceiling and holds there.
+ */
+function forecastCapPct(
+	account: AccountResponse,
+	window: ForecastWindow,
+): number {
+	const ceiling =
+		window === "five_hour"
+			? account.usageCeilings?.fiveHourPct
+			: account.usageCeilings?.weeklyPct;
+	return ceiling != null && ceiling > 0 && ceiling < 100 ? ceiling : 100;
+}
+
+/**
  * The utilization and reset to project, for whichever window was asked for.
  *
  * A family window reads the account's scoped weekly limits and takes the
@@ -124,8 +140,9 @@ interface LiveWindowState {
 	startMs: number; // window start (= now - elapsed); `now` for held states
 	resetMs: number; // window reset, strictly in the future
 	slopePerMs: number; // utilization-% gained per ms at the current rate (0 when held)
-	isSafe: boolean; // false => projected to hit / already at 100% before reset
-	exhaustsAtMs: number | null; // projected time to reach 100% (at-risk only)
+	capPct: number; // where the line tops out: 100, or the account's usage ceiling
+	isSafe: boolean; // false => projected to hit / already at capPct before reset
+	exhaustsAtMs: number | null; // projected time to reach capPct (at-risk only)
 	held: boolean; // true => flat (not burning): paused, in cooldown, or exhausted
 }
 
@@ -166,12 +183,14 @@ function deriveLiveState(
 	// fabricating a slope for it would be worse than a one-tick gap.
 	if (pct <= 0) return null;
 	if (resetMs <= now) return null;
+	const capPct = forecastCapPct(account, window);
 
 	// Unavailable accounts aren't burning, but must stay in the pool: hold them
-	// flat at their current utilization until the window resets.
+	// flat at their current utilization until the window resets. An account at
+	// its usage ceiling is held there.
 	const inCooldown =
 		account.rateLimitedUntil != null && account.rateLimitedUntil > now;
-	if (account.paused === true || inCooldown || pct >= 100) {
+	if (account.paused === true || inCooldown || pct >= capPct) {
 		return {
 			accountId: account.id,
 			windowKind,
@@ -179,7 +198,8 @@ function deriveLiveState(
 			startMs: now,
 			resetMs,
 			slopePerMs: 0,
-			isSafe: pct < 100, // already-maxed => not safe; paused-below-100 => safe
+			capPct,
+			isSafe: pct < capPct, // already-maxed => not safe; paused-below-cap => safe
 			exhaustsAtMs: null,
 			held: true,
 		};
@@ -233,6 +253,7 @@ function deriveLiveState(
 			lifetimeConfidence: weeklyLifetimeConfidence(windowKind),
 			observedAtMs: usageWindowObservedAtMs(account, windowKind),
 			anchor: windowBurnAnchor(account.burnAnchors, windowKind),
+			targetPct: capPct,
 		},
 		now,
 	);
@@ -256,7 +277,8 @@ function deriveLiveState(
 		// The line still bridges at (now, pct); only where it reaches 100 is
 		// pinned to the shared ETA.
 		const eta =
-			estimate.exhaustsAtMs ?? now + ((100 - pct) / slopePerHour) * 3_600_000;
+			estimate.exhaustsAtMs ??
+			now + ((capPct - pct) / slopePerHour) * 3_600_000;
 		if (eta >= resetMs) {
 			// Safe: draw with the estimator's own slope; the line ends at reset.
 			slopePerMs = slopePerHour / 3_600_000;
@@ -270,7 +292,7 @@ function deriveLiveState(
 			startMs = now;
 			exhaustsAtMs = now;
 		} else {
-			slopePerMs = (100 - pct) / (eta - now);
+			slopePerMs = (capPct - pct) / (eta - now);
 			startMs = now - pct / slopePerMs;
 			exhaustsAtMs = eta;
 		}
@@ -284,6 +306,7 @@ function deriveLiveState(
 		startMs,
 		resetMs,
 		slopePerMs,
+		capPct,
 		isSafe,
 		exhaustsAtMs,
 		held: false,
@@ -299,14 +322,20 @@ function projectAt(state: LiveWindowState, ts: number): number {
 	// the window rolls).
 	if (ts <= state.resetMs) {
 		if (state.held || state.slopePerMs === 0) return clampPct(state.pct);
-		return clampPct(state.slopePerMs * (ts - state.startMs));
+		return Math.min(
+			state.capPct,
+			clampPct(state.slopePerMs * (ts - state.startMs)),
+		);
 	}
 	// Past the reset the window has rolled: everything restarts from 0. A held
 	// account stays at 0 (paused/cooling down accounts are not burning, and
 	// their pre-reset value was spent quota that no longer exists); a burning
 	// account resumes the SAME rate from the reset instant.
 	if (state.held || state.slopePerMs === 0) return 0;
-	return clampPct(state.slopePerMs * (ts - state.resetMs));
+	return Math.min(
+		state.capPct,
+		clampPct(state.slopePerMs * (ts - state.resetMs)),
+	);
 }
 
 /**

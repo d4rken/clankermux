@@ -325,3 +325,49 @@ describe("formatPredictionMessage wording", () => {
 		);
 	});
 });
+
+describe("formatPredictionMessage — usage ceiling", () => {
+	const now = 1_700_000_000_000;
+
+	it("says the window reaches its ceiling, not that it runs out", () => {
+		const result = formatPredictionMessage(
+			pred({ etaExhaustMs: now + HOUR, targetPct: 40 }),
+			now + 3 * HOUR,
+			now,
+			FIVE_HOUR,
+		);
+		expect(result?.message).toBe("Reaches ceiling 2h 0m before reset");
+	});
+
+	it("reassures in ceiling terms when the reset comes first", () => {
+		const result = formatPredictionMessage(
+			pred({ etaExhaustMs: now + 4 * HOUR, targetPct: 40 }),
+			now + 3 * HOUR,
+			now,
+			FIVE_HOUR,
+		);
+		expect(result).toEqual({
+			message: "On track to reset before reaching the ceiling",
+			tone: "safe",
+		});
+	});
+
+	it("states a reached ceiling, and keeps 100% as the provider's exhaustion", () => {
+		expect(
+			formatPredictionMessage(
+				pred({ state: "exhausted", predictedAtReset: 45, targetPct: 40 }),
+				now + HOUR,
+				now,
+				FIVE_HOUR,
+			)?.message,
+		).toBe("At ceiling");
+		expect(
+			formatPredictionMessage(
+				pred({ state: "exhausted", predictedAtReset: 100, targetPct: 40 }),
+				now + HOUR,
+				now,
+				FIVE_HOUR,
+			)?.message,
+		).toBe("Quota exhausted");
+	});
+});

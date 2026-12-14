@@ -501,3 +501,14 @@
 		}
 	}
 }
+
+/* The share of a usage bar above an account's usage ceiling: diagonal stripes
+   of the foreground over the track, so the band reads in both themes and over
+   a fill that has reached it. */
+@utility usage-ceiling-hatch {
+	background-image: repeating-linear-gradient(
+		135deg,
+		color-mix(in oklab, var(--foreground) 40%, transparent) 0 1.5px,
+		transparent 1.5px 4px
+	);
+}
