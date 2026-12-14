@@ -430,7 +430,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 				now,
 				account.provider,
 				nonRenewingSubscriptionEnd(account, now),
-				account.usage_ceiling_weekly_pct ?? null,
+				usageCeilingsOf(account),
 			);
 			if (throttleUntil && throttleUntil > now) {
 				throttled.push(account);

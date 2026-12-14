@@ -10,6 +10,7 @@ import {
 	type Account,
 	type AnthropicUsageData,
 	PROVIDER_NAMES,
+	type UsageCeilings,
 } from "@clankermux/types";
 
 const RETRY_AFTER_SECONDS = 60;
@@ -230,8 +231,9 @@ function isWindowThrottlingEnabled(
  *
  * `budgetEndMs` is when the account's quota is lost before its windows reset
  * (`nonRenewingSubscriptionEnd`); weekly-paced windows pace to it instead of
- * their reset. `weeklyCeilingPct` is the account's weekly usage ceiling, which
- * weekly-paced windows pace to instead of 100%.
+ * their reset. `ceilings` are the account's usage ceilings: weekly-paced
+ * windows pace to the weekly one and every other window to the 5h one, instead
+ * of 100%.
  */
 export function getUsageThrottleStatus(
 	data: AnyUsageData | null,
@@ -239,7 +241,7 @@ export function getUsageThrottleStatus(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
-	weeklyCeilingPct: number | null = null,
+	ceilings: UsageCeilings | null = null,
 ): UsageThrottleStatus {
 	const windows = collectWindows(data, now, provider);
 	let throttleUntil: number | null = null;
@@ -254,7 +256,9 @@ export function getUsageThrottleStatus(
 			now,
 			window.durationMs,
 			budgetEndMs,
-			isWeeklyPacedWindow(window.window) ? weeklyCeilingPct : null,
+			isWeeklyPacedWindow(window.window)
+				? (ceilings?.weeklyPct ?? null)
+				: (ceilings?.fiveHourPct ?? null),
 		);
 		if (resumeAt === null) continue;
 		throttledWindows.push(window.window);
@@ -272,7 +276,7 @@ export function getUsageThrottleUntil(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
-	weeklyCeilingPct: number | null = null,
+	ceilings: UsageCeilings | null = null,
 ): number | null {
 	return getUsageThrottleStatus(
 		data,
@@ -280,7 +284,7 @@ export function getUsageThrottleUntil(
 		now,
 		provider,
 		budgetEndMs,
-		weeklyCeilingPct,
+		ceilings,
 	).throttleUntil;
 }
 

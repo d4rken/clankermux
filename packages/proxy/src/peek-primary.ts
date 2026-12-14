@@ -7,10 +7,11 @@ import {
 	USAGE_CACHE_TTL_MS,
 	usageCache,
 } from "@clankermux/providers";
-import type {
-	Account,
-	CapacitySignal,
-	LoadBalancingStrategy,
+import {
+	type Account,
+	type CapacitySignal,
+	type LoadBalancingStrategy,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { FAMILY_WEEKLY_MAX_USAGE_AGE_MS } from "./handlers/family-weekly-gate";
 import {
@@ -164,7 +165,7 @@ function activeGateExclusions(
 			now,
 			account.provider,
 			nonRenewingSubscriptionEnd(account, now),
-			account.usage_ceiling_weekly_pct ?? null,
+			usageCeilingsOf(account),
 		);
 		if (tu && tu > now) {
 			gates.push({

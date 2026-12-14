@@ -1315,7 +1315,7 @@ export async function listAccountResponses(
 						// unknown provider takes no provider-specific branch.
 						account.provider ?? "",
 						subscriptionBudgetEndMs,
-						account.usage_ceiling_weekly_pct,
+						usageCeilingsOf(account),
 					);
 					usageThrottledUntil = usageThrottleStatus.throttleUntil;
 					usageThrottledWindows = usageThrottleStatus.throttledWindows;
