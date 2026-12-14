@@ -226,7 +226,7 @@ export interface RecoveryHoldsDeps {
 	 */
 	attemptThroughProbeGate: (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 		options?: { reprobe?: boolean },
 	) => Promise<{ response: Response | null; suppressed: boolean }>;
 	/**
@@ -559,51 +559,54 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			}
 			// Same single-flight probe gate as every other upstream attempt: a hold
 			// wake must not stampede a freshly-recovered account either.
-			const gated = await attemptThroughProbeGate(candidate, () => {
-				logFinalOrderOnce(candidate.id);
-				return proxyWithAccount(
-					req,
-					url,
-					candidate,
-					requestMeta,
-					finalBodyBuffer,
-					finalCreateBodyStream,
-					i,
-					ctx,
-					resolvedModelForAccount(candidate),
-					apiKeyId,
-					apiKeyName,
-					requestBodyContext,
-					false,
-					{
-						...(options?.signal ? { signal: options.signal } : {}),
-						// A transient 5xx is reported to this sweep as an ordinary
-						// failure, NEVER forwarded — the sweep cannot declare the
-						// request exhausted from its own array index. Being last in
-						// THIS round is not being last for the request: an earlier
-						// candidate may have been skipped behind an in-flight probe
-						// whose verdict the hold is still waiting for, and the
-						// context-window hold has Codex relaxation candidates behind
-						// it. Forwarding here would end the hold and skip both.
-						forwardTransientServerError: () => false,
-						// Log-level only: inside a hold an admission refusal is the
-						// expected steady state, and the hold logs its own exit summary.
-						fromHold: true,
-						onOutcome: (o) => {
-							noteAttemptOutcome(o, candidate);
-							if (o.kind === "overload_suppressed") {
-								round.sawOverloadSuppression = true;
-							} else if (o.kind === "overload_529") {
-								round.sawRetrip = true;
-							} else if (isOrdinaryAttemptFailure(o)) {
-								// Attributed to the candidate, so a later poll can skip
-								// exactly this account rather than the whole round.
-								round.ordinaryFailedAccountIds.add(candidate.id);
-							}
+			const gated = await attemptThroughProbeGate(
+				candidate,
+				(precedingAttempts) => {
+					logFinalOrderOnce(candidate.id);
+					return proxyWithAccount(
+						req,
+						url,
+						candidate,
+						requestMeta,
+						finalBodyBuffer,
+						finalCreateBodyStream,
+						precedingAttempts,
+						ctx,
+						resolvedModelForAccount(candidate),
+						apiKeyId,
+						apiKeyName,
+						requestBodyContext,
+						false,
+						{
+							...(options?.signal ? { signal: options.signal } : {}),
+							// A transient 5xx is reported to this sweep as an ordinary
+							// failure, NEVER forwarded — the sweep cannot declare the
+							// request exhausted from its own array index. Being last in
+							// THIS round is not being last for the request: an earlier
+							// candidate may have been skipped behind an in-flight probe
+							// whose verdict the hold is still waiting for, and the
+							// context-window hold has Codex relaxation candidates behind
+							// it. Forwarding here would end the hold and skip both.
+							forwardTransientServerError: () => false,
+							// Log-level only: inside a hold an admission refusal is the
+							// expected steady state, and the hold logs its own exit summary.
+							fromHold: true,
+							onOutcome: (o) => {
+								noteAttemptOutcome(o, candidate);
+								if (o.kind === "overload_suppressed") {
+									round.sawOverloadSuppression = true;
+								} else if (o.kind === "overload_529") {
+									round.sawRetrip = true;
+								} else if (isOrdinaryAttemptFailure(o)) {
+									// Attributed to the candidate, so a later poll can skip
+									// exactly this account rather than the whole round.
+									round.ordinaryFailedAccountIds.add(candidate.id);
+								}
+							},
 						},
-					},
-				);
-			});
+					);
+				},
+			);
 			// Suppressed: another request is probing this candidate and NOTHING was
 			// attempted. Record the ACCOUNT — it is neither a failure nor a served
 			// round; the hold loops wait for this candidate's in-flight verdict and
@@ -1208,7 +1211,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		const captured: { outcome: ProxyAttemptOutcome | null } = { outcome: null };
 		const gated = await attemptThroughProbeGate(
 			probeAccount,
-			() => {
+			(precedingAttempts) => {
 				logFinalOrderOnce(probeAccount.id);
 				return proxyWithAccount(
 					req,
@@ -1217,7 +1220,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 					requestMeta,
 					finalBodyBuffer,
 					finalCreateBodyStream,
-					0,
+					precedingAttempts,
 					ctx,
 					null,
 					apiKeyId,

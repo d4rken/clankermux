@@ -229,7 +229,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 			new Response("{}", { status: 529 }),
 		logFinalOrderOnce: () => {},
 		attemptThroughProbeGate: async (_account, attempt) => ({
-			response: await attempt(),
+			response: await attempt(0),
 			suppressed: false,
 		}),
 		noteAttemptOutcome: () => {},

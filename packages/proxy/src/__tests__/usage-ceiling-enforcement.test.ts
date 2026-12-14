@@ -318,6 +318,11 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 
 		expect((await send(ctx)).status).toBe(200);
 		expect(sends).toEqual(["key-second"]);
+		// The refused first candidate sent nothing, so the served send is the
+		// request's first dispatched attempt.
+		const begun = ctx.recorder.begin.mock.calls as unknown[][];
+		expect(begun).toHaveLength(1);
+		expect(begun[0][0]).toMatchObject({ failoverAttempts: 0 });
 	});
 
 	it("answers the ceiling 429 when every candidate is capped at the send", async () => {

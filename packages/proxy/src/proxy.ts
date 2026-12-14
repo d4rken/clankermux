@@ -738,18 +738,21 @@ async function handleIngestedProxy(
 			}
 		}
 	};
+	// `attempt` receives how many of this request's attempts were dispatched
+	// before it: its `failoverAttempts`, whichever loop or hold it runs in.
 	const countedAttemptThroughProbeGate = async (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 		options?: { reprobe?: boolean },
 	): Promise<{ response: Response | null; suppressed: boolean }> => {
 		const result = await attemptThroughProbeGate(
 			requestMeta,
 			account,
 			() => {
+				const precedingAttempts = upstreamAttempts;
 				upstreamAttempts++;
 				admittedAttempts++;
-				return attempt();
+				return attempt(precedingAttempts);
 			},
 			options,
 		);
@@ -1249,62 +1252,65 @@ async function handleIngestedProxy(
 			// freshly-recovered account admits exactly ONE probe. Concurrent requests
 			// that would re-select it are suppressed and skip to the next candidate
 			// instead of stampeding it.
-			const gated = await countedAttemptThroughProbeGate(list[i], () => {
-				logFinalOrderOnce(list[i].id);
-				return proxyWithAccount(
-					req,
-					url,
-					list[i],
-					requestMeta,
-					finalBodyBuffer,
-					finalCreateBodyStream,
-					i,
-					ctx,
-					modelOverride,
-					apiKeyId,
-					apiKeyName,
-					requestBodyContext,
-					// Evaluated when the 529 ARRIVES, not now: a later candidate can
-					// become attemptable while this attempt is in flight (a sibling's
-					// recovery-probe lease is released, an overload bucket closes), and
-					// a pre-fetch snapshot would forward the 529 to the client instead
-					// of failing over to it.
-					() =>
-						i === list.length - 1 ||
-						gates.shouldForwardProviderOverloadIfNoCrossProviderFallback(
-							list,
-							i,
-						) ||
-						gates.everyRemainingCandidateUnattemptable(list, i),
-					{
-						signal: req.signal,
-						isLastAccountAttempt: () =>
+			const gated = await countedAttemptThroughProbeGate(
+				list[i],
+				(precedingAttempts) => {
+					logFinalOrderOnce(list[i].id);
+					return proxyWithAccount(
+						req,
+						url,
+						list[i],
+						requestMeta,
+						finalBodyBuffer,
+						finalCreateBodyStream,
+						precedingAttempts,
+						ctx,
+						modelOverride,
+						apiKeyId,
+						apiKeyName,
+						requestBodyContext,
+						// Evaluated when the 529 ARRIVES, not now: a later candidate can
+						// become attemptable while this attempt is in flight (a sibling's
+						// recovery-probe lease is released, an overload bucket closes), and
+						// a pre-fetch snapshot would forward the 529 to the client instead
+						// of failing over to it.
+						() =>
 							i === list.length - 1 ||
+							gates.shouldForwardProviderOverloadIfNoCrossProviderFallback(
+								list,
+								i,
+							) ||
 							gates.everyRemainingCandidateUnattemptable(list, i),
-						// Same expression, separate option on purpose: see
-						// ProxyAttemptOptions.forwardTransientServerError.
-						forwardTransientServerError: () =>
-							i === list.length - 1 ||
-							gates.everyRemainingCandidateUnattemptable(list, i),
-						codexHoldBudget,
-						onOutcome: (o) => {
-							noteAttemptOutcome(o, list[i]);
-							holds.noteOverloadSuppression(list[i], o);
-							// An ORDINARY failure — no overload verdict to wait on.
-							// Recorded so a hold entered later in THIS request does not
-							// re-attempt, and get served by, the account that just
-							// failed, leaving the gated one it was waiting for untried.
-							//
-							// Uses the hold's OWN predicate rather than restating it: a
-							// 529 must not count here, or the hold would refuse to retry
-							// the account whose recovery it is waiting for.
-							if (isAccountWideFailure(o)) {
-								holds.noteOrdinaryFailure(list[i].id);
-							}
+						{
+							signal: req.signal,
+							isLastAccountAttempt: () =>
+								i === list.length - 1 ||
+								gates.everyRemainingCandidateUnattemptable(list, i),
+							// Same expression, separate option on purpose: see
+							// ProxyAttemptOptions.forwardTransientServerError.
+							forwardTransientServerError: () =>
+								i === list.length - 1 ||
+								gates.everyRemainingCandidateUnattemptable(list, i),
+							codexHoldBudget,
+							onOutcome: (o) => {
+								noteAttemptOutcome(o, list[i]);
+								holds.noteOverloadSuppression(list[i], o);
+								// An ORDINARY failure — no overload verdict to wait on.
+								// Recorded so a hold entered later in THIS request does not
+								// re-attempt, and get served by, the account that just
+								// failed, leaving the gated one it was waiting for untried.
+								//
+								// Uses the hold's OWN predicate rather than restating it: a
+								// 529 must not count here, or the hold would refuse to retry
+								// the account whose recovery it is waiting for.
+								if (isAccountWideFailure(o)) {
+									holds.noteOrdinaryFailure(list[i].id);
+								}
+							},
 						},
-					},
-				);
-			});
+					);
+				},
+			);
 			if (gated.suppressed) {
 				continue;
 			}

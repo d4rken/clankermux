@@ -171,7 +171,7 @@ export interface ZeroAccountsOutcomeDeps {
 	 */
 	attemptThroughProbeGate: (
 		account: Account,
-		attempt: () => Promise<Response | null>,
+		attempt: (precedingAttempts: number) => Promise<Response | null>,
 	) => Promise<{ response: Response | null; suppressed: boolean }>;
 	/** handleProxy's request-level outcome observer (see RecoveryHoldsDeps). */
 	noteAttemptOutcome: (outcome: ProxyAttemptOutcome, account: Account) => void;
@@ -563,40 +563,43 @@ export async function resolveZeroAccountsOutcome(
 				// exactly one probe. Suppressed → skip to the next candidate;
 				// nothing was attempted, so it counts as neither a relaxation
 				// attempt nor (crucially) as evidence about the request's SIZE.
-				const gated = await attemptThroughProbeGate(account, () => {
-					logFinalOrderOnce(account.id);
-					relaxAttempted = true;
-					return proxyWithAccount(
-						req,
-						url,
-						account,
-						requestMeta,
-						finalBodyBuffer,
-						finalCreateBodyStream,
-						i,
-						ctx,
-						getAttemptTarget(requestMeta, account).upstreamModel,
-						apiKeyId,
-						apiKeyName,
-						requestBodyContext,
-						// On the last candidate, forward a real upstream
-						// rate-limit/overload as the honest terminal rather than
-						// collapsing it to null.
-						i === relaxCandidates.length - 1,
-						{
-							// Thread the client signal so a disconnect aborts the in-flight
-							// attempt instead of waiting for the upstream timeout.
-							signal: req.signal,
-							// This loop is a failover loop too: a transient 5xx on one
-							// relaxation candidate must try the next one rather than be
-							// forwarded as this path's answer. This IS the request's last
-							// resort, so the final candidate's 5xx is forwarded.
-							forwardTransientServerError: () =>
-								i === relaxCandidates.length - 1,
-							onOutcome: (o) => noteAttemptOutcome(o, account),
-						},
-					);
-				});
+				const gated = await attemptThroughProbeGate(
+					account,
+					(precedingAttempts) => {
+						logFinalOrderOnce(account.id);
+						relaxAttempted = true;
+						return proxyWithAccount(
+							req,
+							url,
+							account,
+							requestMeta,
+							finalBodyBuffer,
+							finalCreateBodyStream,
+							precedingAttempts,
+							ctx,
+							getAttemptTarget(requestMeta, account).upstreamModel,
+							apiKeyId,
+							apiKeyName,
+							requestBodyContext,
+							// On the last candidate, forward a real upstream
+							// rate-limit/overload as the honest terminal rather than
+							// collapsing it to null.
+							i === relaxCandidates.length - 1,
+							{
+								// Thread the client signal so a disconnect aborts the in-flight
+								// attempt instead of waiting for the upstream timeout.
+								signal: req.signal,
+								// This loop is a failover loop too: a transient 5xx on one
+								// relaxation candidate must try the next one rather than be
+								// forwarded as this path's answer. This IS the request's last
+								// resort, so the final candidate's 5xx is forwarded.
+								forwardTransientServerError: () =>
+									i === relaxCandidates.length - 1,
+								onOutcome: (o) => noteAttemptOutcome(o, account),
+							},
+						);
+					},
+				);
 				if (gated.suppressed) {
 					relaxSuppressed += 1;
 					continue;
