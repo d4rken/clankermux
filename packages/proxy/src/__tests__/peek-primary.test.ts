@@ -765,6 +765,67 @@ describe("usage ceilings", () => {
 		expect(earliestExclusionRecoveryMs(holds)).toBeNull();
 	});
 
+	// Weekly at 50%: 50 points to 100, 10 to a ceiling of 60. The liveness
+	// reserve's non-protected band is 20 points.
+	it("reserves the tail below a weekly ceiling for pool liveness", () => {
+		const now = Date.now();
+		const capped = makeAccount({
+			id: "anthropicA",
+			usage_ceiling_weekly_pct: 60,
+		});
+		const peer = makeAccount({ id: "anthropicB" });
+		seed("anthropicA", 0, 50, now);
+		seed("anthropicB", 0, 20, now);
+		const strategy = makeStrategy([capped, peer]);
+		const evaluation = evaluateDefaultCandidates(
+			[capped, peer],
+			strategy,
+			throttleDisabledConfig,
+			now,
+		);
+		expect(evaluation.livenessReservedIds).toEqual(["anthropicA"]);
+		expect(evaluation.candidateIds).toEqual(["anthropicB", "anthropicA"]);
+
+		const uncapped = makeAccount({ id: "anthropicA" });
+		expect(
+			evaluateDefaultCandidates(
+				[uncapped, peer],
+				makeStrategy([uncapped, peer]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual([]);
+	});
+
+	it("does not count a peer as absorbing past what its ceiling leaves", () => {
+		const now = Date.now();
+		const reserved = makeAccount({ id: "anthropicA" });
+		seed("anthropicA", 0, 95, now);
+		seed("anthropicB", 0, 50, now);
+		const capped = makeAccount({
+			id: "anthropicB",
+			usage_ceiling_weekly_pct: 60,
+		});
+		expect(
+			evaluateDefaultCandidates(
+				[reserved, capped],
+				makeStrategy([reserved, capped]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual([]);
+
+		const uncapped = makeAccount({ id: "anthropicB" });
+		expect(
+			evaluateDefaultCandidates(
+				[reserved, uncapped],
+				makeStrategy([reserved, uncapped]),
+				throttleDisabledConfig,
+				now,
+			).livenessReservedIds,
+		).toEqual(["anthropicA"]);
+	});
+
 	it("keeps an account undated when one of its gates is undated", () => {
 		expect(
 			gateRecoveryByAccountMs([

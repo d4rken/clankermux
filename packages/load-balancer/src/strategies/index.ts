@@ -646,9 +646,10 @@ export class SessionStrategy implements LoadBalancingStrategy {
 	 * read the recency sequence (that lives in the comparator's tie-break).
 	 */
 	private capacityMetricFor(account: Account, now: number): CapacityMetric {
-		const s =
-			this.store?.getAccountCapacity?.(account.id, account.provider, now) ??
-			null;
+		const capacity = this.store?.getAccountCapacity?.(account, now) ?? null;
+		// Windows measured to the account's usage ceilings, so the weekly
+		// tie-break and the NEAR_LIMIT gate see what the account may still spend.
+		const s = capacity?.signal ?? null;
 		// Legacy representative utilization — kept so providers without a capacity
 		// model (Zai/Kilo/Alibaba) still balance least-used within the UNKNOWN bucket.
 		const util =
@@ -705,6 +706,20 @@ export class SessionStrategy implements LoadBalancingStrategy {
 			} else {
 				bucket = CAPACITY_BUCKET.HARVEST;
 			}
+		}
+		const hold = capacity?.ceilingHold ?? null;
+		if (hold !== null) {
+			// Held at a usage ceiling: it cannot serve until every blocker clears,
+			// however much the windows themselves have left. An undated hold has
+			// no recovery to rank on.
+			const liftsAt = hold.recoveryAtMs ?? Number.POSITIVE_INFINITY;
+			recoveryDeadline =
+				bucket === CAPACITY_BUCKET.NEAR_LIMIT
+					? Math.max(recoveryDeadline, liftsAt)
+					: liftsAt;
+			bucket = CAPACITY_BUCKET.NEAR_LIMIT;
+			minHeadroom = 0;
+			binding = Math.max(binding, 100);
 		}
 		let harvestDeadlineSource: CapacityMetric["harvestDeadlineSource"] =
 			"weekly_reset";

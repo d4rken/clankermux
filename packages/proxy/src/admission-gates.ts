@@ -50,9 +50,11 @@ import {
 } from "./provider-overload-cooldown";
 import { getAttemptTarget } from "./resolved-route";
 import {
+	isHeldAtUsageCeiling,
 	resolveUsageCeiling,
 	type UsageCeilingExcludedAccount,
 	usageCeilingRequestFamily,
+	usageCeilingRoutingCapacity,
 } from "./usage-ceiling";
 import { resolveEffectiveWeeklySlope } from "./weekly-burn-slope";
 
@@ -726,17 +728,22 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 
 		// Snapshot capacity ONCE up front so every peer count sees a consistent
 		// view of the pool and the whole evaluation stays O(n) rather than O(n²)
-		// cache reads.
+		// cache reads. Measured to each account's usage ceilings: both reserves
+		// hold back the tail of what the account may still spend.
 		const capacityById = new Map(
 			candidates.map((account) => [
 				account.id,
-				getFreshRoutingCapacity(
-					usageCache,
-					account.id,
-					account.provider,
+				usageCeilingRoutingCapacity(
+					account,
+					getFreshRoutingCapacity(
+						usageCache,
+						account.id,
+						account.provider,
+						now,
+						FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
+					),
 					now,
-					FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
-				),
+				).signal,
 			]),
 		);
 
@@ -765,6 +772,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 					capacityById.get(account.id) ?? null,
 					getLastProtectedFamilyDemand(account.id),
 					now,
+					isHeldAtUsageCeiling(account, PROTECTED_FAMILY, now),
 				),
 			);
 			livenessThreshold.set(

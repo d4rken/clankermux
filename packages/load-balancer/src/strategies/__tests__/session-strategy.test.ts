@@ -5,8 +5,10 @@ import { logBus } from "@clankermux/logger";
 import { makeAccount as canonicalAccount } from "@clankermux/test-support";
 import type {
 	Account,
+	CapacityLookupAccount,
 	CapacitySignal,
 	RequestMeta,
+	RoutingCapacity,
 	StrategyStore,
 } from "@clankermux/types";
 
@@ -52,6 +54,7 @@ class MockStrategyStore implements StrategyStore {
 	resumeCalls: string[] = [];
 	utilizationMap: Map<string, number | null> = new Map();
 	capacityMap: Map<string, CapacitySignal | null> = new Map();
+	ceilingHoldMap: Map<string, RoutingCapacity["ceilingHold"]> = new Map();
 	/** The `now` each read was asked for, in call order. */
 	utilizationNows: number[] = [];
 	capacityNows: number[] = [];
@@ -79,12 +82,21 @@ class MockStrategyStore implements StrategyStore {
 	}
 
 	getAccountCapacity(
-		accountId: string,
-		_provider: string,
+		account: CapacityLookupAccount,
 		now: number,
-	): CapacitySignal | null {
+	): RoutingCapacity {
 		this.capacityNows.push(now);
-		return this.capacityMap.get(accountId) ?? null;
+		return {
+			signal: this.capacityMap.get(account.id) ?? null,
+			ceilingHold: this.ceilingHoldMap.get(account.id) ?? null,
+		};
+	}
+
+	setCeilingHold(
+		accountId: string,
+		hold: RoutingCapacity["ceilingHold"],
+	): void {
+		this.ceilingHoldMap.set(accountId, hold);
 	}
 
 	setCapacity(accountId: string, signal: CapacitySignal | null): void {
@@ -97,6 +109,7 @@ class MockStrategyStore implements StrategyStore {
 		this.resumeCalls = [];
 		this.utilizationMap.clear();
 		this.capacityMap.clear();
+		this.ceilingHoldMap.clear();
 		this.utilizationNows = [];
 		this.capacityNows = [];
 	}
@@ -2369,6 +2382,53 @@ describe("SessionStrategy — FEFO capacity-aware tie-breaking", () => {
 		const result = strategy.select([nearLimit, harvestLate], makeMeta());
 		expect(result[0].id).toBe(harvestLate.id);
 		expect(result[1].id).toBe(nearLimit.id);
+	});
+
+	it("a ceiling-held account is NEAR_LIMIT whatever its windows have left", () => {
+		const held = makeCapAccount("held");
+		const open = makeCapAccount("open");
+		// Held would win FEFO on its reset and its headroom.
+		mockStore.setCapacity(held.id, harvest(60, 30 * 60_000));
+		mockStore.setCeilingHold(held.id, { recoveryAtMs: 60 * 60_000 });
+		mockStore.setCapacity(open.id, harvest(40, 4 * 60 * 60_000));
+
+		const result = strategy.select([held, open], makeMeta());
+		expect(result.map((a) => a.id)).toEqual([open.id, held.id]);
+	});
+
+	it("a ceiling-held account without a fresh reading still serves last", () => {
+		const held = makeCapAccount("held-unread");
+		const unknown = makeCapAccount("unknown");
+		mockStore.setCeilingHold(held.id, { recoveryAtMs: null });
+
+		const result = strategy.select([held, unknown], makeMeta());
+		expect(result.map((a) => a.id)).toEqual([unknown.id, held.id]);
+	});
+
+	it("ranks ceiling holds by when they lift, undated last", () => {
+		const undated = makeCapAccount("undated");
+		const late = makeCapAccount("late");
+		const soon = makeCapAccount("soon");
+		for (const a of [undated, late, soon])
+			mockStore.setCapacity(a.id, harvest(50, 4 * 60 * 60_000));
+		mockStore.setCeilingHold(undated.id, { recoveryAtMs: null });
+		mockStore.setCeilingHold(late.id, { recoveryAtMs: 3 * 60 * 60_000 });
+		mockStore.setCeilingHold(soon.id, { recoveryAtMs: 60 * 60_000 });
+
+		const result = strategy.select([undated, late, soon], makeMeta());
+		expect(result.map((a) => a.id)).toEqual([soon.id, late.id, undated.id]);
+	});
+
+	it("breaks a deadline tie on headroom measured to the ceiling", () => {
+		// Both at 50% weekly with the same reset; the capped one's lookup measures
+		// to its ceiling of 60, leaving 10 points against the other's 50.
+		const capped = makeCapAccount("capped");
+		const uncapped = makeCapAccount("uncapped");
+		mockStore.setCapacity(capped.id, harvest(10, 4 * 60 * 60_000, 90, 10));
+		mockStore.setCapacity(uncapped.id, harvest(50, 4 * 60 * 60_000, 50, 50));
+
+		const result = strategy.select([capped, uncapped], makeMeta());
+		expect(result.map((a) => a.id)).toEqual([uncapped.id, capped.id]);
 	});
 
 	it("high bindingUtilization (>95) is NEAR_LIMIT even with healthy headroom", () => {

@@ -21,7 +21,10 @@ import {
 import { hasCapacityRestoredProbePending } from "./handlers/rate-limit-cooldown";
 import { getUsageThrottleUntil } from "./handlers/usage-throttling";
 import { getProviderWideOverloadUntil } from "./provider-overload-cooldown";
-import { resolveUsageCeiling } from "./usage-ceiling";
+import {
+	resolveUsageCeiling,
+	usageCeilingRoutingCapacity,
+} from "./usage-ceiling";
 import { resolveEffectiveWeeklySlope } from "./weekly-burn-slope";
 
 const log = new Logger("PrimaryAccountPeek");
@@ -306,20 +309,25 @@ export function evaluateDefaultCandidates(
 	}
 
 	// PASS 2 — capacity snapshot for the surviving pool, through the same lookup
-	// and 180s FAMILY_WEEKLY_MAX_USAGE_AGE_MS bound routing's liveness path uses.
+	// and 180s FAMILY_WEEKLY_MAX_USAGE_AGE_MS bound routing's liveness path uses,
+	// measured to each account's usage ceilings as routing measures it.
 	// A looser bound would let the badge demote on evidence routing has already
 	// stopped acting on.
 	const capacityById = new Map<string, CapacitySignal | null>();
 	for (const account of survivors) {
 		capacityById.set(
 			account.id,
-			getFreshRoutingCapacity(
-				usageCache,
-				account.id,
-				account.provider,
+			usageCeilingRoutingCapacity(
+				account,
+				getFreshRoutingCapacity(
+					usageCache,
+					account.id,
+					account.provider,
+					now,
+					FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
+				),
 				now,
-				FAMILY_WEEKLY_MAX_USAGE_AGE_MS,
-			),
+			).signal,
 		);
 	}
 

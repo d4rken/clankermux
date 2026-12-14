@@ -6,6 +6,7 @@
  * for the cadence it is polled at.
  */
 import {
+	capacityToUsageCeilings,
 	evaluateUsageCeilings,
 	getModelFamily,
 	hasUsageCeiling,
@@ -15,6 +16,7 @@ import {
 	type UsageCeilingBlocker,
 	type UsageCeilingEvaluation,
 	usageCeilingForAxis,
+	usageCeilingHeadroom,
 } from "@clankermux/core";
 import {
 	readUsageCeilingEvidence,
@@ -23,6 +25,8 @@ import {
 } from "@clankermux/providers";
 import {
 	type Account,
+	type CapacitySignal,
+	type RoutingCapacity,
 	type UsageCeilings,
 	usageCeilingsOf,
 } from "@clankermux/types";
@@ -112,21 +116,57 @@ export function resolveUsageCeiling(
 ): UsageCeilingEvaluation | null {
 	const ceilings = usageCeilingsOf(account);
 	if (!hasUsageCeiling(ceilings)) return null;
-	const provider = account.provider || "anthropic";
-	const freshForMs = usageCeilingFreshForMs(account);
-	const evidence = readUsageCeilingEvidence(
-		usageCache,
-		account.id,
-		provider,
-		now,
-		freshForMs,
-	);
 	return evaluateUsageCeilings(
-		evidence.length > 0 ? evidence : noEvidence(ceilings, freshForMs),
+		ceilingEvidence(account, ceilings, now),
 		ceilings,
 		now,
 		requestFamily,
 	);
+}
+
+/** The account's ceiling evidence, unknown on every ceilinged axis without a path. */
+function ceilingEvidence(
+	account: UsageCeilingAccount,
+	ceilings: UsageCeilings,
+	now: number,
+): UsageAxisEvidence[] {
+	const freshForMs = usageCeilingFreshForMs(account);
+	const evidence = readUsageCeilingEvidence(
+		usageCache,
+		account.id,
+		account.provider || "anthropic",
+		now,
+		freshForMs,
+	);
+	return evidence.length > 0 ? evidence : noEvidence(ceilings, freshForMs);
+}
+
+/**
+ * `signal` with the account's ceilinged windows measured to their ceilings,
+ * and whether a ceiling holds the account from every request, judged on the
+ * same evidence. Capacity consumers (ranking, the liveness and family
+ * reserves) read this rather than the raw signal.
+ */
+export function usageCeilingRoutingCapacity(
+	account: UsageCeilingAccount,
+	signal: CapacitySignal | null,
+	now: number = Date.now(),
+): RoutingCapacity {
+	const ceilings = usageCeilingsOf(account);
+	if (!hasUsageCeiling(ceilings)) return { signal, ceilingHold: null };
+	const evidence = ceilingEvidence(account, ceilings, now);
+	const evaluation = evaluateUsageCeilings(evidence, ceilings, now, null);
+	return {
+		signal:
+			signal &&
+			capacityToUsageCeilings(
+				signal,
+				usageCeilingHeadroom(evidence, ceilings, now),
+			),
+		ceilingHold: evaluation.eligible
+			? null
+			: { recoveryAtMs: evaluation.recoveryAtMs },
+	};
 }
 
 /**

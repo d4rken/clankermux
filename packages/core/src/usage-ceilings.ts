@@ -1,4 +1,4 @@
-import type { UsageCeilings } from "@clankermux/types";
+import type { CapacitySignal, UsageCeilings } from "@clankermux/types";
 import type { ModelFamily } from "./model-mappings";
 
 /**
@@ -238,6 +238,50 @@ export function usageCeilingHeadroom(
 		});
 	}
 	return out;
+}
+
+/**
+ * `signal` with every ceilinged account-wide window measured to its ceiling,
+ * for consumers that rank or reserve on headroom. A ceilinged window with no
+ * usable reading has none left. Scoped windows are left to the family gates.
+ * The signal is returned as is when no ceiling applies.
+ *
+ * E.g. a weekly ceiling of 60 at 50% leaves `weeklyHeadroom` 10 and raises
+ * `bindingUtilization` to 90.
+ */
+export function capacityToUsageCeilings(
+	signal: CapacitySignal,
+	headroom: readonly UsageCeilingAxisHeadroom[],
+): CapacitySignal {
+	let sessionHeadroom = signal.sessionHeadroom;
+	let weeklyHeadroom = signal.weeklyHeadroom;
+	let ceilinged = false;
+	for (const window of headroom) {
+		if (window.limitPct >= 100) continue;
+		const left = window.headroomPct ?? 0;
+		if (window.axis === "five_hour") {
+			sessionHeadroom = Math.min(sessionHeadroom, left);
+		} else if (
+			window.axis === "weekly" ||
+			window.axis === "weekly_oauth_apps"
+		) {
+			weeklyHeadroom = Math.min(weeklyHeadroom, left);
+		} else continue;
+		ceilinged = true;
+	}
+	if (!ceilinged) return signal;
+	const minHeadroom = Math.min(
+		signal.minHeadroom,
+		sessionHeadroom,
+		weeklyHeadroom,
+	);
+	return {
+		...signal,
+		sessionHeadroom,
+		weeklyHeadroom,
+		minHeadroom,
+		bindingUtilization: Math.max(signal.bindingUtilization, 100 - minHeadroom),
+	};
 }
 
 /**

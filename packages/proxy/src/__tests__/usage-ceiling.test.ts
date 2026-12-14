@@ -5,7 +5,7 @@
  */
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import { SessionStrategy } from "@clankermux/load-balancer";
-import { usageCache } from "@clankermux/providers";
+import { getFreshRoutingCapacity, usageCache } from "@clankermux/providers";
 import type { Account, RequestMeta } from "@clankermux/types";
 import { createAdmissionGates } from "../admission-gates";
 import { resetHoldSlots } from "../handlers/burst-cooldown";
@@ -16,6 +16,7 @@ import {
 	resolveUsageCeiling,
 	setUsageCeilingCadenceSource,
 	type UsageCeilingExcludedAccount,
+	usageCeilingRoutingCapacity,
 } from "../usage-ceiling";
 import { installGateRoute } from "./fixtures/gate-routing";
 import { makeAccount } from "./fixtures/proxy-terminal-harness";
@@ -133,6 +134,69 @@ describe("createUsageCeilingResponse", () => {
 	});
 });
 
+describe("usageCeilingRoutingCapacity", () => {
+	const signalOf = (id: string, now: number) =>
+		getFreshRoutingCapacity(usageCache, id, "anthropic", now, 180_000);
+
+	it("passes the signal through for an account without a ceiling", () => {
+		const account = makeAccount({ id: "routing-free" });
+		seedAnthropic(account.id, 10, 50);
+		const now = Date.now();
+		const signal = signalOf(account.id, now);
+		expect(usageCeilingRoutingCapacity(account, signal, now)).toEqual({
+			signal,
+			ceilingHold: null,
+		});
+	});
+
+	it("measures the weekly window to the ceiling", () => {
+		const account = makeAccount({
+			id: "routing-capped",
+			usage_ceiling_weekly_pct: 60,
+		});
+		seedAnthropic(account.id, 10, 50);
+		const now = Date.now();
+		const capacity = usageCeilingRoutingCapacity(
+			account,
+			signalOf(account.id, now),
+			now,
+		);
+		expect(capacity.ceilingHold).toBeNull();
+		expect(capacity.signal).toMatchObject({
+			weeklyHeadroom: 10,
+			minHeadroom: 10,
+			sessionHeadroom: 90,
+		});
+	});
+
+	it("dates a hold at the ceiling by the window's reset", () => {
+		const account = makeAccount({
+			id: "routing-held",
+			usage_ceiling_weekly_pct: 50,
+		});
+		seedAnthropic(account.id, 10, 55);
+		const now = Date.now();
+		const capacity = usageCeilingRoutingCapacity(
+			account,
+			signalOf(account.id, now),
+			now,
+		);
+		expect(capacity.signal?.weeklyHeadroom).toBe(0);
+		expect(capacity.ceilingHold?.recoveryAtMs).toBeGreaterThan(now + 80 * HOUR);
+	});
+
+	it("holds an unread ceilinged account with no recovery and no signal", () => {
+		const account = makeAccount({
+			id: "routing-unread",
+			usage_ceiling_weekly_pct: 50,
+		});
+		expect(usageCeilingRoutingCapacity(account, null, Date.now())).toEqual({
+			signal: null,
+			ceilingHold: { recoveryAtMs: null },
+		});
+	});
+});
+
 describe("resolveUsageCeiling", () => {
 	it("is null for an account without a ceiling", () => {
 		const account = makeAccount();
@@ -244,6 +308,74 @@ describe("admission gates", () => {
 			blockers: [{ axis: "weekly", reason: "at_ceiling", utilization: 55 }],
 			ceilings: { fiveHourPct: null, weeklyPct: 50 },
 		});
+	});
+
+	it("reserves the weekly tail below the ceiling for pool liveness", () => {
+		// Weekly at 50% leaves 10 points to a ceiling of 60, inside the 20-point
+		// reserve; the uncapped peer can absorb.
+		const capped = makeAccount({
+			id: "liveness-capped",
+			usage_ceiling_weekly_pct: 60,
+		});
+		const peer = makeAccount({ id: "liveness-peer" });
+		seedAnthropic(capped.id, 10, 50);
+		seedAnthropic(peer.id, 10, 10);
+		const gates = gatesFor(meta(), [capped, peer]);
+		expect(
+			gates.applySoftDemotionReorder([capped, peer]).map((a) => a.id),
+		).toEqual([peer.id, capped.id]);
+		expect(gates.softDemotionReasons.get(capped.id)).toBe("pool liveness");
+
+		capped.usage_ceiling_weekly_pct = null;
+		expect(
+			gates.applySoftDemotionReorder([capped, peer]).map((a) => a.id),
+		).toEqual([capped.id, peer.id]);
+	});
+
+	it("reserves the 5h tail below the ceiling for the protected family", () => {
+		// 5h at 10% leaves 20 points to a ceiling of 30, inside the 25-point band.
+		const capped = makeAccount({
+			id: "reservation-capped",
+			usage_ceiling_5h_pct: 30,
+		});
+		const peer = makeAccount({ id: "reservation-peer" });
+		seedAnthropic(capped.id, 10, 10);
+		seedAnthropic(peer.id, 10, 10);
+		const gates = gatesFor(meta(), [capped, peer]);
+		expect(
+			gates.applySoftDemotionReorder([capped, peer]).map((a) => a.id),
+		).toEqual([peer.id, capped.id]);
+		expect(gates.softDemotionReasons.get(capped.id)).toBe("family reservation");
+	});
+
+	it("reserves nothing for a protected family held at its scoped ceiling", () => {
+		const capped = makeAccount({
+			id: "reservation-fable-held",
+			usage_ceiling_5h_pct: 30,
+			usage_ceiling_weekly_pct: 60,
+		});
+		const peer = makeAccount({ id: "reservation-fable-peer" });
+		seeded.add(capped.id);
+		usageCache.set(capped.id, {
+			five_hour: { utilization: 10, resets_at: iso(Date.now() + 2 * HOUR) },
+			seven_day: { utilization: 10, resets_at: iso(Date.now() + 90 * HOUR) },
+			limits: [
+				{
+					kind: "weekly_scoped",
+					group: "weekly",
+					percent: 65,
+					severity: "normal",
+					resets_at: iso(Date.now() + 90 * HOUR),
+					scope: { model: { id: null, display_name: "Fable" }, surface: null },
+					is_active: false,
+				},
+			],
+		} as never);
+		seedAnthropic(peer.id, 10, 10);
+		const gates = gatesFor(meta(), [capped, peer]);
+		expect(
+			gates.applySoftDemotionReorder([capped, peer]).map((a) => a.id),
+		).toEqual([capped.id, peer.id]);
 	});
 
 	it("treats a remaining candidate held at its ceiling as unattemptable", () => {

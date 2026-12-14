@@ -259,6 +259,7 @@ export {
 	type UsageCeilingExcludedAccount,
 	usageCeilingFreshForMs,
 	usageCeilingRequestFamily,
+	usageCeilingRoutingCapacity,
 } from "./usage-ceiling";
 export {
 	clearUsageRevisionAnchors,

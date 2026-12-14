@@ -112,13 +112,15 @@ import {
 	unregisterCodexResetCreditConsumer,
 	unregisterCodexResetCreditsRefresher,
 	unregisterCodexUsageRefresher,
+	usageCeilingRoutingCapacity,
 } from "@clankermux/proxy";
 import { validatePathOrThrow } from "@clankermux/security";
 import {
 	type Account,
-	type CapacitySignal,
+	type CapacityLookupAccount,
 	type LoadBalancingStrategy,
 	type ProviderOverloadStatus,
+	type RoutingCapacity,
 	StrategyName,
 	type StrategyStore,
 	supportsUsagePolling,
@@ -1179,16 +1181,19 @@ export default async function startServer(options?: {
 			return getRepresentativeUtilizationForProvider(data, provider);
 		},
 		getAccountCapacity(
-			accountId: string,
-			provider: string,
+			account: CapacityLookupAccount,
 			now: number,
-		): CapacitySignal | null {
-			return getFreshRoutingCapacity(
-				usageCache,
-				accountId,
-				provider,
+		): RoutingCapacity {
+			return usageCeilingRoutingCapacity(
+				account,
+				getFreshRoutingCapacity(
+					usageCache,
+					account.id,
+					account.provider,
+					now,
+					config.getUsagePollIntervalMs() * 2,
+				),
 				now,
-				config.getUsagePollIntervalMs() * 2,
 			);
 		},
 	});

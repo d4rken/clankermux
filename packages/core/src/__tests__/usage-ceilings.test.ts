@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { UsageCeilings } from "@clankermux/types";
+import type { CapacitySignal, UsageCeilings } from "@clankermux/types";
 import {
+	capacityToUsageCeilings,
 	effectiveUsageEvidenceState,
 	evaluateUsageCeilings,
 	isNearUsageCeiling,
@@ -495,5 +496,114 @@ describe("isNearUsageCeiling", () => {
 				POLL_ONLY,
 			),
 		).toBe(false);
+	});
+});
+
+describe("capacityToUsageCeilings", () => {
+	// 5h at 20%, weekly at 50%.
+	const signal: CapacitySignal = {
+		minHeadroom: 50,
+		sessionHeadroom: 80,
+		soonestResetMs: NOW + 2 * HOUR,
+		bindingUtilization: 50,
+		weeklyResetMs: NOW + 48 * HOUR,
+		bindingWeeklyResetMs: NOW + 48 * HOUR,
+		weeklyHeadroom: 50,
+		sessionResetMs: NOW + 2 * HOUR,
+		extraUsageUtilization: null,
+	};
+	const evidence = [
+		axis({ axis: "five_hour", utilization: 20, resetAtMs: NOW + 2 * HOUR }),
+		axis({ axis: "weekly", utilization: 50 }),
+	];
+	const adapt = (
+		ceilings: UsageCeilings,
+		items: UsageAxisEvidence[] = evidence,
+	) =>
+		capacityToUsageCeilings(signal, usageCeilingHeadroom(items, ceilings, NOW));
+
+	it("returns the signal itself without a ceiling", () => {
+		expect(adapt(NONE)).toBe(signal);
+	});
+
+	const cases: Array<
+		[
+			string,
+			UsageCeilings,
+			UsageAxisEvidence[] | undefined,
+			Partial<CapacitySignal>,
+		]
+	> = [
+		[
+			"weekly ceiling 60 leaves 10 points",
+			{ fiveHourPct: null, weeklyPct: 60 },
+			undefined,
+			{
+				weeklyHeadroom: 10,
+				minHeadroom: 10,
+				sessionHeadroom: 80,
+				bindingUtilization: 90,
+			},
+		],
+		[
+			"5h ceiling 30 leaves 10 points on the session only",
+			{ fiveHourPct: 30, weeklyPct: null },
+			undefined,
+			{
+				sessionHeadroom: 10,
+				minHeadroom: 10,
+				weeklyHeadroom: 50,
+				bindingUtilization: 90,
+			},
+		],
+		[
+			"a weekly at its ceiling has none left",
+			{ fiveHourPct: null, weeklyPct: 50 },
+			undefined,
+			{ weeklyHeadroom: 0, minHeadroom: 0, bindingUtilization: 100 },
+		],
+		[
+			"an unknown ceilinged weekly has none left",
+			{ fiveHourPct: null, weeklyPct: 90 },
+			[evidence[0], axis({ axis: "weekly", observedAtMs: null })],
+			{ weeklyHeadroom: 0, minHeadroom: 0, bindingUtilization: 100 },
+		],
+		[
+			"the OAuth-apps weekly takes the weekly ceiling",
+			{ fiveHourPct: null, weeklyPct: 60 },
+			[...evidence, axis({ axis: "weekly_oauth_apps", utilization: 55 })],
+			{ weeklyHeadroom: 5, minHeadroom: 5, bindingUtilization: 95 },
+		],
+		[
+			"a verifiably absent 5h window keeps its headroom",
+			{ fiveHourPct: 30, weeklyPct: null },
+			[
+				axis({
+					axis: "five_hour",
+					state: "absent_verified",
+					utilization: null,
+				}),
+				evidence[1],
+			],
+			{ sessionHeadroom: 80, minHeadroom: 50, bindingUtilization: 50 },
+		],
+	];
+	for (const [name, ceilings, items, expected] of cases) {
+		it(name, () => {
+			const adapted = adapt(ceilings, items);
+			expect(adapted).toMatchObject(expected);
+			// Resets are the windows', not the ceiling's.
+			expect(adapted.weeklyResetMs).toBe(signal.weeklyResetMs);
+			expect(adapted.bindingWeeklyResetMs).toBe(signal.bindingWeeklyResetMs);
+		});
+	}
+
+	it("leaves a scoped ceiling to the family gates", () => {
+		const adapted = adapt({ fiveHourPct: null, weeklyPct: 40 }, [
+			evidence[0],
+			axis({ axis: "weekly", utilization: 10 }),
+			axis({ axis: "weekly_scoped", family: "fable", utilization: 39 }),
+		]);
+		expect(adapted.weeklyHeadroom).toBe(30);
 	});
 });

@@ -399,6 +399,7 @@ export {
 	resetUpstreamUsagePresence,
 } from "./upstream-usage-presence";
 export {
+	capacityToUsageCeilings,
 	effectiveUsageEvidenceState,
 	evaluateUsageCeilings,
 	hasUsageCeiling,
