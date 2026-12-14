@@ -205,6 +205,51 @@ describe("usage ceilings", () => {
 		});
 	});
 
+	describe("an account-wide hold the snapshot does not date", () => {
+		const resetMs = Date.now() + 2 * 3_600_000;
+		const fiveHourCapped = {
+			...capped,
+			usage_ceiling_5h_pct: 60,
+			usage_ceiling_weekly_pct: null,
+		} as Account;
+		const run = (accountSnapshot: PublicAccountSnapshot) => {
+			usageCache.set("ceiling-a", {
+				five_hour: {
+					utilization: 70,
+					resets_at: new Date(resetMs).toISOString(),
+				},
+				seven_day: {
+					utilization: 40,
+					resets_at: new Date(Date.now() + 86_400_000).toISOString(),
+				},
+			} as never);
+			return buildWorkloadAvailability(
+				[accountSnapshot],
+				[fiveHourCapped],
+				[],
+				new Map(),
+				true,
+				config,
+				Date.now(),
+			).find((r) => r.id === "class:anthropic");
+		};
+
+		it("is scheduled by the hold's recovery", () => {
+			expect(run(snapshot)).toMatchObject({
+				availableAccounts: 0,
+				constrainedAccounts: 1,
+				nextRecoveryAtMs: resetMs,
+			});
+		});
+
+		it("stays unscheduled for a paused account", () => {
+			expect(run({ ...snapshot, paused: true })).toMatchObject({
+				constrainedAccounts: 1,
+				nextRecoveryAtMs: null,
+			});
+		});
+	});
+
 	it("publishes no recovery for a ceiling held on unknown usage", () => {
 		const rows = evaluate([]);
 		for (const row of rows)

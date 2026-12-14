@@ -87,7 +87,9 @@ export function buildWorkloadAvailability(
 			}
 			let eligible = candidateIds.includes(a.id);
 			let recovery = eligible ? null : a.availableAtMs;
-			let unscheduled = !eligible && recovery === null;
+			// Out of the candidates with nothing in the snapshot dating it.
+			let undated = !eligible && recovery === null;
+			let unscheduled = false;
 			const model = group.family;
 			const overload = model
 				? inspectProviderOverload(a.provider, model, now)
@@ -139,10 +141,20 @@ export function buildWorkloadAvailability(
 				if (ceiling.recoveryAtMs === null) unscheduled = true;
 				else recovery = Math.max(recovery ?? 0, ceiling.recoveryAtMs);
 			}
+			// The snapshot's date leaves out the ceiling, so an unpaused account a
+			// dated account-wide hold keeps out of the candidates is back then.
+			if (undated && !a.paused) {
+				const accountWide =
+					model === null
+						? ceiling
+						: resolveUsageCeiling(routingAccount, null, now);
+				if (accountWide && !accountWide.eligible && accountWide.recoveryAtMs)
+					undated = false;
+			}
 			if (eligible) result.availableAccounts++;
 			else {
 				result.constrainedAccounts++;
-				if (!unscheduled && recovery && recovery > now)
+				if (!unscheduled && !undated && recovery && recovery > now)
 					result.nextRecoveryAtMs =
 						result.nextRecoveryAtMs === null
 							? recovery
