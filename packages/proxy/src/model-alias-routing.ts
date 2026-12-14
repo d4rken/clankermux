@@ -354,15 +354,16 @@ export async function handleAliasProxy(
 						forwardTransientServerError: isLastAliasAttempt,
 						onOutcome: (o) => {
 							outcome = o;
-							if (attemptSentNothing(o)) dispatchedAttempts--;
+							if (attemptSentNothing(o)) {
+								dispatchedAttempts--;
+								oauthAttempted = oauthAttemptedBefore;
+							}
 							// Refused before anything was sent: a local skip, not
 							// one of the alias's dispatched attempts. After a send
 							// it stands for that send's failure.
 							if (o.kind === "usage_ceiling") {
-								if (!o.dispatched) {
-									attempts--;
-									oauthAttempted = oauthAttemptedBefore;
-								} else stoppedOtherwise = true;
+								if (!o.dispatched) attempts--;
+								else stoppedOtherwise = true;
 								gates.noteUsageCeilingRefusal(account, {
 									blockers: o.blockers,
 									recoveryAtMs: o.recoveryAtMs,

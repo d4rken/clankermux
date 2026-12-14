@@ -520,6 +520,38 @@ it("does not count a target refused at overload probe admission as a failover", 
 	});
 });
 
+it("does not burst-suppress an OAuth sibling behind a target refused at overload probe admission", async () => {
+	const { ctx, accounts, modelAliases } = await setup(undefined, [
+		"claude-haiku-4-5",
+		"claude-sonnet-4-5",
+	]);
+	accounts[0].refresh_token = "test-oauth";
+	accounts[2].refresh_token = "test-oauth";
+	const alias = await modelAliases.get("alias:good");
+	if (!alias) throw new Error("missing alias");
+	await modelAliases.save({
+		...alias,
+		targets: [
+			{ model: "claude-haiku-4-5", accountIds: [accounts[0].id] },
+			{ model: "claude-sonnet-4-5", accountIds: [accounts[2].id] },
+		],
+	});
+	applyProviderOverloadCooldown(
+		"anthropic",
+		Date.now() + 5,
+		"claude-haiku-4-5",
+	);
+	await Bun.sleep(15);
+	expect(
+		tryAcquireProviderOverloadProbe("anthropic", "claude-haiku-4-5").admitted,
+	).toBe(true);
+	markAnthropicBurstThrottle();
+	const seen = upstream((model) => success(model));
+
+	expect((await run(ctx)).status).toBe(200);
+	expect(seen.map((s) => s.model)).toEqual(["claude-sonnet-4-5"]);
+});
+
 it("preserves the upstream error when remaining alias targets share the burst throttle", async () => {
 	const { ctx, accounts } = await setup();
 	for (const a of accounts) a.refresh_token = "test-oauth";
