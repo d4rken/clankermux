@@ -170,6 +170,29 @@ export function isQuotaDerivedRateLimitReason(
 	);
 }
 
+/**
+ * An operator-set cap on an account's observed utilization, per window. The
+ * proxy stops starting new work on the account once a window reaches its
+ * ceiling. Null means no ceiling on that window; a set value is an integer in
+ * {@link USAGE_CEILING_MIN_PCT}..{@link USAGE_CEILING_MAX_PCT}.
+ *
+ * The weekly ceiling caps every weekly window: the account-wide one, the
+ * OAuth-apps one and each per-family scoped one.
+ */
+export interface UsageCeilings {
+	fiveHourPct: number | null;
+	weeklyPct: number | null;
+}
+
+export const USAGE_CEILING_MIN_PCT = 1;
+export const USAGE_CEILING_MAX_PCT = 99;
+
+/** Which ceilings this account's usage evidence can enforce. */
+export interface UsageCeilingCapabilities {
+	fiveHour: boolean;
+	weekly: boolean;
+}
+
 // Usage data types for Anthropic accounts
 export interface UsageWindowData {
 	utilization: number | null;

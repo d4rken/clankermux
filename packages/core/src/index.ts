@@ -398,6 +398,27 @@ export {
 	resetUpstreamUsagePresence,
 } from "./upstream-usage-presence";
 export {
+	effectiveUsageEvidenceState,
+	evaluateUsageCeilings,
+	hasUsageCeiling,
+	isAccountWideUsageCeilingAxis,
+	isNearUsageCeiling,
+	poolUsageCeilingRecoveryAtMs,
+	USAGE_CEILING_NEAR_MARGIN_PCT,
+	type UsageAxisEvidence,
+	type UsageCeilingAxis,
+	type UsageCeilingAxisHeadroom,
+	type UsageCeilingBlocker,
+	type UsageCeilingBlockReason,
+	type UsageCeilingEvaluation,
+	type UsageEvidenceChannel,
+	type UsageEvidenceState,
+	usageCeilingForAxis,
+	usageCeilingHeadroom,
+	usageCeilingRecoveryAtMs,
+	usageCeilingRequestBlockers,
+} from "./usage-ceilings";
+export {
 	collectObservedWindows,
 	getRepresentativeUtilization as getNormalizedRepresentativeUtilization,
 	isAnthropicUsageShape,
