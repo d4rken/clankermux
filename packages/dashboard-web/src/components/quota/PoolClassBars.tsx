@@ -12,6 +12,9 @@ const REASON_SHORT: Record<string, string> = {
 	usage_rate_limited: "usage unavailable",
 	five_hour_exhausted: "5h spent",
 	seven_day_exhausted: "weekly spent",
+	five_hour_ceiling: "at 5h ceiling",
+	seven_day_ceiling: "at weekly ceiling",
+	ceiling_usage_unknown: "held, usage unknown",
 	no_usage_data: "no reading",
 };
 
@@ -55,6 +58,9 @@ export function PoolClassBars({
 					: null;
 				const pct = bar.pct;
 				const status = reason && bar.pct != null ? ` · ${reason}` : "";
+				// A ceilinged reading is the share of the window up to the ceiling.
+				const scale =
+					bar.ceilingPct != null ? ` of its ${bar.ceilingPct}% ceiling` : "";
 				const width = pct == null ? 100 : Math.max(0, Math.min(100, pct));
 				return (
 					<li
@@ -66,7 +72,7 @@ export function PoolClassBars({
 						title={
 							bar.pct == null
 								? `${bar.name} — ${reason ?? "no reading"}`
-								: `${bar.name} — ${formatPct(pct as number)} used${status}`
+								: `${bar.name} — ${formatPct(pct as number)} used${scale}${status}`
 						}
 					>
 						<span
@@ -94,7 +100,7 @@ export function PoolClassBars({
 							aria-valuetext={
 								bar.pct == null
 									? `${bar.name}: no reading`
-									: `${bar.name}: ${formatPct(pct as number)} used${status}`
+									: `${bar.name}: ${formatPct(pct as number)} used${scale}${status}`
 							}
 							className="relative h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted"
 						>

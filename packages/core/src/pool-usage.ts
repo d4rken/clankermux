@@ -64,6 +64,12 @@ export type ExcludedReason =
 	| "five_hour_exhausted"
 	| "seven_day_exhausted"
 	| "daily_exhausted"
+	/** Held at the account's 5h usage ceiling; `resetMs` is the window's reset. */
+	| "five_hour_ceiling"
+	/** Held at the account's weekly usage ceiling. */
+	| "seven_day_ceiling"
+	/** Ceilinged with no usable reading, so held until one arrives. */
+	| "ceiling_usage_unknown"
 	| "no_usage_data";
 
 export interface PoolUsageContribution {
@@ -112,13 +118,21 @@ export interface PoolAccountBar {
 	name: string;
 	provider: string;
 	/**
-	 * Utilization, or null when there is no reading.
+	 * Utilization, or null when there is no reading. Measured to the account's
+	 * usage ceiling on this window when it has one ({@link ceilingPct}).
 	 *
 	 * Null is NOT zero and must never be drawn as an empty bar: "nobody has
 	 * polled this account" and "this account is untouched" are opposite facts,
 	 * and the second one is the reassuring one.
 	 */
 	pct: number | null;
+	/**
+	 * The account's usage ceiling on this window. Every percentage this module
+	 * reports for the account is then the share of the window up to the
+	 * ceiling, e.g. 30% under a 60% ceiling reads 50%, and the account is spent
+	 * at it. Omitted without a ceiling.
+	 */
+	ceilingPct?: number;
 	state: "reporting" | "exhausted" | "unknown";
 	reason: ExcludedReason | null;
 	resetMs: number | null;
@@ -261,8 +275,10 @@ export function willRunOutCount(
 	 */
 	learning: number;
 } {
+	// An account held at its usage ceiling has spent what it may of the window.
 	const spentOnThisWindow = result.exhausted.filter(
-		(e) => e.reason === `${window}_exhausted`,
+		(e) =>
+			e.reason === `${window}_exhausted` || e.reason === `${window}_ceiling`,
 	).length;
 	return {
 		willRunOut: result.atRisk.length + spentOnThisWindow,
@@ -513,6 +529,25 @@ function extractWindow(
 	return extractSevenDay(usageData);
 }
 
+/** The account's usage ceiling on `window`, or null. `daily` has none. */
+function windowCeilingPct(
+	account: AccountResponse,
+	window: PoolWindow,
+): number | null {
+	if (window === "five_hour") return account.usageCeilings?.fiveHourPct ?? null;
+	if (window === "seven_day") return account.usageCeilings?.weeklyPct ?? null;
+	return null;
+}
+
+/**
+ * `pct` as the share of the window up to `ceilingPct`, so a ceilinged account
+ * is spent at 100 like any other: 30% under a 60% ceiling reads 50%.
+ */
+function measuredToCeiling(pct: number, ceilingPct: number | null): number {
+	if (ceilingPct === null || ceilingPct <= 0 || ceilingPct >= 100) return pct;
+	return Math.min(100, (pct / ceilingPct) * 100);
+}
+
 /**
  * An extraction as {@link PoolAccountBar.windowReading}, or null when it carries
  * no percentage. One helper so every bar decides `unstarted` the same way — a
@@ -526,7 +561,7 @@ function windowReadingOf(
 ): PoolAccountBar["windowReading"] {
 	if (extracted?.pct == null) return null;
 	return {
-		pct: extracted.pct,
+		pct: measuredToCeiling(extracted.pct, windowCeilingPct(account, window)),
 		resetMs: extracted.resetMs,
 		unstarted: isUnstartedWindow({
 			utilizationPct: extracted.pct,
@@ -606,15 +641,66 @@ function classifyQuotaExhaustion(
 		"seven_day_exhausted",
 	);
 	const spentDaily = spent(extractDaily(account.usageData), "daily_exhausted");
+	const heldFiveHour = heldAtCeiling(account, "five_hour");
+	const heldSevenDay = heldAtCeiling(account, "seven_day");
 
-	// The window being computed first, then the rest in a fixed order.
+	// The window being computed first, then the rest in a fixed order. A real
+	// spend outranks a ceiling on the same window: it is the provider's state.
 	const order =
 		window === "seven_day"
-			? [spentSevenDay, spentFiveHour, spentDaily]
+			? [spentSevenDay, heldSevenDay, spentFiveHour, heldFiveHour, spentDaily]
 			: window === "daily"
-				? [spentDaily, spentSevenDay, spentFiveHour]
-				: [spentFiveHour, spentSevenDay, spentDaily];
-	return order.find((candidate) => candidate !== null) ?? null;
+				? [spentDaily, spentSevenDay, heldSevenDay, spentFiveHour, heldFiveHour]
+				: [
+						spentFiveHour,
+						heldFiveHour,
+						spentSevenDay,
+						heldSevenDay,
+						spentDaily,
+					];
+	return (
+		order.find((candidate) => candidate !== null) ?? heldWithoutReading(account)
+	);
+}
+
+/**
+ * Whether the account is held at its usage ceiling on `window`: the reading
+ * shown for it is at or over the ceiling, or the server reports an
+ * account-wide hold there (its routing view can be newer than `usageData`).
+ */
+function heldAtCeiling(
+	account: AccountResponse,
+	window: "five_hour" | "seven_day",
+): { reason: ExcludedReason; resetMs: number | null } | null {
+	const reason: ExcludedReason =
+		window === "five_hour" ? "five_hour_ceiling" : "seven_day_ceiling";
+	const hold = account.usageCeilingHolds?.find(
+		(h) =>
+			h.reason === "at_ceiling" &&
+			(window === "five_hour"
+				? h.axis === "five_hour"
+				: h.axis === "weekly" || h.axis === "weekly_oauth_apps"),
+	);
+	if (hold) return { reason, resetMs: hold.resetAt };
+	const ceiling = windowCeilingPct(account, window);
+	if (ceiling === null || !account.usageData) return null;
+	const reading =
+		window === "five_hour"
+			? extractFiveHour(account.usageData)
+			: extractSevenDay(account.usageData);
+	return reading?.pct != null && reading.pct >= ceiling
+		? { reason, resetMs: reading.resetMs }
+		: null;
+}
+
+/** An account-wide `usage_unknown` hold: ceilinged, and nothing to read. */
+function heldWithoutReading(
+	account: AccountResponse,
+): { reason: ExcludedReason; resetMs: number | null } | null {
+	const held = account.usageCeilingHolds?.some(
+		(h) => h.reason === "usage_unknown" && h.axis !== "weekly_scoped",
+	);
+	return held ? { reason: "ceiling_usage_unknown", resetMs: null } : null;
 }
 
 /**
@@ -683,11 +769,13 @@ function projectFamilyExhaustion(
 	resetMs: number,
 	observedAtMs: number | null,
 	now: number,
+	targetPct: number | null,
 ): { exhaustsAtMs: number | null; learning: boolean } {
-	if (pct >= 100) return { exhaustsAtMs: null, learning: false };
+	if (pct >= (targetPct ?? 100)) return { exhaustsAtMs: null, learning: false };
 	const estimate = estimateWindowExhaustion(
 		{
 			utilizationPct: pct,
+			targetPct,
 			resetsAtMs: resetMs,
 			windowStartMs: computeWindowStartMs(resetMs, SCOPED_WEEKLY_WINDOW),
 			prediction: null,
@@ -1081,6 +1169,8 @@ export function computeFamilyWeeklyUsage(
 		// One reading time for every scoped window this account reports: they all
 		// come out of the same `usageData` payload.
 		const observedAtMs = usageObservedAtMs(account.usageAsOfIso);
+		// The weekly ceiling caps every scoped window too.
+		const ceilingPct = windowCeilingPct(account, "seven_day");
 
 		// Grouped first so the binding window is chosen by one shared rule rather
 		// than folded in incrementally — see pickBindingScopedLimit.
@@ -1118,6 +1208,7 @@ export function computeFamilyWeeklyUsage(
 					limit.resetsAtMs,
 					observedAtMs,
 					now,
+					ceilingPct,
 				);
 				// ONE unmeasured window withholds the account from this family's
 				// at-risk count: the fold takes the EARLIEST run-out, so an unmeasured
@@ -1130,7 +1221,7 @@ export function computeFamilyWeeklyUsage(
 			bucket.accounts.set(account.id, {
 				accountId: account.id,
 				name: account.name,
-				pct: binding.percent,
+				pct: measuredToCeiling(binding.percent, ceilingPct),
 				resetMs: binding.resetsAtMs,
 				exhaustsAtMs: learning ? null : exhaustsAtMs,
 			});
@@ -1203,6 +1294,10 @@ export function computePoolUsage(
 	// And the server-detected mid-window revision (gift reset / applied credit)
 	// for this window, which re-anchors the lifetime slope's origin.
 	const anchors = new Map<string, UsageBurnAnchor | null>();
+	// The raw reading and ceiling behind each ceilinged contribution, so the
+	// projection runs on the provider's scale to the ceiling: the server
+	// regression's slope is in raw points.
+	const ceilinged = new Map<string, { pct: number; ceilingPct: number }>();
 
 	// Every eligible account with the verdict this pass reached about it, in one
 	// place, and the ONLY place a verdict is recorded. The flat
@@ -1231,6 +1326,8 @@ export function computePoolUsage(
 			continue;
 		}
 
+		const ceilingPct = windowCeilingPct(account, window);
+		const ceilingField = ceilingPct === null ? {} : { ceilingPct };
 		const exclusion =
 			classifyExclusion(account, now) ??
 			classifyQuotaExhaustion(account, window);
@@ -1243,6 +1340,7 @@ export function computePoolUsage(
 				name: account.name,
 				provider: account.provider,
 				pct: null,
+				...ceilingField,
 				state: "exhausted",
 				reason: exclusion.reason,
 				resetMs: exclusion.resetMs,
@@ -1306,7 +1404,8 @@ export function computePoolUsage(
 			accountId: account.id,
 			name: account.name,
 			provider: account.provider,
-			pct: extracted.pct,
+			pct: measuredToCeiling(extracted.pct, ceilingPct),
+			...ceilingField,
 			state: "reporting",
 			reason: null,
 			resetMs: extracted.resetMs,
@@ -1327,6 +1426,9 @@ export function computePoolUsage(
 		);
 		observedAt.set(account.id, observedAtMs);
 		anchors.set(account.id, windowBurnAnchor(account.burnAnchors, window));
+		if (ceilingPct !== null) {
+			ceilinged.set(account.id, { pct: extracted.pct, ceilingPct });
+		}
 	}
 
 	const { contributing, exhausted, excluded } = projectAccountBars(accountBars);
@@ -1363,9 +1465,11 @@ export function computePoolUsage(
 	const learning: PoolUsageLearning[] = [];
 	for (const c of contributing) {
 		if (c.resetMs == null) continue;
+		const raw = ceilinged.get(c.accountId);
 		const estimate = estimateWindowExhaustion(
 			{
-				utilizationPct: c.pct,
+				utilizationPct: raw?.pct ?? c.pct,
+				targetPct: raw?.ceilingPct ?? null,
 				resetsAtMs: c.resetMs,
 				windowStartMs: computeWindowStartMs(c.resetMs, window),
 				windowKind: window,

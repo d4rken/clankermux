@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ScopedFamilyLimit } from "@clankermux/core";
 import type { AccountResponse } from "@clankermux/types";
+import { computeFiveHourPacing } from "../five-hour-pacing";
 import {
 	computeFamilyWeeklyUsage,
 	computePoolUsage,
@@ -2806,5 +2807,215 @@ describe("the daily window", () => {
 		const fiveHour = computePoolUsage([devin(null, null)], "five_hour", NOW);
 		expect(fiveHour.classes).toEqual([]);
 		expect(fiveHour.fallback.map((f) => f.provider)).toEqual(["devin"]);
+	});
+});
+
+describe("usage ceilings", () => {
+	const HOUR = 3_600_000;
+	const fiveHourReset = new Date(NOW + 2 * HOUR).toISOString();
+	const weeklyReset = new Date(NOW + 4 * 86_400_000).toISOString();
+
+	function ceilinged(
+		name: string,
+		fiveHour: number,
+		weekly: number,
+		usageCeilings: AccountResponse["usageCeilings"],
+		partial: Partial<AccountResponse> = {},
+	): AccountResponse {
+		return mkAccount({
+			name,
+			provider: "anthropic",
+			usageAsOfIso: new Date(NOW).toISOString(),
+			usageData: {
+				five_hour: { utilization: fiveHour, resets_at: fiveHourReset },
+				seven_day: { utilization: weekly, resets_at: weeklyReset },
+			} as never,
+			usageCeilings,
+			...partial,
+		});
+	}
+
+	it("measures a ceilinged reading to its ceiling", () => {
+		const result = computePoolUsage(
+			[
+				ceilinged("lent", 10, 30, { fiveHourPct: null, weeklyPct: 60 }),
+				ceilinged("own", 10, 40, { fiveHourPct: null, weeklyPct: null }),
+			],
+			"seven_day",
+			NOW,
+		);
+		const bars = result.classes[0].accounts;
+		const lent = bars.find((b) => b.accountId === "lent");
+		expect(lent?.pct).toBe(50);
+		expect(lent?.ceilingPct).toBe(60);
+		expect(lent?.windowReading?.pct).toBe(50);
+		const own = bars.find((b) => b.accountId === "own");
+		expect(own?.pct).toBe(40);
+		expect(own?.ceilingPct).toBeUndefined();
+		// 30 of 60 is less room than 40 of 100.
+		expect(result.classes[0].leastUsed?.accountId).toBe("own");
+	});
+
+	it("leaves a window without a ceiling on its own scale", () => {
+		const result = computePoolUsage(
+			[ceilinged("lent", 10, 30, { fiveHourPct: null, weeklyPct: 60 })],
+			"five_hour",
+			NOW,
+		);
+		expect(result.contributing[0].pct).toBe(10);
+	});
+
+	it("holds an account at its ceiling as spent on that window", () => {
+		const accounts = [
+			ceilinged("held", 55, 20, { fiveHourPct: 50, weeklyPct: null }),
+		];
+		const five = computePoolUsage(accounts, "five_hour", NOW);
+		expect(five.contributing).toEqual([]);
+		expect(five.exhausted).toEqual([
+			{
+				accountId: "held",
+				name: "held",
+				reason: "five_hour_ceiling",
+				resetMs: Date.parse(fiveHourReset),
+			},
+		]);
+		expect(willRunOutCount(five, "five_hour").spent).toBe(1);
+		// Held on either window, like a real spend; the reason names the cause.
+		const seven = computePoolUsage(accounts, "seven_day", NOW);
+		expect(seven.exhausted[0]?.reason).toBe("five_hour_ceiling");
+		expect(willRunOutCount(seven, "seven_day").spent).toBe(0);
+	});
+
+	it("reports a real spend ahead of a ceiling on the same window", () => {
+		const result = computePoolUsage(
+			[ceilinged("spent", 100, 20, { fiveHourPct: 50, weeklyPct: null })],
+			"five_hour",
+			NOW,
+		);
+		expect(result.exhausted[0]?.reason).toBe("five_hour_exhausted");
+	});
+
+	it("takes the server's hold when the shown reading is still under", () => {
+		const result = computePoolUsage(
+			[
+				ceilinged(
+					"header-held",
+					20,
+					58,
+					{ fiveHourPct: null, weeklyPct: 60 },
+					{
+						usageCeilingHolds: [
+							{
+								axis: "weekly",
+								family: null,
+								reason: "at_ceiling",
+								ceilingPct: 60,
+								utilizationPct: 61,
+								resetAt: NOW + 86_400_000,
+							},
+						],
+					},
+				),
+			],
+			"seven_day",
+			NOW,
+		);
+		expect(result.exhausted[0]).toMatchObject({
+			reason: "seven_day_ceiling",
+			resetMs: NOW + 86_400_000,
+		});
+	});
+
+	it("holds a ceilinged account without a usable reading", () => {
+		const result = computePoolUsage(
+			[
+				ceilinged(
+					"blind",
+					20,
+					20,
+					{ fiveHourPct: 50, weeklyPct: null },
+					{
+						usageCeilingHolds: [
+							{
+								axis: "five_hour",
+								family: null,
+								reason: "usage_unknown",
+								ceilingPct: 50,
+								utilizationPct: null,
+								resetAt: null,
+							},
+						],
+					},
+				),
+			],
+			"five_hour",
+			NOW,
+		);
+		expect(result.exhausted[0]).toMatchObject({
+			reason: "ceiling_usage_unknown",
+			resetMs: null,
+		});
+	});
+
+	it("projects a ceilinged account to its ceiling", () => {
+		// Three of five hours elapsed at 30%: 10 %/h reaches 100 long after the
+		// reset, and 40 in an hour, before it.
+		const uncapped = computePoolUsage(
+			[ceilinged("lent", 30, 10, { fiveHourPct: null, weeklyPct: null })],
+			"five_hour",
+			NOW,
+		);
+		expect(uncapped.atRisk).toEqual([]);
+		const result = computePoolUsage(
+			[ceilinged("lent", 30, 10, { fiveHourPct: 40, weeklyPct: null })],
+			"five_hour",
+			NOW,
+		);
+		expect(result.atRisk).toHaveLength(1);
+		expect(result.atRisk[0].pct).toBe(75);
+		expect(result.atRisk[0].exhaustsAtMs).toBeCloseTo(NOW + HOUR, -3);
+	});
+
+	it("measures family windows to the weekly ceiling", () => {
+		const reset = NOW + 3 * 86_400_000;
+		const result = computeFamilyWeeklyUsage(
+			[
+				mkAccount({
+					name: "lent",
+					provider: "anthropic",
+					usageCeilings: { fiveHourPct: null, weeklyPct: 50 },
+					usageData: {
+						limits: [
+							{
+								kind: "weekly_scoped",
+								group: "weekly",
+								percent: 50,
+								resets_at: new Date(reset).toISOString(),
+								scope: { model: { id: "fable", display_name: "Fable" } },
+								is_active: true,
+							},
+						],
+					} as never,
+				}),
+			],
+			NOW,
+		);
+		expect(result[0].accounts[0].pct).toBe(100);
+		expect(result[0].exhaustedCount).toBe(1);
+	});
+
+	it("counts a weekly-ceiling hold as no 5h lift", () => {
+		const accounts = [
+			ceilinged("held", 55, 65, { fiveHourPct: 50, weeklyPct: 60 }),
+			ceilinged("waiting", 55, 20, { fiveHourPct: 50, weeklyPct: null }),
+		];
+		const pacing = computeFiveHourPacing(
+			computePoolUsage(accounts, "five_hour", NOW),
+			computePoolUsage(accounts, "seven_day", NOW),
+			NOW,
+		);
+		expect(pacing.waiting).toBe(1);
+		expect(pacing.classes[0].unavailable).toBe(1);
+		expect(pacing.nextLiftMs).toBe(Date.parse(fiveHourReset));
 	});
 });

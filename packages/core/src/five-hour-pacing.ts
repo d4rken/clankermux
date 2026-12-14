@@ -83,9 +83,16 @@ export function computeFiveHourPacing(
 	sevenDay: PoolUsageResult,
 	now: number,
 ): FiveHourPacing {
+	// Held at a weekly ceiling, or with no reading under one, is no nearer a
+	// lift at the 5h reset than spent.
 	const weeklySpent = new Set(
 		sevenDay.exhausted
-			.filter((e) => e.reason === "seven_day_exhausted")
+			.filter(
+				(e) =>
+					e.reason === "seven_day_exhausted" ||
+					e.reason === "seven_day_ceiling" ||
+					e.reason === "ceiling_usage_unknown",
+			)
 			.map((e) => e.accountId),
 	);
 	const atRisk = new Set(fiveHour.atRisk.map((a) => a.accountId));
@@ -122,7 +129,9 @@ export function computeFiveHourPacing(
 				continue;
 			}
 			const heldByFiveHourAlone =
-				bar.reason === "five_hour_exhausted" && !weeklySpent.has(bar.accountId);
+				(bar.reason === "five_hour_exhausted" ||
+					bar.reason === "five_hour_ceiling") &&
+				!weeklySpent.has(bar.accountId);
 			if (!heldByFiveHourAlone) {
 				unavailable++;
 				continue;
