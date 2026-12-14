@@ -106,9 +106,10 @@ ingest header uses, so a tag that can be stored can always be searched for.
 
 ## Project names
 
-Send `x-clankermux-project` on `POST /v1/messages` or
-`/v1/messages/count_tokens` to name the request's project yourself, instead
-of leaving the proxy to infer it from the prompt.
+Send `x-clankermux-project` on a Messages request (`POST /v1/messages`,
+`/v1/messages/count_tokens`), or on a Responses or Chat Completions request
+that the proxy serves through its Messages pipeline, to name the request's
+project yourself instead of leaving the proxy to infer it from the prompt.
 
 - 1 to 64 printable US-ASCII characters (0x20 to 0x7E), not starting with `.`.
   Spaces, slashes, dots and mixed case are kept: `acme/Web App-6JQQAW` is

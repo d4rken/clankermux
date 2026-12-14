@@ -29,6 +29,11 @@
  *            that happens to equal a junk entry is authoritative, e.g. a
  *            genuine cwd of /workspace/projects).
  *
+ * Rows attributed to a client header or inherited from a session are excluded
+ * from all three passes (NOT_CLIENT_NAMED). Pass A also keeps a row from before
+ * attribution sources were stored when its decoded payload shows the legacy
+ * `x-project` header produced the stored name; Pass C then leaves it alone.
+ *
  * Deep imports below are intentional: `decodeStoredPayloadText` is deliberately not
  * exported from the @clankermux/database package barrel (it is an internal
  * concern of payload storage), and the extractor/sanitizer live in
@@ -55,7 +60,10 @@ import {
 	PayloadDecryptError,
 	payloadColumnSql,
 } from "../packages/database/src/payload-encryption";
-import { extractProjectFromRequest } from "../packages/proxy/src/project-extraction";
+import {
+	extractProjectFromRequest,
+	normalizeProjectCandidate,
+} from "../packages/proxy/src/project-extraction";
 import { sanitizeProjectName } from "../packages/proxy/src/project-name";
 import type { RequestJsonBody } from "../packages/proxy/src/request-body-context";
 
@@ -72,11 +80,15 @@ const JUNK_PROJECT_VALUES = [
 	"User's Current Configuration",
 ];
 /**
- * A project the client named in its header is exactly what it sent, and the
- * client may rename it in place afterwards. Re-deriving it from the stored
- * payload, or running it through the prompt-capture cleanup, would undo both.
+ * A header-named project is stored exactly as the client sent it, and the
+ * session cache copies it onto later requests as `session_inherited`. The
+ * prompt-capture cleanup would turn `acme/eggshell-ABC123` into `acme/egg`,
+ * so no pass touches either kind of row.
  */
-const NOT_CLIENT_HEADER = "project_attribution_source IS NOT 'header'";
+const NOT_CLIENT_NAMED =
+	"project_attribution_source IS NOT 'header' AND project_attribution_source IS NOT 'session_inherited'";
+/** Read only to recognise rows from before attribution sources were stored. */
+const LEGACY_PROJECT_HEADER = "x-project";
 const SAMPLE_LIMIT = 15;
 // Sentinel for NULL payload timestamps in keyset pagination: NULLs sort as
 // "oldest" (real timestamps are positive ms-epoch values).
@@ -138,7 +150,8 @@ interface PassACounters {
 	changed: number;
 	unchanged: number;
 	skippedNoBody: number;
-	skippedHeader: number;
+	skippedClientNamed: number;
+	keptLegacyHeader: number;
 	failDecrypt: number;
 	failEnvelopeJson: number;
 	failBodyBase64: number;
@@ -181,7 +194,7 @@ function runPassB(db: Database, dryRun: boolean): PassBResult {
 	const distinct = db
 		.query<{ project: string }, []>(
 			`SELECT DISTINCT project FROM requests
-			 WHERE project IS NOT NULL AND ${NOT_CLIENT_HEADER}`,
+			 WHERE project IS NOT NULL AND ${NOT_CLIENT_NAMED}`,
 		)
 		.all();
 
@@ -197,12 +210,12 @@ function runPassB(db: Database, dryRun: boolean): PassBResult {
 	let rowsChanged = 0;
 
 	const countStmt = db.query<{ n: number }, [string]>(
-		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
+		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_NAMED}`,
 	);
 	const updateStmt = dryRun
 		? null
 		: db.query(
-				`UPDATE requests SET project = ? WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
+				`UPDATE requests SET project = ? WHERE project = ? AND ${NOT_CLIENT_NAMED}`,
 			);
 
 	if (dryRun) {
@@ -271,7 +284,8 @@ async function runPassA(
 		changed: 0,
 		unchanged: 0,
 		skippedNoBody: 0,
-		skippedHeader: 0,
+		skippedClientNamed: 0,
+		keptLegacyHeader: 0,
 		failDecrypt: 0,
 		failEnvelopeJson: 0,
 		failBodyBase64: 0,
@@ -349,9 +363,8 @@ async function runPassA(
 		for (const row of rows) {
 			counters.examined++;
 
-			// Excluded from every pass (see NOT_CLIENT_HEADER).
-			if (row.source === "header") {
-				counters.skippedHeader++;
+			if (row.source === "header" || row.source === "session_inherited") {
+				counters.skippedClientNamed++;
 				continue;
 			}
 
@@ -391,6 +404,32 @@ async function runPassA(
 			) {
 				counters.failEnvelopeJson++;
 				continue;
+			}
+
+			// Named by a client through the unprefixed header, which the live
+			// extractor no longer reads, on a row from before attribution sources
+			// were stored. Checked before the body guards so a capture-capped row
+			// is kept too, and only when the header really produced the stored name.
+			if (row.source === null && row.project !== null) {
+				let legacyProject: string | null = null;
+				try {
+					legacyProject = normalizeProjectCandidate(
+						new Headers(envelope.request.headers ?? {}).get(
+							LEGACY_PROJECT_HEADER,
+						),
+					);
+				} catch {
+					// Unusable stored headers: nothing to match.
+				}
+				if (legacyProject !== null && legacyProject === row.project) {
+					counters.keptLegacyHeader++;
+					derivedIds.add(row.id);
+					derivedByPostBValue.set(
+						row.project,
+						(derivedByPostBValue.get(row.project) ?? 0) + 1,
+					);
+					continue;
+				}
 			}
 
 			const rawBody = envelope.request.body;
@@ -441,18 +480,6 @@ async function runPassA(
 				newSource = extracted.source;
 			} catch {
 				counters.failOther++;
-				continue;
-			}
-
-			// Never null out a project that was INHERITED from the session cache.
-			// Re-derivation runs the anchored tiers only; session inheritance is
-			// in-memory state that no longer exists, so a sidechain or title
-			// request legitimately attributed at the time re-derives to nothing.
-			// Overwriting it would delete correct data, which is the one thing a
-			// repair pass must not do.
-			if (newProject === null && row.source === "session_inherited") {
-				counters.unchanged++;
-				derivedIds.add(row.id);
 				continue;
 			}
 
@@ -539,7 +566,7 @@ function runPassC(
 		const nullStmt = db.query(
 			`UPDATE requests SET project = NULL
 			 WHERE project = ?
-			   AND ${NOT_CLIENT_HEADER}
+			   AND ${NOT_CLIENT_NAMED}
 			   AND id NOT IN (SELECT id FROM backfill_pass_a)`,
 		);
 		const applyJunk = db.transaction(() => {
@@ -567,12 +594,12 @@ function runPassC(
 	// are payload-authoritative).
 	const junkSet = new Set<string>(JUNK_PROJECT_VALUES);
 	const countStmt = db.query<{ n: number }, [string]>(
-		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_HEADER}`,
+		`SELECT COUNT(*) AS n FROM requests WHERE project = ? AND ${NOT_CLIENT_NAMED}`,
 	);
 	const distinct = db
 		.query<{ project: string }, []>(
 			`SELECT DISTINCT project FROM requests
-			 WHERE project IS NOT NULL AND ${NOT_CLIENT_HEADER}`,
+			 WHERE project IS NOT NULL AND ${NOT_CLIENT_NAMED}`,
 		)
 		.all();
 
@@ -641,7 +668,8 @@ async function main(): Promise<void> {
 		console.log(
 			`  examined: ${c.examined}, ${options.dryRun ? "would change" : "changed"}: ${c.changed}, ` +
 				`unchanged: ${c.unchanged}, skipped (no stored body): ${c.skippedNoBody}, ` +
-				`skipped (client header): ${c.skippedHeader}`,
+				`skipped (header or inherited): ${c.skippedClientNamed}, ` +
+				`kept (legacy x-project): ${c.keptLegacyHeader}`,
 		);
 		console.log(
 			`  failures — decrypt: ${c.failDecrypt}, envelope JSON: ${c.failEnvelopeJson}, ` +
@@ -674,4 +702,4 @@ async function main(): Promise<void> {
 	}
 }
 
-await main();
+if (import.meta.main) await main();

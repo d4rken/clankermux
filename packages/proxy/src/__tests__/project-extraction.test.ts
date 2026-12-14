@@ -1183,6 +1183,7 @@ describe("extractProjectFromRequest", () => {
 			source: "header",
 		});
 	});
+
 	it("ignores the unprefixed x-project header", () => {
 		const headers = new Headers({ "x-project": "legacy-proj" });
 		expect(
