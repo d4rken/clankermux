@@ -45,6 +45,7 @@ export {
 export {
 	type AttemptFailure,
 	attemptFailureOf,
+	attemptSentNothing,
 	type ContextWindowExcludedBackend,
 	createContextWindowExceededResponse,
 	createPinnedTargetUnavailableResponse,

@@ -509,6 +509,7 @@ describe("createRecoveryHolds", () => {
 			holds.noteOverloadSuppression(account, {
 				kind: "overload_suppressed",
 				until,
+				dispatched: false,
 			});
 			expect(holds.overloadSuppressedAttempts).toHaveLength(1);
 			expect(holds.overloadSuppressedAttempts[0]).toEqual({ account, until });
@@ -900,7 +901,11 @@ describe("isOrdinaryAttemptFailure", () => {
 			isOrdinaryAttemptFailure({ kind: "overload_529", cooldownUntil: 1 }),
 		).toBe(false);
 		expect(
-			isOrdinaryAttemptFailure({ kind: "overload_suppressed", until: null }),
+			isOrdinaryAttemptFailure({
+				kind: "overload_suppressed",
+				until: null,
+				dispatched: false,
+			}),
 		).toBe(false);
 	});
 
@@ -1037,7 +1042,11 @@ describe("isAccountWideFailure", () => {
 			isAccountWideFailure({ kind: "overload_529", cooldownUntil: 1 }),
 		).toBe(false);
 		expect(
-			isAccountWideFailure({ kind: "overload_suppressed", until: null }),
+			isAccountWideFailure({
+				kind: "overload_suppressed",
+				until: null,
+				dispatched: false,
+			}),
 		).toBe(false);
 	});
 

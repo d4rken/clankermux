@@ -225,7 +225,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 			recorded.push(error);
 		},
 		// No real upstream attempt is made through this harness.
-		getUpstreamAttempts: () => 0,
+		getDispatchedAttempts: () => 0,
 		createProviderOverloadedResponse: async () =>
 			new Response("{}", { status: 529 }),
 		logFinalOrderOnce: () => {},

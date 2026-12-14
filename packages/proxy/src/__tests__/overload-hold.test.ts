@@ -866,6 +866,37 @@ describe("transparent overload hold", () => {
 		expect(res.status).toBe(200);
 		expect(fetchCalls).toBe(1);
 	}, 15_000);
+
+	it("records the recovered send as the request's first dispatch after a refused probe admission", async () => {
+		let fetchCalls = 0;
+		globalThis.fetch = upstreamOnlyFetch(async () => {
+			fetchCalls++;
+			return ok200(MODEL);
+		}) as never;
+
+		await tripToHalfOpen();
+		const token = leaseProbeExternally();
+		const ctx = makeContext([makeAccount()]);
+
+		const p = callHandleProxy(
+			modelRequest(MODEL),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+		await sleep(200);
+		expect(fetchCalls).toBe(0);
+		completeProviderOverloadProbe(token, "recovered");
+		const res = await p;
+
+		expect(res.status).toBe(200);
+		expect(fetchCalls).toBe(1);
+		const begin = (
+			ctx.requestRecorder as unknown as { begin: ReturnType<typeof mock> }
+		).begin.mock.calls as unknown[][];
+		expect(begin).toHaveLength(1);
+		// The refused admission sent nothing, so it precedes no dispatch.
+		expect(begin[0][0]).toMatchObject({ failoverAttempts: 0 });
+	}, 15_000);
 });
 
 describe("overload hold budget selection", () => {

@@ -155,12 +155,12 @@ export interface ZeroAccountsOutcomeDeps {
 		opts?: { failoverAttempts?: number },
 	) => Promise<Response>;
 	/**
-	 * handleProxy's live count of real upstream attempts. Read at the moment a
+	 * handleProxy's live count of dispatched upstream attempts. Read when a
 	 * terminal fires, NOT captured at construction: the holds below make wake
 	 * attempts through the counted probe gate, so a zero-accounts request can
 	 * reach its terminal having genuinely tried upstream several times.
 	 */
-	getUpstreamAttempts: () => number;
+	getDispatchedAttempts: () => number;
 	/**
 	 * handleProxy's once-per-request post-gate routing log. Called from every
 	 * admission point here, exactly as it is from the ones outside.
@@ -213,7 +213,7 @@ export async function resolveZeroAccountsOutcome(
 		holds,
 		recordSyntheticErrorResponse,
 		createProviderOverloadedResponse,
-		getUpstreamAttempts,
+		getDispatchedAttempts,
 		logFinalOrderOnce,
 		attemptThroughProbeGate,
 		noteAttemptOutcome,
@@ -662,7 +662,7 @@ export async function resolveZeroAccountsOutcome(
 				await recordSyntheticErrorResponse(
 					contextWindowTerminal,
 					"context_window_exceeded",
-					{ failoverAttempts: getUpstreamAttempts() },
+					{ failoverAttempts: getDispatchedAttempts() },
 				);
 			}
 			return contextWindowTerminal;
@@ -807,7 +807,7 @@ export async function resolveZeroAccountsOutcome(
 		]);
 		if (!req.signal.aborted) {
 			await recordSyntheticErrorResponse(throttledResponse, "usage_throttled", {
-				failoverAttempts: getUpstreamAttempts(),
+				failoverAttempts: getDispatchedAttempts(),
 			});
 		}
 		return throttledResponse;
@@ -832,7 +832,7 @@ export async function resolveZeroAccountsOutcome(
 		if (held) return held;
 		return await createProviderOverloadedResponse(
 			holds.refreshOverloadUntils(providerOverloadedAccounts),
-			{ failoverAttempts: getUpstreamAttempts() },
+			{ failoverAttempts: getDispatchedAttempts() },
 		);
 	}
 
@@ -857,7 +857,7 @@ export async function resolveZeroAccountsOutcome(
 			Date.now(),
 		);
 		await recordSyntheticErrorResponse(ceilingResponse, USAGE_CEILING_LABEL, {
-			failoverAttempts: getUpstreamAttempts(),
+			failoverAttempts: getDispatchedAttempts(),
 		});
 		return ceilingResponse;
 	}

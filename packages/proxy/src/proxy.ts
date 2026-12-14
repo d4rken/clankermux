@@ -31,6 +31,7 @@ import { codexTransientHoldTotalBudgetMs } from "./codex-transient-hold";
 import { attachRequestId } from "./error-request-id";
 import { isFamilyWeeklyMemoExhausted } from "./family-weekly-memo";
 import {
+	attemptSentNothing,
 	BURST_RETRY_MAX_USAGE_AGE_MS,
 	ERROR_MESSAGES,
 	isAnthropicBurstThrottleActive,
@@ -683,6 +684,12 @@ async function handleIngestedProxy(
 	// neither `recordSyntheticErrorResponse`'s hardcoded 0 nor the candidate-list
 	// length the thrown message quotes.
 	let upstreamAttempts = 0;
+	// Those attempts that sent something: the request's `failoverAttempts`.
+	// Every refusal before the send (a usage ceiling, a refused overload
+	// probe admission) is taken back out of it; only a ceiling refusal also
+	// leaves `upstreamAttempts`, whose terminals judge the attempts that
+	// stopped at the upstream or its translator.
+	let dispatchedAttempts = 0;
 	// Every attempt admitted past the probe gate, those of them the usage
 	// ceiling refused before anything was sent, and whether a candidate was
 	// passed over behind another request's recovery probe. A refusal that sent
@@ -712,6 +719,7 @@ async function handleIngestedProxy(
 		outcome: ProxyAttemptOutcome,
 		account: Account,
 	): void => {
+		if (attemptSentNothing(outcome)) dispatchedAttempts--;
 		if (outcome.kind === "invalid_request") {
 			untranslatableAttempts++;
 			untranslatableAccountIds.add(account.id);
@@ -749,7 +757,8 @@ async function handleIngestedProxy(
 			requestMeta,
 			account,
 			() => {
-				const precedingAttempts = upstreamAttempts;
+				const precedingAttempts = dispatchedAttempts;
+				dispatchedAttempts++;
 				upstreamAttempts++;
 				admittedAttempts++;
 				return attempt(precedingAttempts);
@@ -810,7 +819,7 @@ async function handleIngestedProxy(
 			holds,
 			recordSyntheticErrorResponse,
 			createProviderOverloadedResponse,
-			getUpstreamAttempts: () => upstreamAttempts,
+			getDispatchedAttempts: () => dispatchedAttempts,
 			logFinalOrderOnce,
 			attemptThroughProbeGate: countedAttemptThroughProbeGate,
 			noteAttemptOutcome,
@@ -1364,7 +1373,7 @@ async function handleIngestedProxy(
 		cacheBodyStore.discardStaged(requestMeta.id);
 		return await createProviderOverloadedResponse(
 			holds.refreshOverloadUntils(holds.overloadSuppressedAttempts),
-			{ failoverAttempts: upstreamAttempts },
+			{ failoverAttempts: dispatchedAttempts },
 		);
 	}
 
@@ -1427,7 +1436,7 @@ async function handleIngestedProxy(
 			ctx.requestRecorder.hasRecord(requestMeta.id),
 			(label) =>
 				recordSyntheticErrorResponse(response, label, {
-					failoverAttempts: upstreamAttempts,
+					failoverAttempts: dispatchedAttempts,
 				}),
 		);
 		return response;
@@ -1484,7 +1493,7 @@ async function handleIngestedProxy(
 			{ status, headers: { "Content-Type": "application/json" } },
 		);
 		await recordSyntheticErrorResponse(terminalResponse, label, {
-			failoverAttempts: upstreamAttempts,
+			failoverAttempts: dispatchedAttempts,
 		});
 	};
 

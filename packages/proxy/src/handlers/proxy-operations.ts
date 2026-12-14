@@ -315,6 +315,8 @@ export function reportAbandonedRateLimitedBody(
  *                         (`until` null). The outer loop treats it as failover;
  *                         a suppressed-only exhaustion must surface the 529
  *                         provider-overloaded terminal, not ALL_ACCOUNTS_FAILED.
+ *                         `dispatched` says whether an earlier send of this
+ *                         attempt reached the upstream (a same-account retry).
  *  - `other`           — any other null-return failover not covered above.
  */
 export type ProxyAttemptOutcome =
@@ -328,7 +330,7 @@ export type ProxyAttemptOutcome =
 	| { kind: "auth" }
 	| { kind: "org_permission_denied" }
 	| { kind: "overload_529"; cooldownUntil?: number }
-	| { kind: "overload_suppressed"; until: number | null }
+	| { kind: "overload_suppressed"; until: number | null; dispatched: boolean }
 	| { kind: "model_not_found" }
 	| { kind: "model_route_restricted" }
 	/** The model exists, but the account plan cannot serve it. */
@@ -400,6 +402,22 @@ export function attemptFailureOf(
 	if (outcome.kind !== "usage_ceiling") return outcome;
 	if (!outcome.dispatched) return null;
 	return outcome.priorFailure ?? { kind: "other" };
+}
+
+/**
+ * Whether the attempt ended before anything of it reached the upstream: it
+ * is then no dispatched attempt of the request, though it was still admitted.
+ */
+export function attemptSentNothing(outcome: ProxyAttemptOutcome): boolean {
+	switch (outcome.kind) {
+		case "usage_ceiling":
+		case "overload_suppressed":
+			return !outcome.dispatched;
+		case "network_error":
+			return outcome.beforeDispatch === true;
+		default:
+			return false;
+	}
 }
 
 /**
@@ -1950,6 +1968,7 @@ export async function proxyWithAccount(
 				return await fail({
 					kind: "overload_suppressed",
 					until: overloadAdmission.until,
+					dispatched: options?.priorFailure !== undefined,
 				});
 			}
 			overloadProbeToken = overloadAdmission.token;
@@ -3815,7 +3834,9 @@ export async function proxyWithAccount(
 					? { kind: "invalid_request", message: err.message }
 					: {
 							kind: "network_error",
-							...(!attemptAudit.id ? { beforeDispatch: true } : {}),
+							...(!attemptAudit.id && options?.priorFailure === undefined
+								? { beforeDispatch: true }
+								: {}),
 						};
 		const abandonedInFlight =
 			abortedAtThrow &&
