@@ -158,6 +158,18 @@ export async function recordRouteRejection(
 	});
 }
 
+/** Sends of each request that passed every check here and went to the wire. */
+const upstreamSends = new WeakMap<RequestMeta, number>();
+
+/**
+ * How many sends this request committed to the upstream, across every
+ * account, stage, hold and same-account retry: one per `upstream_send` attempt
+ * row. A terminal that says nothing was sent holds only while this is zero.
+ */
+export function upstreamSendCount(meta: RequestMeta): number {
+	return upstreamSends.get(meta) ?? 0;
+}
+
 /** Every client inference send (including retries and force) must pass here. */
 export async function sendAuthorizedRequest(
 	request: Request,
@@ -327,22 +339,6 @@ export async function sendAuthorizedRequest(
 				throw new RoutingPolicyError("Unexpected Devin local response");
 			}
 		}
-		// Judged on the account as it stands now, against the model this send
-		// carries, so a ceiling set or reached since selection stops every send:
-		// the first, a repair or resend after it, and a bridged turn. A local
-		// answer spends nothing and is never held.
-		if (!synthetic) {
-			const ceiling = resolveUsageCeiling(
-				current,
-				usageCeilingRequestFamily(target.upstreamModel),
-			);
-			if (ceiling && !ceiling.eligible)
-				throw new UsageCeilingError(
-					ceiling.requestBlockers,
-					ceiling.recoveryAtMs,
-					usageCeilingsOf(current),
-				);
-		}
 		if (synthetic && transport)
 			throw new RoutingPolicyError("Unexpected local inference response");
 		if (synthetic) {
@@ -365,10 +361,33 @@ export async function sendAuthorizedRequest(
 					? "local_success"
 					: "local_reject";
 		} else {
-			attempt.outgoing_model =
+			const outgoingModel =
 				account.provider === "devin" && devinProvenance?.kind === "inference"
 					? devinProvenance.model
 					: await enforceOutgoingModel(request, target.upstreamModel);
+			// The last read before the wire, after every await above: a ceiling
+			// set or reached since selection stops every send (the first, a
+			// repair or resend after it, a bridged turn), and so does a disable or
+			// an identity change that landed while this send was being prepared.
+			// A local answer spends nothing and is never held.
+			const latest = await ctx.dbOps.getAccount(account.id);
+			if (latest?.disabled)
+				throw new RoutingPolicyError("Account was disabled before dispatch");
+			if (!latest || !route.target(latest))
+				throw new RoutingPolicyError(
+					"Destination identity changed before dispatch",
+				);
+			const ceiling = resolveUsageCeiling(
+				latest,
+				usageCeilingRequestFamily(target.upstreamModel),
+			);
+			if (ceiling && !ceiling.eligible)
+				throw new UsageCeilingError(
+					ceiling.requestBlockers,
+					ceiling.recoveryAtMs,
+					usageCeilingsOf(latest),
+				);
+			attempt.outgoing_model = outgoingModel;
 			attempt.kind = "upstream_send";
 			const ignored =
 				chat && chatCapability
@@ -379,6 +398,8 @@ export async function sendAuthorizedRequest(
 		await ctx.dbOps.routing.recordAttempt(attempt);
 		recorded = true;
 		if (audit) audit.id = attempt.id;
+		if (attempt.kind === "upstream_send")
+			upstreamSends.set(meta, upstreamSendCount(meta) + 1);
 		noteSdkBridgeInnerSend(meta, account.id);
 		if (
 			attempt.kind === "upstream_send" &&

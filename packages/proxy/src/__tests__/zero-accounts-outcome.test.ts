@@ -169,7 +169,10 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 		familyWeeklyExcludedAccounts,
 		familyWeeklyPacedAccounts,
 		usageCeilingExcludedAccounts: [],
-		isUsageCeilingBlocked: () => false,
+		isUsageCeilingHeld: () => false,
+		excludeIfUsageCeilingHeld: () => false,
+		fitsContextUnmargined: () => true,
+		stoppedOtherThanByUsageCeiling: () => false,
 		softDemotionReasons: new Map<string, string>(),
 	} as unknown as AdmissionGates;
 
@@ -229,6 +232,8 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 			response: await attempt(),
 			suppressed: false,
 		}),
+		noteAttemptOutcome: () => {},
+		attemptsStoppedOtherwise: () => false,
 	};
 
 	const targets = new Map(

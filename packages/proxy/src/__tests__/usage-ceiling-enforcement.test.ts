@@ -14,6 +14,7 @@ import {
 	expect,
 	it,
 	mock,
+	spyOn,
 } from "bun:test";
 import { handleResponsesRequest } from "@clankermux/openai-responses-adapter";
 import { usageCache } from "@clankermux/providers";
@@ -299,6 +300,7 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		const row = routingAttempts(ctx).find((a) => a.account_id === account.id);
 		expect(row).toMatchObject({
 			kind: "local_reject",
+			outgoing_model: null,
 			status: 429,
 			error: "usage_ceiling",
 		});
@@ -374,14 +376,15 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		expect(labels(ctx)).toEqual(["all_accounts_failed"]);
 	});
 
-	it("answers for a pool the ceiling emptied alongside a family wall", async () => {
+	it("lets a family wall answer for a pool it emptied alongside the ceiling, naming the held account", async () => {
 		const capped = makeAccount({
 			name: "Owner",
 			api_key: "key-capped",
 			usage_ceiling_5h_pct: 60,
 		});
 		const spent = makeAccount({ name: "Spent", api_key: "key-spent" });
-		seedUsage(capped.id, 70, 10);
+		const ceilingResetMs = Date.now() + 2 * HOUR;
+		seedUsage(capped.id, 70, 10, { fiveHourResetMs: ceilingResetMs });
 		seedUsage(spent.id, 2, 60, {
 			limits: [
 				{
@@ -401,8 +404,95 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		expect(sends).toEqual([]);
 		expect(response.status).toBe(429);
 		expect(response.headers.get("x-clankermux-pool-status")).toBe(
-			"usage-ceiling",
+			"family-weekly-exhausted",
 		);
+		// The held account recovers first, so it dates the retry advice.
+		const body = (await response.json()) as {
+			error: { message: string; earliest_known_reset_at: string };
+		};
+		expect(body.error.earliest_known_reset_at).toBe(iso(ceilingResetMs));
+		expect(body.error.message).toContain("usage ceiling");
+		expect(body.error.message).toContain("Owner");
+		expect(body.error.message).not.toContain("All available accounts");
+		expect(labels(ctx)).toEqual(["family_weekly_exhausted"]);
+	});
+
+	it("answers a mix of a held account and a cooling one with the pool terminal", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const cooling = makeAccount({
+			name: "Cooling",
+			api_key: "key-cooling",
+			rate_limited_until: Date.now() + 10 * 60_000,
+		});
+		seedUsage(capped.id, 70, 10);
+		seedUsage(cooling.id, 10, 10);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, cooling]);
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(503);
+		expect(isUsageCeilingResponse(response)).toBe(false);
+		const body = (await response.json()) as {
+			error: { accounts: Array<{ name: string; reason: string }> };
+		};
+		expect(
+			Object.fromEntries(body.error.accounts.map((a) => [a.name, a.reason])),
+		).toEqual({ Owner: "usage_ceiling", Cooling: "rate_limited" });
+		expect(labels(ctx)).toEqual(["pool_exhausted"]);
+	});
+
+	it("answers the ceiling 429 when the cooling account is held at its ceiling too", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const cooling = makeAccount({
+			name: "Cooling",
+			api_key: "key-cooling",
+			rate_limited_until: Date.now() + 10 * 60_000,
+			usage_ceiling_weekly_pct: 50,
+		});
+		seedUsage(capped.id, 70, 10);
+		seedUsage(cooling.id, 10, 55);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, cooling]);
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(isUsageCeilingResponse(response)).toBe(true);
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.excluded_accounts.map((e) => e.name).sort()).toEqual([
+			"Cooling",
+			"Owner",
+		]);
+		expect(labels(ctx)).toEqual(["usage_ceiling"]);
+	});
+
+	it("answers the ceiling 429 beside a paused account, which no clock brings back", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const paused = makeAccount({
+			name: "Paused",
+			api_key: "key-paused",
+			paused: true,
+		});
+		seedUsage(capped.id, 70, 10);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, paused]);
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(isUsageCeilingResponse(response)).toBe(true);
+		expect(labels(ctx)).toEqual(["usage_ceiling"]);
 	});
 
 	it("lets a usage throttle answer before the ceiling", async () => {
@@ -517,7 +607,7 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 		});
 	}
 
-	it("refuses a repair resend once the ceiling is reached after the first send", async () => {
+	it("keeps the upstream's answer when the ceiling refuses a repair resend", async () => {
 		const account = makeAccount({ api_key: "key-a" });
 		seedUsage(account.id, 70, 10);
 		let capped = false;
@@ -557,15 +647,80 @@ describe("usage-ceiling enforcement through handleProxy", () => {
 			}),
 		);
 		expect(sends).toHaveLength(1);
-		expect(response.status).toBe(429);
-		expect(response.headers.get("x-clankermux-pool-status")).toBe(
-			"usage-ceiling",
+		// The first send reached the upstream, so its own refusal answers: the
+		// ceiling 429 would claim nothing was sent.
+		expect(response.status).toBe(400);
+		expect(isUsageCeilingResponse(response)).toBe(false);
+		expect(await response.text()).toContain("Invalid `signature`");
+		expect(labels(ctx)).toEqual([]);
+		const rows = routingAttempts(ctx).filter(
+			(a) => a.account_id === account.id,
 		);
-		const calls = ctx.recorder.recordSynthetic.mock.calls as unknown[][];
-		expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
-		// The first send did reach the upstream.
-		expect((calls[0][0] as { failoverAttempts: number }).failoverAttempts).toBe(
-			1,
+		expect(rows.map((a) => [a.kind, a.status, a.error])).toEqual([
+			["upstream_send", 400, expect.stringContaining("400")],
+			["local_reject", 429, "usage_ceiling"],
+		]);
+	});
+
+	it("refuses a ceiling reached while the send was being prepared, leaving no upstream marker", async () => {
+		const account = makeAccount({ name: "Owner", api_key: "key-a" });
+		seedUsage(account.id, 70, 10);
+		const sends = upstream(() => ok200());
+		const ctx = makeContext([account]);
+		// Selection and the send's first read see no ceiling; the last read
+		// before the wire does.
+		let reads = 0;
+		(ctx.dbOps as unknown as Record<string, unknown>).getAccount = mock(
+			async (id: string) => {
+				if (id !== account.id) return null;
+				reads++;
+				return reads >= 2 ? { ...account, usage_ceiling_5h_pct: 60 } : account;
+			},
 		);
+		const leases = spyOn(usageCache, "beginQuotaUse");
+		try {
+			const response = await send(ctx);
+			expect(sends).toEqual([]);
+			expect(isUsageCeilingResponse(response)).toBe(true);
+			expect(leases).not.toHaveBeenCalled();
+		} finally {
+			leases.mockRestore();
+		}
+		expect(routingAttempts(ctx)).toEqual([
+			expect.objectContaining({
+				account_id: account.id,
+				kind: "local_reject",
+				outgoing_model: null,
+				status: 429,
+				error: "usage_ceiling",
+			}),
+		]);
+		expect(labels(ctx)).toEqual(["usage_ceiling"]);
+	});
+
+	it("refuses an account disabled while the send was being prepared", async () => {
+		const account = makeAccount({ name: "Owner", api_key: "key-a" });
+		seedUsage(account.id, 10, 10);
+		const sends = upstream(() => ok200());
+		const ctx = makeContext([account]);
+		let reads = 0;
+		(ctx.dbOps as unknown as Record<string, unknown>).getAccount = mock(
+			async (id: string) => {
+				if (id !== account.id) return null;
+				reads++;
+				return reads >= 2 ? { ...account, disabled: true } : account;
+			},
+		);
+
+		await send(ctx).catch(() => null);
+		expect(sends).toEqual([]);
+		expect(routingAttempts(ctx)).toEqual([
+			expect.objectContaining({
+				kind: "local_reject",
+				outgoing_model: null,
+				status: 403,
+				error: "Account was disabled before dispatch",
+			}),
+		]);
 	});
 });

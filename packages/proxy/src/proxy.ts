@@ -80,7 +80,7 @@ import {
 } from "./resolved-route";
 import { CLIENT_REQUEST_ID_HEADER } from "./response-handler";
 import { retryAfterFromDeadlines } from "./retry-after";
-import { recordRouteRejection } from "./routing-dispatch";
+import { recordRouteRejection, upstreamSendCount } from "./routing-dispatch";
 import {
 	eligibleRouteAccounts,
 	initializeRequestRoute,
@@ -98,10 +98,6 @@ import {
 	createSyntheticTerminalRecorder,
 	recordPreHeadClientAbort,
 } from "./synthetic-terminal-recorder";
-import {
-	createUsageCeilingResponse,
-	USAGE_CEILING_LABEL,
-} from "./usage-ceiling";
 import { resolveZeroAccountsOutcome } from "./zero-accounts-terminal";
 
 export type { ProxyContext } from "./handlers";
@@ -687,11 +683,15 @@ async function handleIngestedProxy(
 	// neither `recordSyntheticErrorResponse`'s hardcoded 0 nor the candidate-list
 	// length the thrown message quotes.
 	let upstreamAttempts = 0;
-	// Every attempt admitted past the probe gate, and those of them the usage
-	// ceiling refused at the send. A refusal that sent nothing is taken back
-	// out of `upstreamAttempts`: it was a local skip, not an upstream attempt.
+	// Every attempt admitted past the probe gate, those of them the usage
+	// ceiling refused before anything was sent, and whether a candidate was
+	// passed over behind another request's recovery probe. A refusal that sent
+	// nothing is taken back out of `upstreamAttempts`: it was a local skip,
+	// not an upstream attempt. Read by the zero-accounts terminal, which alone
+	// decides whether the ceiling stopped this request.
 	let admittedAttempts = 0;
-	let ceilingRefusedAttempts = 0;
+	let unsentCeilingRefusals = 0;
+	let probeSuppressedCandidate = false;
 	/** Both missing-model and plan-entitlement responses reject a frozen target.
 	 * Provider routing restrictions are separate and never count toward this terminal. */
 	let modelRejectedAttempts = 0;
@@ -727,21 +727,23 @@ async function handleIngestedProxy(
 			substitutedServed.add(outcome.served);
 		}
 		if (outcome.kind === "usage_ceiling") {
-			ceilingRefusedAttempts++;
-			if (!outcome.dispatched) upstreamAttempts--;
 			gates.noteUsageCeilingRefusal(account, {
 				blockers: outcome.blockers,
 				recoveryAtMs: outcome.recoveryAtMs,
 				ceilings: outcome.ceilings,
 			});
+			if (!outcome.dispatched) {
+				upstreamAttempts--;
+				unsentCeilingRefusals++;
+			}
 		}
 	};
-	const countedAttemptThroughProbeGate = (
+	const countedAttemptThroughProbeGate = async (
 		account: Account,
 		attempt: () => Promise<Response | null>,
 		options?: { reprobe?: boolean },
-	): Promise<{ response: Response | null; suppressed: boolean }> =>
-		attemptThroughProbeGate(
+	): Promise<{ response: Response | null; suppressed: boolean }> => {
+		const result = await attemptThroughProbeGate(
 			requestMeta,
 			account,
 			() => {
@@ -751,6 +753,11 @@ async function handleIngestedProxy(
 			},
 			options,
 		);
+		if (result.suppressed) probeSuppressedCandidate = true;
+		return result;
+	};
+	const attemptsStoppedOtherwise = (): boolean =>
+		probeSuppressedCandidate || admittedAttempts > unsentCeilingRefusals;
 
 	// Every hold that parks a live client connection and re-attempts is built ONCE
 	// per request here (see recovery-holds.ts): the overload hold, the shared
@@ -775,11 +782,11 @@ async function handleIngestedProxy(
 		burstHoldTimingOverride,
 		logFinalOrderOnce,
 		attemptThroughProbeGate: countedAttemptThroughProbeGate,
+		noteAttemptOutcome,
 	});
 
-	// 7. Handle no accounts case
-	if (accounts.length === 0) {
-		return resolveZeroAccountsOutcome({
+	const zeroAccountsOutcome = () =>
+		resolveZeroAccountsOutcome({
 			req,
 			url,
 			ctx,
@@ -803,8 +810,12 @@ async function handleIngestedProxy(
 			getUpstreamAttempts: () => upstreamAttempts,
 			logFinalOrderOnce,
 			attemptThroughProbeGate: countedAttemptThroughProbeGate,
+			noteAttemptOutcome,
+			attemptsStoppedOtherwise,
 		});
-	}
+
+	// 7. Handle no accounts case
+	if (accounts.length === 0) return zeroAccountsOutcome();
 
 	// 8. Log selected accounts
 	log.info(
@@ -846,7 +857,7 @@ async function handleIngestedProxy(
 			isOAuthAnthropicAccount(heldAccount) &&
 			// Held at its ceiling, the pin is attempted by nothing: neither the
 			// preflight nor a hold, both of which bypass the gate chain.
-			!gates.isUsageCeilingBlocked(heldAccount)
+			!gates.isUsageCeilingHeld(heldAccount)
 		) {
 			// The hold uses the shared `reprobe` closure defined above.
 
@@ -1385,24 +1396,16 @@ async function handleIngestedProxy(
 	if (req.signal.aborted) return createClientAbortResponse();
 
 	// Every attempt this request made was refused at the send by a usage
-	// ceiling the account reached after selection. A real failure anywhere
-	// keeps its own terminal below: the ceiling answers only for a request it
-	// alone stopped.
+	// ceiling the account reached after selection, before anything was sent:
+	// the pool was empty all along, and the zero-accounts terminal answers as
+	// it would have had the gate seen the ceiling. A send or any other ending
+	// keeps the terminals below.
 	if (
-		ceilingRefusedAttempts > 0 &&
-		ceilingRefusedAttempts === admittedAttempts
-	) {
-		const ceilingResponse = createUsageCeilingResponse(
-			gates.usageCeilingExcludedAccounts,
-			effectiveRequestModel ?? requestMeta.requestedModel ?? null,
-			Date.now(),
-		);
-		if (!ctx.requestRecorder.hasRecord(requestMeta.id))
-			await recordSyntheticErrorResponse(ceilingResponse, USAGE_CEILING_LABEL, {
-				failoverAttempts: upstreamAttempts,
-			});
-		return ceilingResponse;
-	}
+		unsentCeilingRefusals > 0 &&
+		unsentCeilingRefusals === admittedAttempts &&
+		upstreamSendCount(requestMeta) === 0
+	)
+		return zeroAccountsOutcome();
 
 	// The SDK bridge refused with an answer of its own, as the last candidate
 	// tried or, for a safety refusal, at any point: a capacity 529 and

@@ -368,8 +368,10 @@ export type ProxyAttemptOutcome =
 	/**
 	 * `sendAuthorizedRequest` refused the send: the account reached its usage
 	 * ceiling after it was selected. `dispatched` says whether an earlier send
-	 * of this attempt (one a repair or resend followed) reached the upstream;
-	 * without one nothing left the proxy.
+	 * of this attempt reached the upstream; without one nothing left the
+	 * proxy. `priorFailure` is how that earlier send failed, when the attempt
+	 * already knew and discarded its body before retrying (a stale-token
+	 * refresh, a Codex transient hold): the attempt stands for that failure.
 	 */
 	| {
 			kind: "usage_ceiling";
@@ -377,8 +379,28 @@ export type ProxyAttemptOutcome =
 			recoveryAtMs: number | null;
 			ceilings: UsageCeilings;
 			dispatched: boolean;
+			priorFailure: AttemptFailure | null;
 	  }
 	| { kind: "other" };
+
+/** Every outcome but a ceiling refusal: what a send itself can fail with. */
+export type AttemptFailure = Exclude<
+	ProxyAttemptOutcome,
+	{ kind: "usage_ceiling" }
+>;
+
+/**
+ * The failure an attempt stands for. A ceiling refusal before any send is
+ * none: the account is held, nothing failed. One after a send stands for that
+ * send's failure, `other` when the attempt did not keep it.
+ */
+export function attemptFailureOf(
+	outcome: ProxyAttemptOutcome,
+): AttemptFailure | null {
+	if (outcome.kind !== "usage_ceiling") return outcome;
+	if (!outcome.dispatched) return null;
+	return outcome.priorFailure ?? { kind: "other" };
+}
 
 /**
  * The outcome kinds that mean "this destination definitively refused the model
@@ -456,11 +478,11 @@ export interface ProxyAttemptOptions {
 	fromHold?: boolean;
 	/**
 	 * Set on a same-account retry (stale-token refresh, Codex transient hold)
-	 * of an attempt whose earlier send reached the upstream: the retry is part
-	 * of that attempt, so a refusal by the usage ceiling still reports it as
-	 * dispatched.
+	 * of an attempt whose earlier send reached the upstream and failed this
+	 * way: the retry is part of that attempt, so a refusal by the usage ceiling
+	 * still reports it as dispatched, standing for this failure.
 	 */
-	dispatchedBefore?: boolean;
+	priorFailure?: AttemptFailure;
 }
 
 /**
@@ -1521,10 +1543,10 @@ export async function proxyWithAccount(
 	// usage ceiling refuses can say whether anything left the proxy.
 	let upstreamSends = 0;
 	// The options a same-account retry of this attempt runs under: it only
-	// happens after a send reached the upstream.
-	const retryOptions = (): ProxyAttemptOptions => ({
+	// happens after a send reached the upstream and failed as `priorFailure`.
+	const retryOptions = (priorFailure: AttemptFailure): ProxyAttemptOptions => ({
 		...options,
-		dispatchedBefore: true,
+		priorFailure,
 	});
 	// The client left after the response head arrived but before any byte was
 	// forwarded: the same pre-head terminal as an abort that throws, with the
@@ -1973,6 +1995,7 @@ export async function proxyWithAccount(
 			const replay = account.provider === "zai" ? attemptRequest.clone() : null;
 			const send = async (): Promise<Response> => {
 				const outgoing = replay ? replay.clone() : attemptRequest;
+				const earlierSend = { ...attemptAudit };
 				const response = await sendAuthorizedRequest(
 					outgoing,
 					account,
@@ -1991,7 +2014,13 @@ export async function proxyWithAccount(
 							);
 						return liveUpstream;
 					},
-				);
+				).catch((err: unknown) => {
+					// A resend the ceiling refused keeps its own local_reject row;
+					// the earlier send's answer stays the one this attempt judges.
+					if (err instanceof UsageCeilingError && earlierSend.id)
+						Object.assign(attemptAudit, earlierSend);
+					throw err;
+				});
 				liveUpstream = response;
 				upstreamSends++;
 				return response;
@@ -2119,10 +2148,18 @@ export async function proxyWithAccount(
 				// Acquire the retry FIRST, then discard the original body so its
 				// socket + ~512 KB read buffer is released. Acquiring first means a
 				// throw here leaves the original intact for the outer catch/failover
-				// instead of proceeding with an already-discarded body.
-				const retryResponse = await forwardAttempt(retryTransformedRequest);
-				discardUpstreamBody(rawResponse);
-				rawResponse = retryResponse;
+				// instead of proceeding with an already-discarded body. A resend the
+				// usage ceiling refuses leaves the original as the attempt's answer.
+				try {
+					const retryResponse = await forwardAttempt(retryTransformedRequest);
+					discardUpstreamBody(rawResponse);
+					rawResponse = retryResponse;
+				} catch (err) {
+					if (!(err instanceof UsageCeilingError)) throw err;
+					log.info(
+						`Account ${account.name} reached its usage ceiling before the thinking-block resend; keeping the upstream's own answer`,
+					);
+				}
 				liveUpstream = rawResponse;
 			} else {
 				log.warn(
@@ -2190,8 +2227,9 @@ export async function proxyWithAccount(
 				liveUpstream = rawResponse;
 				sentBody = next as unknown as Record<string, unknown>;
 			} catch (err) {
+				// A ceiling refusal falls through below: the refusal already
+				// received stays the attempt's answer, as for any failed repair.
 				if (err instanceof RoutingPolicyError) throw err;
-				if (err instanceof UsageCeilingError) throw err;
 				if (options?.signal?.aborted || req.signal.aborted) throw err;
 				liveUpstream = rawResponse;
 				log.warn(`Failed to retry with the ${repair} repair:`, err);
@@ -3283,7 +3321,7 @@ export async function proxyWithAccount(
 							apiKeyName,
 							requestBodyContext,
 							returnRateLimitedResponseOnExhaustion,
-							retryOptions(),
+							retryOptions({ kind: "auth" }),
 							staleTokenRetryAttempt + 1,
 							// Carried, not reset: a refresh does not refund the held retry
 							// this attempt may already have spent, or "fail in-band, hold,
@@ -3353,7 +3391,7 @@ export async function proxyWithAccount(
 						apiKeyName,
 						requestBodyContext,
 						returnRateLimitedResponseOnExhaustion,
-						retryOptions(),
+						retryOptions({ kind: "auth" }),
 						staleTokenRetryAttempt + 1,
 						// Carried for the same reason as the Devin recursion above.
 						codexTransientRetryAttempt,
@@ -3500,7 +3538,7 @@ export async function proxyWithAccount(
 						apiKeyName,
 						requestBodyContext,
 						returnRateLimitedResponseOnExhaustion,
-						retryOptions(),
+						retryOptions({ kind: "server_error", status: response.status }),
 						staleTokenRetryAttempt,
 						codexTransientRetryAttempt + 1,
 					);
@@ -3750,7 +3788,8 @@ export async function proxyWithAccount(
 					blockers: err.blockers,
 					recoveryAtMs: err.recoveryAtMs,
 					ceilings: err.ceilings,
-					dispatched: upstreamSends > 0 || options?.dispatchedBefore === true,
+					dispatched: upstreamSends > 0 || options?.priorFailure !== undefined,
+					priorFailure: options?.priorFailure ?? null,
 				},
 				liveUpstream,
 				undefined,
@@ -3817,21 +3856,40 @@ export async function proxyWithAccount(
  * @param accounts - All accounts that were considered but are unavailable
  * @returns 503 response with pool_exhausted error and Retry-After header
  */
-export function createPoolExhaustedResponse(accounts: Account[]): Response {
+export function createPoolExhaustedResponse(
+	accounts: Account[],
+	/**
+	 * Accounts held at their usage ceiling, by id, with their recovery: a
+	 * dated one is a deadline like a cooldown.
+	 */
+	ceilingHeld: ReadonlyMap<string, number | null> = new Map(),
+): Response {
 	const now = Date.now();
+	const ceilingRecoveryOf = (account: Account): number | null => {
+		const at = ceilingHeld.get(account.id) ?? null;
+		return at !== null && at > now ? at : null;
+	};
 
 	// Build account info list
 	const accountInfos = accounts.map((account) => {
+		const cooled =
+			account.rate_limited_until && account.rate_limited_until > now;
 		const reason = account.paused
 			? "paused"
-			: account.rate_limited_until && account.rate_limited_until > now
+			: cooled
 				? "rate_limited"
-				: "unavailable";
+				: ceilingHeld.has(account.id)
+					? "usage_ceiling"
+					: "unavailable";
 
+		const availableAtMs =
+			reason === "usage_ceiling"
+				? ceilingRecoveryOf(account)
+				: cooled
+					? account.rate_limited_until
+					: null;
 		const availableAt =
-			account.rate_limited_until && account.rate_limited_until > now
-				? new Date(account.rate_limited_until).toISOString()
-				: null;
+			availableAtMs != null ? new Date(availableAtMs).toISOString() : null;
 
 		return {
 			name: account.name,
@@ -3840,9 +3898,16 @@ export function createPoolExhaustedResponse(accounts: Account[]): Response {
 		};
 	});
 
-	// Calculate next_available_at from earliest rate_limited_until
+	// Calculate next_available_at from earliest rate_limited_until, or a
+	// usage ceiling's recovery on an account no cooldown holds
 	const rateLimitedTimes = accounts
-		.map((account) => account.rate_limited_until)
+		.map((account) =>
+			account.rate_limited_until && account.rate_limited_until > now
+				? account.rate_limited_until
+				: account.paused
+					? null
+					: ceilingRecoveryOf(account),
+		)
 		.filter((until): until is number => until != null && until > now);
 	const earliestRateLimitedUntil =
 		rateLimitedTimes.length > 0 ? Math.min(...rateLimitedTimes) : null;

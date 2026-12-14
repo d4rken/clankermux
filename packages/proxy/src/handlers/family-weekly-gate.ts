@@ -257,6 +257,10 @@ export interface TransientSiblingCooldown {
  * the message and the `family-weekly-sibling-cooldown` pool-status header.
  * Passing no `transientSibling` preserves the original genuinely-exhausted
  * behavior exactly.
+ *
+ * `ceilingHeld` are accounts held at their usage ceiling alongside the family
+ * wall: each dated recovery is a deadline considered too, and the message
+ * names them instead of claiming every account exhausted the family.
  */
 export function createFamilyWeeklyExhaustedResponse(
 	excluded: FamilyWeeklyExcludedAccount[],
@@ -264,6 +268,10 @@ export function createFamilyWeeklyExhaustedResponse(
 	requestModel: string | null,
 	now: number,
 	transientSibling?: TransientSiblingCooldown | null,
+	ceilingHeld: ReadonlyArray<{
+		name: string;
+		recoveryAtMs: number | null;
+	}> = [],
 ): Response {
 	// Each entry is screened for finiteness and futurity BEFORE the minimum is
 	// taken. An exclusion outlives the hold that produced it, so one whose reset
@@ -289,14 +297,25 @@ export function createFamilyWeeklyExhaustedResponse(
 			? transientSibling.availableAt
 			: null;
 
-	// `Retry-After` is the EARLIEST deadline across both sources, clamped. Order
+	const ceilingRecoveries = ceilingHeld
+		.map((held) => held.recoveryAtMs)
+		.filter(
+			(at): at is number => at !== null && Number.isFinite(at) && at > now,
+		);
+	const soonestCeilingRecovery =
+		ceilingRecoveries.length > 0 ? Math.min(...ceilingRecoveries) : null;
+
+	// `Retry-After` is the EARLIEST deadline across every source, clamped. Order
 	// matters: clamping the sibling's deadline when an excluded account resets
 	// sooner advertises a retry ahead of a time this very body names, which is
 	// the thing ceiling the conversion was meant to stop.
+	const deadlines = [
+		soonestReset,
+		siblingCooldownMs,
+		soonestCeilingRecovery,
+	].filter((at): at is number => at !== null);
 	const earliestDeadlineMs =
-		soonestReset !== null && siblingCooldownMs !== null
-			? Math.min(soonestReset, siblingCooldownMs)
-			: (soonestReset ?? siblingCooldownMs);
+		deadlines.length > 0 ? Math.min(...deadlines) : null;
 	const earliestKnownResetIso =
 		earliestDeadlineMs !== null
 			? new Date(earliestDeadlineMs).toISOString()
@@ -306,6 +325,14 @@ export function createFamilyWeeklyExhaustedResponse(
 			? clampRetryAfterSeconds(ceilRetryAfterSeconds(earliestDeadlineMs, now))
 			: DEFAULT_RECHECK_RETRY_AFTER_SECONDS;
 
+	const ceilingNote =
+		ceilingHeld.length > 0
+			? ` Account(s) held at the usage ceiling their owner set: ` +
+				`${ceilingHeld.map((held) => held.name).join(", ")}` +
+				(soonestCeilingRecovery !== null
+					? ` (earliest recovery at ${new Date(soonestCeilingRecovery).toISOString()}).`
+					: ".")
+			: "";
 	let message: string;
 	let poolStatus: string;
 	if (siblingCooldownMs !== null && transientSibling) {
@@ -315,7 +342,13 @@ export function createFamilyWeeklyExhaustedResponse(
 			`rate-limited (e.g. "${transientSibling.name}"). Re-check in ` +
 			`${retryAfterSeconds}s; availability is not guaranteed. Account(s) ` +
 			`with this family's weekly quota exhausted: ${names}` +
-			`${resetIso ? ` (reset at ${resetIso})` : ""}.`;
+			`${resetIso ? ` (reset at ${resetIso})` : ""}.${ceilingNote}`;
+	} else if (ceilingHeld.length > 0) {
+		poolStatus = "family-weekly-exhausted";
+		message =
+			`Account(s) with weekly "${family}" quota exhausted: ${names}` +
+			`${resetIso ? ` (soonest reset at ${resetIso})` : ""}.${ceilingNote} ` +
+			`Other model families on the exhausted accounts are unaffected.`;
 	} else {
 		poolStatus = "family-weekly-exhausted";
 		message =

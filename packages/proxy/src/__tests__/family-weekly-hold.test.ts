@@ -345,6 +345,59 @@ describe("family-weekly transient-cooldown hold", () => {
 		);
 	});
 
+	it("answers the family 429 naming a sibling that reached its ceiling during the hold", async () => {
+		globalThis.fetch = mockFetch(mock(async () => ok200()));
+		seedUsage(EXHAUSTED_ID, {
+			fiveHourUtil: 2,
+			sevenDayUtil: 60,
+			fableExhausted: true,
+		});
+		seedUsage(SIBLING_ID, {
+			fiveHourUtil: 40,
+			sevenDayUtil: 24,
+			fableExhausted: false,
+		});
+		const exhausted = makeAccount({ id: EXHAUSTED_ID, name: "Main-me" });
+		const sibling = makeAccount({
+			id: SIBLING_ID,
+			name: "Backup1",
+			rate_limited_until: Date.now() + 150,
+			usage_ceiling_5h_pct: 50,
+		});
+		// The owner's use crosses the sibling's 5h ceiling while the hold waits
+		// out its cooldown.
+		const timer = setTimeout(
+			() =>
+				seedUsage(SIBLING_ID, {
+					fiveHourUtil: 60,
+					sevenDayUtil: 24,
+					fableExhausted: false,
+				}),
+			30,
+		);
+		const bridge = makeFakeBridge();
+		const ctx = makeContext([exhausted, sibling], bridge);
+
+		try {
+			const res = await callHandleProxy(
+				fableRequest(),
+				new URL("https://proxy.local/v1/messages"),
+				ctx,
+			);
+
+			expect(bridge.starts).toEqual([]);
+			expect(res.status).toBe(429);
+			expect(res.headers.get("x-clankermux-pool-status")).toBe(
+				"family-weekly-exhausted",
+			);
+			const body = (await res.json()) as { error: { message: string } };
+			expect(body.error.message).toContain("usage ceiling");
+			expect(body.error.message).toContain("Backup1");
+		} finally {
+			clearTimeout(timer);
+		}
+	});
+
 	it("never holds for a sibling held at its usage ceiling", async () => {
 		globalThis.fetch = mockFetch(mock(async () => ok200()));
 		seedUsage(EXHAUSTED_ID, {

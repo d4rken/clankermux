@@ -448,7 +448,7 @@ describe("reactive stale-token 401 refresh + same-account retry", () => {
 		expect(account.access_token).toBe("qwen-access");
 	});
 
-	it("counts the 401'd send when the usage ceiling refuses the refreshed retry", async () => {
+	it("keeps the 401'd send's terminal when the usage ceiling refuses the refreshed retry", async () => {
 		const account = makeOAuthAccount({ id: "oauth-ceiling-retry" });
 		const at = (ms: number) => new Date(Date.now() + ms).toISOString();
 		usageCache.set(account.id, {
@@ -481,14 +481,15 @@ describe("reactive stale-token 401 refresh + same-account retry", () => {
 
 			expect(recorder.oauthRefreshCount).toBe(1);
 			expect(recorder.messageAuthHeaders).toEqual(["Bearer stale-token"]);
-			expect(response?.status).toBe(429);
+			// The 401 was sent and answered, so the ceiling 429, which says
+			// nothing was sent, does not answer: the attempt stands for the 401.
+			expect(response).toBeNull();
 			const calls = (
 				ctx.requestRecorder as unknown as {
 					recordSynthetic: ReturnType<typeof mock>;
 				}
 			).recordSynthetic.mock.calls as unknown[][];
-			expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
-			// The first send reached the upstream.
+			expect(calls.map((c) => c[2])).toEqual(["all_accounts_failed"]);
 			expect(
 				(calls[0][0] as { failoverAttempts: number }).failoverAttempts,
 			).toBe(1);

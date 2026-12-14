@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { discardUpstreamBody } from "@clankermux/core/response-body-disposal";
+import { UsageCeilingError } from "../usage-ceiling";
 
 const MAX_PEEK_BYTES = 4096;
 const PEEK_TIMEOUT_MS = 500;
@@ -97,6 +98,9 @@ export const ZAI_OVERLOAD_VERDICT = "zai_overloaded";
  * `onOverload` runs for each send the peek recognizes, before its body is
  * discarded and before the backoff, so the caller can record the verdict
  * against that send while it is still the current one.
+ *
+ * A retry the usage ceiling refuses sent nothing, so the attempt's answer is
+ * the overload the first send already received.
  */
 export async function recoverZaiOverload(
 	response: Response,
@@ -109,11 +113,22 @@ export async function recoverZaiOverload(
 	discardUpstreamBody(response);
 	await judged;
 	await delay(100 + Math.random() * 100, undefined, { signal });
-	const retried = await retry();
+	let retried: Response;
+	try {
+		retried = await retry();
+	} catch (error) {
+		if (error instanceof UsageCeilingError) return overloadedResponse(response);
+		throw error;
+	}
 	if (!(await peekZaiOverload(retried, signal))) return retried;
 	const judgedRetry = onOverload?.();
 	discardUpstreamBody(retried);
 	await judgedRetry;
+	return overloadedResponse(retried);
+}
+
+/** The 529 that stands for a 1305 answer whose body was discarded. */
+function overloadedResponse(answered: Response): Response {
 	const headers = new Headers({
 		"content-type": "application/json",
 		"retry-after": "1",
@@ -123,7 +138,7 @@ export async function recoverZaiOverload(
 		"x-request-id",
 		"x-clankermux-request-id",
 	]) {
-		const value = retried.headers.get(name);
+		const value = answered.headers.get(name);
 		if (value) headers.set(name, value);
 	}
 	const overloaded = new Response(

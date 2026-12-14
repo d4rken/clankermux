@@ -10,12 +10,16 @@ import type { Account, RequestMeta } from "@clankermux/types";
 import { createAdmissionGates } from "../admission-gates";
 import { resetHoldSlots } from "../handlers/burst-cooldown";
 import { resolveTransientlyCooledFamilySibling } from "../handlers/family-weekly-gate";
-import { holdAndRetryCacheAccount } from "../handlers/transparent-retry";
+import {
+	HOLD_USAGE_CEILING,
+	holdAndRetryCacheAccount,
+} from "../handlers/transparent-retry";
 import {
 	createUsageCeilingResponse,
 	resolveUsageCeiling,
 	setUsageCeilingCadenceSource,
 	type UsageCeilingExcludedAccount,
+	usageCeilingEvidence,
 	usageCeilingRoutingCapacity,
 } from "../usage-ceiling";
 import { installGateRoute } from "./fixtures/gate-routing";
@@ -132,6 +136,69 @@ describe("createUsageCeilingResponse", () => {
 		);
 		expect(response.headers.get("retry-after")).toBe("30");
 	});
+
+	it("shows an account held for two families once, recovering with the earlier", async () => {
+		const account = makeAccount({ name: "Owner" });
+		const fiveHour = {
+			axis: "five_hour" as const,
+			reason: "at_ceiling" as const,
+			utilization: 70,
+			resetAtMs: now + 2 * HOUR,
+		};
+		const scoped = (family: "fable" | "sonnet", resetAtMs: number) => ({
+			axis: "weekly_scoped" as const,
+			family,
+			reason: "at_ceiling" as const,
+			utilization: 85,
+			resetAtMs,
+		});
+		const ceilings = { fiveHourPct: 60, weeklyPct: 80 };
+		const fable = {
+			account,
+			blockers: [fiveHour, scoped("fable", now + 90 * HOUR)],
+			recoveryAtMs: now + 90 * HOUR,
+			ceilings,
+		};
+		const sonnet = {
+			account,
+			blockers: [fiveHour, scoped("sonnet", now + 40 * HOUR)],
+			recoveryAtMs: now + 40 * HOUR,
+			ceilings,
+		};
+		for (const order of [
+			[fable, sonnet],
+			[sonnet, fable],
+		]) {
+			const body = (await createUsageCeilingResponse(
+				order,
+				"alias:best",
+				now,
+			).json()) as {
+				error: {
+					earliest_known_reset_at: string;
+					excluded_accounts: Array<{
+						name: string;
+						recovers_at: string;
+						blockers: Array<{ axis: string; family: string | null }>;
+					}>;
+				};
+			};
+			expect(body.error.earliest_known_reset_at).toBe(iso(now + 40 * HOUR));
+			expect(body.error.excluded_accounts).toHaveLength(1);
+			expect(body.error.excluded_accounts[0].recovers_at).toBe(
+				iso(now + 40 * HOUR),
+			);
+			expect(
+				body.error.excluded_accounts[0].blockers
+					.map((b) => `${b.axis}:${b.family}`)
+					.sort(),
+			).toEqual([
+				"five_hour:null",
+				"weekly_scoped:fable",
+				"weekly_scoped:sonnet",
+			]);
+		}
+	});
 });
 
 describe("usageCeilingRoutingCapacity", () => {
@@ -221,7 +288,7 @@ describe("resolveUsageCeiling", () => {
 		]);
 	});
 
-	it("bounds a Codex reading by the cadence its poller reports", () => {
+	it("bounds a Codex reading by the cadence its poller armed after it", () => {
 		const account = makeAccount({
 			provider: "codex",
 			usage_ceiling_weekly_pct: 80,
@@ -234,13 +301,39 @@ describe("resolveUsageCeiling", () => {
 			} as never,
 			10 * MIN,
 		);
-		// Without a source the active cadence applies: 2 x 90 s.
-		expect(resolveUsageCeiling(account, null)?.eligible).toBe(false);
-		setUsageCeilingCadenceSource({
-			activeIntervalMs: () => 90_000,
-			codexPollCadenceMs: (id) => (id === account.id ? 9 * MIN : null),
+		try {
+			// No cadence recorded: the active one applies, 2 x 90 s.
+			expect(resolveUsageCeiling(account, null)?.eligible).toBe(false);
+			usageCache.notePollCadence(account.id, 9 * MIN);
+			expect(resolveUsageCeiling(account, null)?.eligible).toBe(true);
+			// A configured active interval only bounds unstamped readings.
+			setUsageCeilingCadenceSource({ activeIntervalMs: () => 10_000 });
+			expect(resolveUsageCeiling(account, null)?.eligible).toBe(true);
+		} finally {
+			usageCache.notePollCadence(account.id, null);
+		}
+	});
+});
+
+describe("usageCeilingEvidence", () => {
+	it("is empty for an account without a ceiling", () => {
+		const account = makeAccount();
+		seedAnthropic(account.id, 10, 10);
+		expect(usageCeilingEvidence(account)).toEqual([]);
+	});
+
+	it("is unknown on every ceilinged window of an account nothing reads", () => {
+		const account = makeAccount({
+			provider: "openrouter",
+			usage_ceiling_5h_pct: 40,
+			usage_ceiling_weekly_pct: 50,
 		});
-		expect(resolveUsageCeiling(account, null)?.eligible).toBe(true);
+		expect(
+			usageCeilingEvidence(account).map(({ axis, state }) => ({ axis, state })),
+		).toEqual([
+			{ axis: "five_hour", state: "unknown" },
+			{ axis: "weekly", state: "unknown" },
+		]);
 	});
 });
 
@@ -295,6 +388,58 @@ describe("admission gates", () => {
 		// The conversation stays on the peer once the ceiling lifts.
 		pinned.usage_ceiling_5h_pct = null;
 		expect(strategy.select([pinned, peer], meta())[0].id).toBe(peer.id);
+	});
+
+	it("keeps a conversation on an account held only on unknown usage", () => {
+		const pinned = makeAccount({ id: "ceiling-unknown-pinned", priority: 0 });
+		const peer = makeAccount({ id: "ceiling-unknown-peer", priority: 1 });
+		seedAnthropic(peer.id, 10, 10);
+		seeded.add(pinned.id);
+		// Older than any freshness bound: the 5h reading is unknown, not at it.
+		usageCache.setWithAgeForTests(
+			pinned.id,
+			{
+				five_hour: { utilization: 10, resets_at: iso(Date.now() + 2 * HOUR) },
+				seven_day: { utilization: 10, resets_at: iso(Date.now() + 90 * HOUR) },
+			} as never,
+			2 * HOUR,
+		);
+		const strategy = new SessionStrategy();
+		expect(strategy.select([pinned, peer], meta())[0].id).toBe(pinned.id);
+
+		pinned.usage_ceiling_5h_pct = 60;
+		const request = meta();
+		const gates = gatesFor(request, [pinned, peer], strategy);
+		const candidates = gates.applyUsageCeilingGate(
+			strategy.select([pinned, peer], request),
+		);
+		expect(candidates.map((a) => a.id)).toEqual([peer.id]);
+		expect(gates.usageCeilingExcludedAccounts[0].blockers).toEqual([
+			expect.objectContaining({ reason: "usage_unknown" }),
+		]);
+		gates.reconcileAffinity(candidates);
+
+		// The next reading clears it, and the conversation is still where its
+		// prompt cache is.
+		pinned.usage_ceiling_5h_pct = null;
+		expect(strategy.select([pinned, peer], meta())[0].id).toBe(pinned.id);
+	});
+
+	it("asks about a held account without recording it, and records it once an attempt stops on it", () => {
+		const held = makeAccount({ name: "Owner", usage_ceiling_weekly_pct: 50 });
+		const free = makeAccount({ name: "Free" });
+		seedAnthropic(held.id, 10, 55);
+		seedAnthropic(free.id, 10, 55);
+		const gates = gatesFor(meta(), [held, free]);
+		expect(gates.isUsageCeilingHeld(held)).toBe(true);
+		expect(gates.isUsageCeilingHeld(free)).toBe(false);
+		expect(gates.usageCeilingExcludedAccounts).toEqual([]);
+
+		expect(gates.excludeIfUsageCeilingHeld(free)).toBe(false);
+		expect(gates.excludeIfUsageCeilingHeld(held)).toBe(true);
+		expect(gates.usageCeilingExcludedAccounts.map((e) => e.account.id)).toEqual(
+			[held.id],
+		);
 	});
 
 	it("records what the gate held, with the blockers that refused the request", () => {
@@ -406,8 +551,47 @@ describe("holds", () => {
 			maxHoldMs: 1_000,
 			jitterMs: 0,
 		});
-		expect(result).toBeNull();
+		expect(result).toBe(HOLD_USAGE_CEILING);
 		expect(reprobe).not.toHaveBeenCalled();
+	});
+
+	it("the burst hold ends at the ceiling reached during its wait, before re-probing", async () => {
+		const reprobe = mock(async () => ({ kind: "throttled" as const }));
+		const asked: boolean[] = [];
+		let held = false;
+		const result = await holdAndRetryCacheAccount({
+			account: makeAccount({ rate_limited_until: Date.now() + 40 }),
+			confidence: "fresh_headroom",
+			signal: new AbortController().signal,
+			reprobe,
+			usageCeilingHeld: () => {
+				asked.push(held);
+				// The owner's use crosses the ceiling while the hold sleeps.
+				const answer = held;
+				held = true;
+				return answer;
+			},
+			maxHoldMs: 1_000,
+			jitterMs: 0,
+		});
+		expect(result).toBe(HOLD_USAGE_CEILING);
+		expect(asked).toEqual([false, true]);
+		expect(reprobe).not.toHaveBeenCalled();
+	});
+
+	it("the burst hold ends at the ceiling when the re-probe's send is refused", async () => {
+		const reprobe = mock(async () => ({ kind: "usage_ceiling" as const }));
+		const result = await holdAndRetryCacheAccount({
+			account: makeAccount(),
+			confidence: "fresh_headroom",
+			signal: new AbortController().signal,
+			reprobe,
+			usageCeilingHeld: () => false,
+			maxHoldMs: 1_000,
+			jitterMs: 0,
+		});
+		expect(result).toBe(HOLD_USAGE_CEILING);
+		expect(reprobe).toHaveBeenCalledTimes(1);
 	});
 
 	it("a sibling held at its ceiling is never a cooled family sibling", () => {

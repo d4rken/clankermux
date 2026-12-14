@@ -284,8 +284,20 @@ export function classify429Transient(args: {
  */
 export const HOLD_OVERFLOW = Symbol("burst-retry-hold-overflow");
 
+/**
+ * Distinct sentinel returned when the held account reached its usage ceiling
+ * during the hold: before a re-probe, or at the re-probe's send. Not a burst
+ * give-up; the caller records the ceiling and leaves the terminal to the
+ * request.
+ */
+export const HOLD_USAGE_CEILING = Symbol("burst-retry-hold-usage-ceiling");
+
 /** Result of {@link holdAndRetryCacheAccount}. */
-export type HoldResult = Response | null | typeof HOLD_OVERFLOW;
+export type HoldResult =
+	| Response
+	| null
+	| typeof HOLD_OVERFLOW
+	| typeof HOLD_USAGE_CEILING;
 
 /**
  * Outcome of one re-probe of the held account.
@@ -303,6 +315,8 @@ export type ReprobeOutcome =
 	| { kind: "throttled" }
 	/** Non-burst failure, including an uncategorized null response. */
 	| { kind: "declined" }
+	/** The send refused it: the account reached its usage ceiling. */
+	| { kind: "usage_ceiling" }
 	| { kind: "suppressed" };
 
 /**
@@ -387,7 +401,8 @@ export async function holdAndRetryCacheAccount(args: {
 	model?: string | null;
 	/**
 	 * Whether the held account is at its usage ceiling. Asked before every
-	 * re-probe: a ceiling reached mid-hold ends it, since the send would be
+	 * wait and again after it, right before the re-probe: a ceiling reached
+	 * mid-hold ends it with {@link HOLD_USAGE_CEILING}, since the send would be
 	 * refused.
 	 */
 	usageCeilingHeld?: () => boolean;
@@ -447,9 +462,9 @@ export async function holdAndRetryCacheAccount(args: {
 			}
 			if (args.usageCeilingHeld?.()) {
 				log.info(
-					`Burst-retry giving up on ${account.name}: held at its usage ceiling`,
+					`Burst-retry ending on ${account.name}: held at its usage ceiling`,
 				);
-				return null;
+				return HOLD_USAGE_CEILING;
 			}
 
 			// Provider-overload precedence (defense in depth — the caller already
@@ -503,6 +518,12 @@ export async function holdAndRetryCacheAccount(args: {
 					);
 					return null;
 				}
+				if (args.usageCeilingHeld?.()) {
+					log.info(
+						`Burst-retry ending on ${account.name} after ${heldMs}ms: reached its usage ceiling during the wait`,
+					);
+					return HOLD_USAGE_CEILING;
+				}
 			}
 
 			// Counted only once the probe actually HAPPENS — a suppressed re-probe
@@ -536,6 +557,12 @@ export async function holdAndRetryCacheAccount(args: {
 				clearTimeout(budgetTimer);
 			}
 			heldMs = clock() - start;
+			if (outcome.kind === "usage_ceiling") {
+				log.info(
+					`Burst-retry ending on ${account.name} after ${heldMs}ms: the re-probe's send was refused at its usage ceiling`,
+				);
+				return HOLD_USAGE_CEILING;
+			}
 			if (outcome.kind === "declined") {
 				log.info(
 					`Burst-retry giving up on ${account.name} after ${heldMs}ms: reprobe was not a retryable burst`,

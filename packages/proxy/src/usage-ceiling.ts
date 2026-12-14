@@ -265,6 +265,42 @@ const iso = (ms: number | null) =>
 	ms !== null && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 
 /**
+ * One entry per account for the 429's body. An account held for two of an
+ * alias's families is two alternatives, and recovers once either does: held
+ * for Fable until the 18th and for Sonnet until the 16th, it shows the 16th,
+ * with its account-wide blockers listed once.
+ */
+function presentByAccount(
+	excluded: readonly UsageCeilingExcludedAccount[],
+): UsageCeilingExcludedAccount[] {
+	const byAccount = new Map<string, UsageCeilingExcludedAccount>();
+	for (const entry of excluded) {
+		const seen = byAccount.get(entry.account.id);
+		if (!seen) {
+			byAccount.set(entry.account.id, { ...entry });
+			continue;
+		}
+		const blockers = [...seen.blockers];
+		for (const blocker of entry.blockers)
+			if (
+				!blockers.some(
+					(b) => b.axis === blocker.axis && b.family === blocker.family,
+				)
+			)
+				blockers.push(blocker);
+		byAccount.set(entry.account.id, {
+			...entry,
+			blockers,
+			recoveryAtMs: poolUsageCeilingRecoveryAtMs([
+				seen.recoveryAtMs,
+				entry.recoveryAtMs,
+			]),
+		});
+	}
+	return [...byAccount.values()];
+}
+
+/**
  * The 429 a request gets when every candidate it could use is held at its
  * usage ceiling. `Retry-After` is the earliest dated account recovery,
  * clamped to a re-check interval, or the default re-check when no blocker is
@@ -285,7 +321,8 @@ export function createUsageCeilingResponse(
 		earliest !== null
 			? clampRetryAfterSeconds(ceilRetryAfterSeconds(earliest, now))
 			: DEFAULT_RECHECK_RETRY_AFTER_SECONDS;
-	const names = excluded
+	const accounts = presentByAccount(excluded);
+	const names = accounts
 		.map(
 			(e) =>
 				`${e.account.name} (${e.blockers.map(describeBlocker).join(", ")})`,
@@ -305,7 +342,7 @@ export function createUsageCeilingResponse(
 				message,
 				request_model: requestModel,
 				earliest_known_reset_at: iso(earliest),
-				excluded_accounts: excluded.map((e) => {
+				excluded_accounts: accounts.map((e) => {
 					return {
 						name: e.account.name,
 						recovers_at: iso(e.recoveryAtMs),

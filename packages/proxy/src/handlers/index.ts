@@ -2,7 +2,11 @@ export {
 	RequestBodyContext,
 	type RequestJsonBody,
 } from "../request-body-context";
-export { selectAccountsForRequest } from "./account-selector";
+export {
+	type SelectionDrop,
+	selectAccountsForRequest,
+	selectionDropsFor,
+} from "./account-selector";
 export {
 	getAnthropicBurstThrottleUntil,
 	isAnthropicBurstThrottleActive,
@@ -39,6 +43,8 @@ export {
 	resolvePoolLivenessDemotion,
 } from "./pool-liveness-gate";
 export {
+	type AttemptFailure,
+	attemptFailureOf,
 	type ContextWindowExcludedBackend,
 	createContextWindowExceededResponse,
 	createPinnedTargetUnavailableResponse,
@@ -113,6 +119,7 @@ export {
 	BURST_RETRY_COOLDOWN_CAP_MS,
 	BURST_RETRY_MAX_USAGE_AGE_MS,
 	HOLD_OVERFLOW,
+	HOLD_USAGE_CEILING,
 	type HoldResult,
 	holdAndRetryCacheAccount,
 	isOAuthAnthropicAccount,

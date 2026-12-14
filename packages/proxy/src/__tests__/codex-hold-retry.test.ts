@@ -441,7 +441,7 @@ describe("Codex in-band failure: hold and retry the same account", () => {
 		expect(body).toBe(healthySse);
 	});
 
-	it("counts the failed send when the usage ceiling refuses the held retry", async () => {
+	it("keeps the failed send's terminal when the usage ceiling refuses the held retry", async () => {
 		const { first } = makePair();
 		usageCache.set(first.id, {
 			seven_day: {
@@ -465,16 +465,19 @@ describe("Codex in-band failure: hold and retry the same account", () => {
 				calls,
 			);
 
-			const res = await callHandleProxy(makeRequest(), ctx);
+			// The in-band failure was sent and answered, so the ceiling 429,
+			// which says nothing was sent, does not answer for it.
+			await expect(callHandleProxy(makeRequest(), ctx)).rejects.toThrow(
+				"All accounts failed",
+			);
 
 			expect(calls).toEqual(["Bearer first"]);
-			expect(res.status).toBe(429);
 			const synthetic = (
 				ctx.requestRecorder as unknown as {
 					recordSynthetic: ReturnType<typeof mock>;
 				}
 			).recordSynthetic.mock.calls as unknown[][];
-			expect(synthetic.map((c) => c[2])).toEqual(["usage_ceiling"]);
+			expect(synthetic.map((c) => c[2])).toEqual(["all_accounts_failed"]);
 			expect(
 				(synthetic[0][0] as { failoverAttempts: number }).failoverAttempts,
 			).toBe(1);

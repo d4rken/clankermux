@@ -1,4 +1,5 @@
 import {
+	codexAccountFitsRequestUnmargined,
 	getModelFamily,
 	isAccountAvailable,
 	isProtectedFamily,
@@ -36,6 +37,7 @@ import {
 	resolveLivenessReserveThreshold,
 	resolvePoolLivenessDemotion,
 } from "./handlers";
+import type { SelectionDrop } from "./handlers/account-selector";
 import { resolveReservationDemotion } from "./handlers/family-reservation-gate";
 import {
 	hasCapacityRestoredProbePending,
@@ -127,16 +129,37 @@ export interface AdmissionGates {
 	 */
 	applyUsageCeilingGate: (candidates: Account[]) => Account[];
 	/**
-	 * Whether the account is held at its usage ceiling for this request, for
-	 * the paths that pick an account outside the gate chain (holds, pins,
-	 * last-resort loops). Records it like the gate does.
+	 * Whether the account is held at its usage ceiling for this request. Pure:
+	 * for the paths that only ask about an account (what a hold waits on, a
+	 * pin's hold candidates, a cooled sibling), so asking records nothing.
 	 */
-	isUsageCeilingBlocked: (account: Account) => boolean;
+	isUsageCeilingHeld: (account: Account) => boolean;
+	/**
+	 * {@link isUsageCeilingHeld}, recorded like the gate records it: for a path
+	 * about to attempt the account outside the gate chain (a burst hold, a
+	 * last-resort loop), where the ceiling is why that alternative stops.
+	 */
+	excludeIfUsageCeilingHeld: (account: Account) => boolean;
 	/** Record an attempt `sendAuthorizedRequest` refused at the ceiling. */
 	noteUsageCeilingRefusal: (
 		account: Account,
 		refusal: Omit<UsageCeilingExcludedAccount, "account">,
 	) => void;
+	/**
+	 * Whether the request could fit the account's full context window, no
+	 * safety margin: always for a non-Codex account, which the context gate
+	 * never excludes.
+	 */
+	fitsContextUnmargined: (account: Account) => boolean;
+	/**
+	 * Whether an authorized alternative of this request was stopped by
+	 * something other than its usage ceiling: the overload, throttle or
+	 * family-weekly gate, or a selection drop (`drops`) on a cooldown that
+	 * would lift before its ceiling. A dropped account its ceiling also holds
+	 * is recorded as held instead. A context exclusion never counts: the
+	 * request's size is judged on its own (the size 400).
+	 */
+	stoppedOtherThanByUsageCeiling: (drops: readonly SelectionDrop[]) => boolean;
 	applyProviderOverloadGate: (accounts: Account[]) => {
 		available: Account[];
 		overloaded: ProviderOverloadedAccount[];
@@ -179,9 +202,10 @@ export interface AdmissionGates {
 	/** Same accumulate-and-dedup contract for the family-weekly gate. */
 	readonly familyWeeklyExcludedAccounts: readonly FamilyWeeklyExcludedAccount[];
 	/**
-	 * Accounts held at their usage ceiling, by the gate or at the send, same
-	 * accumulate contract; a later record for an account replaces its earlier
-	 * one, so the terminal reports the latest blockers.
+	 * Accounts held at their usage ceiling: by the gate, at the send, or where
+	 * an attempt outside the gate chain stopped on one. Same accumulate
+	 * contract; a later record for an account replaces its earlier one, so the
+	 * terminal reports the latest blockers.
 	 */
 	readonly usageCeilingExcludedAccounts: readonly UsageCeilingExcludedAccount[];
 	/**
@@ -235,6 +259,9 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		getAttemptTarget(requestMeta, account).upstreamModel;
 
 	const usageCeilingExcludedAccounts: UsageCeilingExcludedAccount[] = [];
+	// Whether the overload or throttle gate has removed a candidate in any
+	// pass; read by `stoppedOtherThanByUsageCeiling`.
+	let stoppedByOverloadOrThrottle = false;
 	const recordUsageCeilingExclusion = (
 		entry: UsageCeilingExcludedAccount,
 	): void => {
@@ -287,7 +314,9 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		}
 		return passed;
 	};
-	const isUsageCeilingBlocked = (account: Account): boolean =>
+	const isUsageCeilingHeld = (account: Account): boolean =>
+		usageCeilingRefusal(account, Date.now()) !== null;
+	const excludeIfUsageCeilingHeld = (account: Account): boolean =>
 		usageCeilingHold(account, Date.now());
 	const noteUsageCeilingRefusal = (
 		account: Account,
@@ -316,6 +345,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		}
 
 		if (overloaded.length > 0) {
+			stoppedByOverloadOrThrottle = true;
 			const providers = Array.from(
 				new Set(
 					overloaded.map(
@@ -440,6 +470,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		}
 
 		if (throttled.length > 0) {
+			stoppedByOverloadOrThrottle = true;
 			log.info(
 				`Usage-throttled ${throttled.length} account(s): ${throttled.map((account) => account.name).join(", ")}`,
 			);
@@ -891,6 +922,38 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		return [...kept, ...demoted];
 	};
 
+	const fitsContextUnmargined = (account: Account): boolean => {
+		if (account.provider !== "codex") return true;
+		try {
+			return codexAccountFitsRequestUnmargined(
+				account,
+				modelForAccount(account),
+				gateTokenEstimate,
+			);
+		} catch {
+			return true;
+		}
+	};
+
+	const stoppedOtherThanByUsageCeiling = (
+		drops: readonly SelectionDrop[],
+	): boolean => {
+		if (
+			stoppedByOverloadOrThrottle ||
+			familyWeeklyExcludedAccounts.length > 0 ||
+			familyWeeklyPacedAccounts.length > 0
+		)
+			return true;
+		const now = Date.now();
+		let otherwise = false;
+		for (const { account, reason } of drops) {
+			// Paused or disabled, it waits on an operator, not on a clock.
+			if (reason === "paused" || reason === "disabled") continue;
+			if (!usageCeilingHold(account, now)) otherwise = true;
+		}
+		return otherwise;
+	};
+
 	const reconcileAffinity = (candidates: Account[]) => {
 		if (isSyntheticProbeRequest || requestMeta.routing?.strategy !== "session")
 			return;
@@ -903,10 +966,14 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 			candidates.some((a) => a.id === original)
 		)
 			return;
+		// A ceiling holds durably only on a reading at it: an unknown reading
+		// can clear on the next poll, and re-pointing would cost the prompt cache.
 		const durable = [
 			...contextExcludedAccounts,
 			...familyWeeklyExcludedAccounts,
-			...usageCeilingExcludedAccounts,
+			...usageCeilingExcludedAccounts.filter((entry) =>
+				entry.blockers.some((blocker) => blocker.reason === "at_ceiling"),
+			),
 		].some((entry) => entry.account.id === original);
 		if (durable) deps.strategy?.reassignAffinity?.(requestMeta, candidates[0]);
 	};
@@ -957,8 +1024,11 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		prepareSoftDemotionFollow,
 		modelForAccount,
 		applyUsageCeilingGate,
-		isUsageCeilingBlocked,
+		isUsageCeilingHeld,
+		excludeIfUsageCeilingHeld,
 		noteUsageCeilingRefusal,
+		fitsContextUnmargined,
+		stoppedOtherThanByUsageCeiling,
 		applyProviderOverloadGate,
 		shouldForwardProviderOverloadIfNoCrossProviderFallback,
 		everyRemainingCandidateUnattemptable,
