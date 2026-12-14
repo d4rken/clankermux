@@ -336,6 +336,51 @@ describe("the usage-ceiling 429 among the zero-accounts terminals", () => {
 		);
 	});
 
+	it("records a hold's served wake attempt as the first dispatch after a sibling's unsent refusal", async () => {
+		const codex = makeAccount({ name: "Codex", provider: "codex" });
+		const refused = makeAccount({
+			name: "Refused",
+			priority: 0,
+			rate_limited_until: Date.now() + 80,
+		});
+		const served = makeAccount({
+			name: "Served",
+			priority: 1,
+			rate_limited_until: Date.now() + 80,
+		});
+		seedAnthropic(refused.id, 70);
+		seedAnthropic(served.id, 10);
+		const ctx = makeContext([codex, refused, served]);
+		(ctx.dbOps as unknown as Record<string, unknown>).getAccount = mock(
+			async (id: string) =>
+				id === refused.id
+					? { ...refused, usage_ceiling_5h_pct: 60 }
+					: ([codex, served].find((a) => a.id === id) ?? null),
+		);
+		globalThis.fetch = mockFetch(async (input) => {
+			sends.push(input instanceof Request ? input.url : String(input));
+			return Response.json({
+				id: "msg_1",
+				type: "message",
+				role: "assistant",
+				content: [{ type: "text", text: "hi" }],
+				model: "claude-opus-4-7",
+				stop_reason: "end_turn",
+				usage: { input_tokens: 10, output_tokens: 5 },
+			});
+		});
+
+		const response = await callHandleProxy(sizedRequest(TOO_LARGE), ctx);
+
+		expect(response.status).toBe(200);
+		expect(sends).toHaveLength(1);
+		const begin = (
+			ctx.requestRecorder as unknown as { begin: ReturnType<typeof mock> }
+		).begin.mock.calls as unknown[][];
+		expect(begin).toHaveLength(1);
+		expect(begin[0][0]).toMatchObject({ failoverAttempts: 0 });
+	});
+
 	it("answers the overload 529 when the account the overload left is refused at its ceiling at the send", async () => {
 		const overloaded = makeAccount({ name: "Opus" });
 		const survivor = makeAccount({ name: "Codex", provider: "codex" });
