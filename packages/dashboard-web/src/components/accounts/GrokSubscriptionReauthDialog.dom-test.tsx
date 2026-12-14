@@ -229,6 +229,7 @@ describe("GrokSubscriptionReauthDialog", () => {
 					onRemove={noop}
 					onRename={noop}
 					onPriorityChange={noop}
+					onUsageCeilingChange={noop}
 					onSaveNotes={noop}
 					onRenewalChange={noop}
 					onRecordPayment={noop}

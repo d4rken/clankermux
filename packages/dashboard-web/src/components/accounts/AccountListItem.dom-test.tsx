@@ -60,6 +60,7 @@ it.each([
 				onRemove={noop}
 				onRename={noop}
 				onPriorityChange={noop}
+				onUsageCeilingChange={noop}
 				onSaveNotes={noop}
 				onRenewalChange={noop}
 				onRecordPayment={noop}
@@ -135,6 +136,7 @@ it("offers the usage refresh action on a grok-subscription account", async () =>
 				onRemove={noop}
 				onRename={noop}
 				onPriorityChange={noop}
+				onUsageCeilingChange={noop}
 				onSaveNotes={noop}
 				onRenewalChange={noop}
 				onRecordPayment={noop}

@@ -45,6 +45,8 @@ export interface MockAccount {
 	sevenDayPct: number | null;
 	/** Monthly subscription price in whole USD, or null for pay-as-you-go. */
 	monthlyUsd: number | null;
+	/** Usage ceilings in percent, as `accounts.usage_ceiling_*_pct`. */
+	usageCeilings?: { fiveHourPct: number | null; weeklyPct: number | null };
 }
 
 export const MOCK_ACCOUNTS: MockAccount[] = [
@@ -77,6 +79,8 @@ export const MOCK_ACCOUNTS: MockAccount[] = [
 		fiveHourPct: 0.34,
 		sevenDayPct: 0.48,
 		monthlyUsd: 100,
+		// A lent account: the bars draw the share above each ceiling hatched.
+		usageCeilings: { fiveHourPct: 50, weeklyPct: 60 },
 	},
 	{
 		id: "acct-cinder",

@@ -130,8 +130,9 @@ function seedAccounts(db: Database, now: number): void {
 			paused, auto_refresh_enabled, auto_fallback_enabled,
 			billing_type, identity_email, identity_organization_name,
 			identity_plan_tier, identity_captured_at, refresh_token_issued_at,
-			renewal_anchor, renewal_cadence, renewal_price_usd_micros
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			renewal_anchor, renewal_cadence, renewal_price_usd_micros,
+			usage_ceiling_5h_pct, usage_ceiling_weekly_pct
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`);
 	for (const account of MOCK_ACCOUNTS) {
 		const oauth = account.provider === "anthropic" || account.provider === "codex";
@@ -177,6 +178,8 @@ function seedAccounts(db: Database, now: number): void {
 				: new Date(now + 5 * DAY_MS).toISOString().slice(0, 10),
 			account.monthlyUsd == null ? null : "monthly",
 			account.monthlyUsd == null ? null : account.monthlyUsd * 1_000_000,
+			account.usageCeilings?.fiveHourPct ?? null,
+			account.usageCeilings?.weeklyPct ?? null,
 		);
 	}
 }

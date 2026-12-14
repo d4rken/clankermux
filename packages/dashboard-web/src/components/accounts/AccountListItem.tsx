@@ -16,6 +16,7 @@ import {
 	Power,
 	Receipt,
 	RefreshCw,
+	ShieldHalf,
 	StickyNote,
 	Trash2,
 	Unlink,
@@ -28,6 +29,10 @@ import {
 	describeAccountPolicy,
 } from "../../lib/account-policies";
 import { deriveAccountStatus } from "../../lib/account-status";
+import {
+	canEditUsageCeiling,
+	hasAnyUsageCeiling,
+} from "../../lib/usage-ceilings";
 import {
 	providerShowsCreditsBalance,
 	providerShowsWeeklyUsage,
@@ -82,6 +87,7 @@ interface AccountListItemProps {
 	onRemove: (account: Account) => void;
 	onRename: (account: Account) => void;
 	onPriorityChange: (account: Account) => void;
+	onUsageCeilingChange: (account: Account) => void;
 	onSaveNotes: (account: Account, notes: string | null) => void | Promise<void>;
 	onRenewalChange: (account: Account) => void;
 	onRecordPayment: (account: Account) => void;
@@ -137,6 +143,7 @@ export function AccountListItem({
 	onRemove,
 	onRename,
 	onPriorityChange,
+	onUsageCeilingChange,
 	onSaveNotes,
 	onRenewalChange,
 	onRecordPayment,
@@ -501,6 +508,20 @@ export function AccountListItem({
 								<Zap className="mr-item h-4 w-4" />
 								Change Priority
 							</DropdownMenuItem>
+							{canEditUsageCeiling(account) && (
+								<DropdownMenuItem
+									onClick={() => onUsageCeilingChange(account)}
+									title={policyCopy("usageCeiling").description}
+								>
+									<ShieldHalf className="mr-item h-4 w-4" />
+									{policyCopy("usageCeiling").menuLabel}
+									{hasAnyUsageCeiling(account) && (
+										<span className="ml-auto text-xs text-muted-foreground">
+											On
+										</span>
+									)}
+								</DropdownMenuItem>
+							)}
 							<DropdownMenuItem
 								onClick={() => onRenewalChange(account)}
 								title={
@@ -774,6 +795,7 @@ export function AccountListItem({
 							earliestResets={earliestResets}
 							latestResets={latestResets}
 							poolScopedFamilies={poolScopedFamilies}
+							usageCeilings={account.usageCeilings}
 							compact
 						/>
 					)}
