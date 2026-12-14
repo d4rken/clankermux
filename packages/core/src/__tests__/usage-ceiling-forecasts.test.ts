@@ -699,6 +699,42 @@ describe("the runway with the ceiling evidence routing reads", () => {
 		expect(outcome.unprojectableAccountIds).toEqual(["a"]);
 	});
 
+	it("keeps a dated hold beside a ceiling axis it cannot read", () => {
+		const tomorrow = NOW + DAY;
+		const base = source([
+			axis({ axis: "five_hour" }),
+			axis({ axis: "weekly", utilization: 70, resetAtMs: tomorrow }),
+			unknownAxis("weekly_oauth_apps"),
+		]);
+		const held: RunwayAccountSource = {
+			...base,
+			usageData: {
+				...(base.usageData as object),
+				seven_day: {
+					utilization: 70,
+					resets_at: new Date(tomorrow).toISOString(),
+				},
+			} as never,
+		};
+		expect(toRunwayAccountInput(held)).toMatchObject({
+			ceilingHolds: [{ windowKind: "seven_day", untilMs: tomorrow }],
+			ceilingUsageUnknown: true,
+		});
+		const outcome = run(held);
+		expect(outcome.kind).toBe("out-now");
+		if (outcome.kind !== "out-now") return;
+		expect(outcome.causes).toEqual([
+			{ accountId: "a", windowKind: "seven_day" },
+		]);
+		expect(outcome.unprojectableAccountIds).toEqual(["a"]);
+		// Unprojectable once the hold ends.
+		expect(
+			computeCapacityRunway([toRunwayAccountInput(held)], NOW + 2 * DAY, DAY, {
+				probePaceMargin: false,
+			}).kind,
+		).toBe("unknown");
+	});
+
 	function unknownAxis(
 		which: UsageAxisEvidence["axis"],
 		family?: UsageAxisEvidence["family"],

@@ -1387,8 +1387,33 @@ function buildPool(
 	const assumedCredits: RunwayAssumedCredits[] = [];
 
 	for (const account of accounts) {
+		// A hold is a fact about now, so it is never paced. It says nothing about
+		// the account once it ends.
+		const holdIntervals: WindowDeadInterval[] = [];
+		for (const hold of account.ceilingHolds ?? []) {
+			const endMs = Math.min(hold.untilMs, horizonEndMs);
+			if (endMs > now) {
+				holdIntervals.push({
+					windowKind: hold.windowKind,
+					startMs: now,
+					endMs,
+				});
+			}
+		}
+		// Held now and unprojectable after: dead for the whole horizon, as an
+		// excluded account is, but naming only the holds as causes.
+		const poolHeldNow = (): void => {
+			if (holdIntervals.length === 0) return;
+			pooled.push({
+				accountId: account.accountId,
+				windowIntervals: holdIntervals,
+				union: [{ startMs: now, endMs: horizonEndMs }],
+			});
+		};
+
 		if (account.ceilingUsageUnknown) {
 			unprojectableAccountIds.push(account.accountId);
+			poolHeldNow();
 			continue;
 		}
 		if (account.unmetered) {
@@ -1472,34 +1497,12 @@ function buildPool(
 				windowIntervals.push(...intervals);
 			}
 		}
-		// A hold is a fact about now, so it is never paced. It says nothing about
-		// the account once it ends.
-		const holdIntervals: WindowDeadInterval[] = [];
-		for (const hold of account.ceilingHolds ?? []) {
-			const endMs = Math.min(hold.untilMs, horizonEndMs);
-			if (endMs > now) {
-				holdIntervals.push({
-					windowKind: hold.windowKind,
-					startMs: now,
-					endMs,
-				});
-			}
-		}
-
 		// The intervals collected from this account's CONFIDENT windows are
 		// discarded along with it — a partial constraint set is not a bound.
 		if (!readable || learning) {
 			unprojectableAccountIds.push(account.accountId);
 			if (learning) learningAccountIds.push(account.accountId);
-			// Held now and unprojectable after: dead for the whole horizon, as an
-			// excluded account is, but naming only the holds as causes.
-			if (holdIntervals.length > 0) {
-				pooled.push({
-					accountId: account.accountId,
-					windowIntervals: holdIntervals,
-					union: [{ startMs: now, endMs: horizonEndMs }],
-				});
-			}
+			poolHeldNow();
 			continue;
 		}
 		windowIntervals.push(...holdIntervals);
