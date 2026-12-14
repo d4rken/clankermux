@@ -797,6 +797,8 @@ describe("usage ceilings inside the holds", () => {
 			// Nothing was sent, so no burst 429 stands for this request.
 			expect(holds.burstHoldDeclined).toBe(false);
 			expect(holds.burstHeldAccountForGiveUp).toBeNull();
+			// The ceiling stop is left for the request's terminal.
+			expect(holds.burstHoldEndedAtUsageCeiling).toBe(true);
 			// The double-attempt guard and the staged-body cleanup still run.
 			expect(holds.burstAttemptedAccountId).toBe(held.id);
 			expect(discard).toHaveBeenCalledWith(requestMeta.id);

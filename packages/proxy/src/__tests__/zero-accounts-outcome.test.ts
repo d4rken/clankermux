@@ -187,6 +187,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 		burstAttemptedAccountId: null,
 		burstHoldDeclined: false,
 		burstHeldAccountForGiveUp: null,
+		burstHoldEndedAtUsageCeiling: false,
 		burstHeldId: null,
 		...holds,
 	} as unknown as RecoveryHolds;

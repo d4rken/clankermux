@@ -298,6 +298,12 @@ export interface RecoveryHolds {
 	readonly burstAttemptedAccountId: string | null;
 	readonly burstHoldDeclined: boolean;
 	readonly burstHeldAccountForGiveUp: Account | null;
+	/**
+	 * A burst hold ended because the held account reached its usage ceiling
+	 * before this request sent anything: a ceiling stop that no attempt
+	 * recorded, for the request's terminal.
+	 */
+	readonly burstHoldEndedAtUsageCeiling: boolean;
 	readonly burstHeldId: string | null;
 }
 
@@ -350,6 +356,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 	// `burstHeldAccountForGiveUp`) rather than the generic ALL_ACCOUNTS_FAILED.
 	let burstHoldDeclined = false;
 	let burstHeldAccountForGiveUp: Account | null = null;
+	let burstHoldEndedAtUsageCeiling = false;
 	// Candidates an OVERLOAD stopped from reaching upstream, from either of two
 	// routes: refused by half-open probe admission (another request is probing,
 	// or an open bucket won a race against the gate), or dropped by the attempt
@@ -1289,7 +1296,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			if (upstreamSendCount(requestMeta) > 0) {
 				cacheBodyStore.discardStaged(requestMeta.id);
 				keepBurstGiveUp();
-			}
+			} else burstHoldEndedAtUsageCeiling = true;
 			return { kind: "gave-up" };
 		}
 		// Provider-overload precedence: an open family/provider breaker means the
@@ -1335,6 +1342,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		const atCeiling = holdResult === HOLD_USAGE_CEILING;
 		if (atCeiling) gates.excludeIfUsageCeilingHeld(heldAccount);
 		if (!atCeiling || upstreamSendCount(requestMeta) > 0) keepBurstGiveUp();
+		else burstHoldEndedAtUsageCeiling = true;
 		// Double-attempt guard: the held account was just re-probed by the hold. If
 		// its cooldown lapsed it may now be back in `accounts`, so mark it attempted
 		// to make the normal loop skip it (no wasteful duplicate request at the same
@@ -1381,6 +1389,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		},
 		get burstHeldAccountForGiveUp() {
 			return burstHeldAccountForGiveUp;
+		},
+		get burstHoldEndedAtUsageCeiling() {
+			return burstHoldEndedAtUsageCeiling;
 		},
 		burstHeldId,
 	};

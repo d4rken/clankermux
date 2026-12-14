@@ -1402,12 +1402,13 @@ async function handleIngestedProxy(
 	if (req.signal.aborted) return createClientAbortResponse();
 
 	// Every attempt this request made was refused at the send by a usage
-	// ceiling the account reached after selection, before anything was sent:
-	// the pool was empty all along, and the zero-accounts terminal answers as
-	// it would have had the gate seen the ceiling. A send or any other ending
-	// keeps the terminals below.
+	// ceiling the account reached after selection, before anything was sent,
+	// or a burst hold ended on one before its re-probe: the pool was empty all
+	// along, and the zero-accounts terminal answers as it would have had the
+	// gate seen the ceiling. A send or any other ending keeps the terminals
+	// below.
 	if (
-		unsentCeilingRefusals > 0 &&
+		(unsentCeilingRefusals > 0 || holds.burstHoldEndedAtUsageCeiling) &&
 		unsentCeilingRefusals === admittedAttempts &&
 		upstreamSendCount(requestMeta) === 0
 	)

@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
 import { usageCache } from "@clankermux/providers";
 import {
 	makeAccount as canonicalAccount,
@@ -1749,6 +1757,73 @@ describe("burst-retry hold integration (handleProxy)", () => {
 		expect(
 			routingAttempts(ctx).map((a) => [a.kind, a.status, a.error]),
 		).toEqual([["local_reject", 429, "usage_ceiling"]]);
+	});
+
+	it("a ceiling reached during the hold's wait, before any re-probe, answers with the ceiling 429", async () => {
+		const held = makeAccount({
+			id: "held",
+			name: "Cache",
+			usage_ceiling_5h_pct: 50,
+		});
+		seedFreshHeadroom("held");
+		// A concurrent request tripped the marker: the hold is entered with no
+		// first attempt of this request's own.
+		markAnthropicBurstThrottle();
+		let upstreamCalls = 0;
+		globalThis.fetch = mockFetch(
+			mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+				if (!isProxyCall(input)) return originalFetch(input as never, init);
+				upstreamCalls += 1;
+				return ok200();
+			}),
+		);
+		const ctx = makeContext([held], "held");
+		(ctx as unknown as { strategy: unknown }).strategy =
+			makeStrategyHit("held");
+		// Every wait is the full jitter, long enough to change the reading in.
+		const random = spyOn(Math, "random").mockReturnValue(1);
+		try {
+			const { handleProxy } = await import("./fixtures/routing-harness");
+			const pending = handleProxy(
+				makeRequest(),
+				new URL("https://proxy.local/v1/messages"),
+				ctx,
+				undefined,
+				undefined,
+				false,
+				{ ...HOLD_TIMING_OVERRIDE, jitterMs: 300 },
+			);
+			while (getActiveHoldCount() === 0) await Bun.sleep(1);
+			// The owner's use elsewhere crosses the 5h ceiling mid-wait.
+			usageCache.set("held", {
+				five_hour: {
+					utilization: 60,
+					resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+				},
+				seven_day: {
+					utilization: 20,
+					resets_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+				},
+			} as never);
+			const res = await pending;
+
+			expect(upstreamCalls).toBe(0);
+			expect(res.status).toBe(429);
+			expect(res.headers.get("x-clankermux-pool-status")).toBe("usage-ceiling");
+			expect(res.headers.get("x-clankermux-burst-retry")).toBeNull();
+			expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+			const synthetic = (
+				ctx.requestRecorder as unknown as {
+					recordSynthetic: ReturnType<typeof mock>;
+				}
+			).recordSynthetic.mock.calls as unknown[][];
+			expect(synthetic.map((c) => c[2])).toEqual(["usage_ceiling"]);
+			expect(
+				(synthetic[0][0] as { failoverAttempts: number }).failoverAttempts,
+			).toBe(0);
+		} finally {
+			random.mockRestore();
+		}
 	});
 
 	it("a ceiling reached after the burst 429 keeps the burst give-up: that 429 was sent", async () => {
