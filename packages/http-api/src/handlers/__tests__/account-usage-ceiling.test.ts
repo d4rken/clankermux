@@ -303,4 +303,71 @@ describe("account usage ceilings", () => {
 			],
 		});
 	});
+
+	it("reports what holds each account at its ceilings, scoped holds by family", async () => {
+		const resetMs = Date.now() + 40 * HOUR;
+		usageCache.setWithAgeForTests(
+			"claude",
+			{
+				five_hour: {
+					utilization: 30,
+					resets_at: new Date(Date.now() + 2 * HOUR).toISOString(),
+				},
+				seven_day: {
+					utilization: 50,
+					resets_at: new Date(resetMs).toISOString(),
+				},
+				limits: [
+					{
+						kind: "weekly_scoped",
+						group: "weekly",
+						percent: 90,
+						resets_at: new Date(resetMs).toISOString(),
+						scope: { model: { id: null, display_name: "Fable" } },
+						is_active: true,
+					},
+				],
+			} as unknown as UsageData,
+			0,
+		);
+		try {
+			await post("claude", { fiveHourPct: 85, weeklyPct: 80 });
+			await post("zai", { fiveHourPct: null, weeklyPct: 60 });
+			const config = {
+				getUsageThrottlingFiveHourEnabled: () => false,
+				getUsageThrottlingWeeklyEnabled: () => false,
+				getPayloadRetentionMs: () => 24 * HOUR,
+			} as unknown as Config;
+			const list = (await (
+				await createAccountsListHandler(db, config)()
+			).json()) as AccountResponse[];
+			const holds = Object.fromEntries(
+				list.map((a) => [a.id, a.usageCeilingHolds]),
+			);
+			expect(holds.claude).toEqual([
+				{
+					axis: "weekly_scoped",
+					family: "fable",
+					reason: "at_ceiling",
+					ceilingPct: 80,
+					utilizationPct: 90,
+					resetAt: resetMs,
+				},
+			]);
+			// Nothing has read the Z.ai account's usage yet.
+			expect(holds.zai).toEqual([
+				{
+					axis: "weekly",
+					family: null,
+					reason: "usage_unknown",
+					ceilingPct: 60,
+					utilizationPct: null,
+					resetAt: null,
+				},
+			]);
+			expect(holds.codex).toEqual([]);
+		} finally {
+			usageCache.delete("claude");
+		}
+	});
 });

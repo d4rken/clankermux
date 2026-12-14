@@ -82,6 +82,7 @@ import {
 	refreshAnthropicBankedResetsForAccount,
 	refreshCodexResetCreditsForAccount,
 	refreshCodexUsageForAccount,
+	resolveUsageCeiling,
 	restartUsagePollingForAccount,
 	sessionCacheStore,
 } from "@clankermux/proxy";
@@ -96,6 +97,7 @@ import type {
 	LoadBalancingStrategy,
 	RateLimitReason,
 	StaleUsageInfo,
+	UsageCeilingHold,
 	UsageCeilings,
 	UsageExhaustionBinding,
 } from "@clankermux/types";
@@ -1478,6 +1480,10 @@ export async function listAccountResponses(
 							freshForMs: UI_STALE_HORIZON_MS,
 						}),
 					),
+					usageCeilingHolds: usageCeilingHoldsFor(
+						{ ...account, provider },
+						viewReadAt,
+					),
 					renewalAnchor: account.renewal_anchor ?? null,
 					renewalAnchorSource:
 						(account.renewal_anchor_source as
@@ -1671,6 +1677,33 @@ export function createAccountNotesUpdateHandler(dbOps: DatabaseOperations) {
 			);
 		}
 	};
+}
+
+/**
+ * The account's ceiling blockers, from the resolver routing uses. No request
+ * family is given, so every scoped hold is listed with its family.
+ */
+function usageCeilingHoldsFor(
+	account: {
+		id: string;
+		provider: string;
+		usage_ceiling_5h_pct: number | null;
+		usage_ceiling_weekly_pct: number | null;
+	},
+	now: number,
+): UsageCeilingHold[] {
+	const evaluation = resolveUsageCeiling(account, null, now);
+	if (!evaluation) return [];
+	const ceilings = usageCeilingsOf(account);
+	return evaluation.blockers.map((blocker) => ({
+		axis: blocker.axis,
+		family: blocker.family ?? null,
+		reason: blocker.reason,
+		ceilingPct:
+			blocker.axis === "five_hour" ? ceilings.fiveHourPct : ceilings.weeklyPct,
+		utilizationPct: blocker.utilization,
+		resetAt: blocker.resetAtMs,
+	}));
 }
 
 /** One ceiling field: an integer percent in range, or null to clear it. */

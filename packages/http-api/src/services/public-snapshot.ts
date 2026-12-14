@@ -689,6 +689,8 @@ interface AccountHolds {
 	causeResetMs: number | null;
 	/** When this account's routing exclusions all lift, or null when it has none. */
 	gateRecoveryMs: number | null;
+	/** A routing exclusion holds it that no clock lifts (a ceiling on unknown usage). */
+	gateHeldIndefinitely?: boolean;
 }
 
 /**
@@ -743,6 +745,7 @@ export function earliestPoolRecoveryMs(
 		else if (state !== "available") lifts.push(account.causeResetMs);
 		if (account.cooldownLockMs !== null) lifts.push(account.cooldownLockMs);
 		if (account.gateRecoveryMs !== null) lifts.push(account.gateRecoveryMs);
+		if (account.gateHeldIndefinitely) lifts.push(null);
 
 		// Nothing holds it: it is routable now, so the pool waits on nothing here.
 		if (lifts.length === 0) continue;
@@ -1134,6 +1137,7 @@ export function createPublicSnapshotReader(
 				cooldownLockMs,
 				causeResetMs: presentation.resetMs,
 				gateRecoveryMs: gateRecoveryByAccount.get(row.id) ?? null,
+				gateHeldIndefinitely: gateRecoveryByAccount.get(row.id) === null,
 			};
 
 			const snapshot: PublicAccountSnapshot = {

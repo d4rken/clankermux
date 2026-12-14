@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Config } from "@clankermux/config";
+import { usageCache } from "@clankermux/providers";
 import {
 	applyProviderOverloadCooldown,
 	clearProviderOverloadCooldown,
@@ -149,4 +150,68 @@ it.each([
 		model ? 1 : 0,
 	);
 	expect(inspectProviderOverload("anthropic", model, now)).toEqual(before);
+});
+
+describe("usage ceilings", () => {
+	afterEach(() => usageCache.delete("ceiling-a"));
+	const capped = {
+		id: "ceiling-a",
+		name: "Owner",
+		provider: "anthropic",
+		usage_ceiling_weekly_pct: 80,
+	} as Account;
+	const snapshot = { ...account, id: "ceiling-a" } as PublicAccountSnapshot;
+	const evaluate = (candidateIds: string[]) =>
+		buildWorkloadAvailability(
+			[snapshot],
+			[capped],
+			candidateIds,
+			new Map(),
+			true,
+			config,
+			Date.now(),
+		);
+
+	it("holds only the family whose scoped window is at the ceiling", () => {
+		const resetMs = Date.now() + 86_400_000;
+		usageCache.set("ceiling-a", {
+			five_hour: {
+				utilization: 10,
+				resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+			},
+			seven_day: {
+				utilization: 40,
+				resets_at: new Date(resetMs).toISOString(),
+			},
+			limits: [
+				{
+					kind: "weekly_scoped",
+					group: "7d",
+					percent: 85,
+					resets_at: new Date(resetMs).toISOString(),
+					scope: { model: { id: "fable", display_name: "Fable" } },
+					is_active: true,
+				},
+			],
+		} as never);
+		const rows = evaluate(["ceiling-a"]);
+		expect(
+			rows.find((r) => r.id === "class:anthropic")?.availableAccounts,
+		).toBe(1);
+		expect(rows.find((r) => r.id === "family:fable")).toMatchObject({
+			availableAccounts: 0,
+			constrainedAccounts: 1,
+			nextRecoveryAtMs: resetMs,
+		});
+	});
+
+	it("publishes no recovery for a ceiling held on unknown usage", () => {
+		const rows = evaluate([]);
+		for (const row of rows)
+			expect(row).toMatchObject({
+				availableAccounts: 0,
+				constrainedAccounts: 1,
+				nextRecoveryAtMs: null,
+			});
+	});
 });

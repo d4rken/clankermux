@@ -9,6 +9,8 @@ import {
 	inspectProviderOverload,
 	resolveFamilyWeeklyExclusion,
 	resolveFamilyWeeklyPacing,
+	resolveUsageCeiling,
+	usageCeilingRequestFamily,
 } from "@clankermux/proxy";
 import type { Account } from "@clankermux/types";
 import type { PublicAccountSnapshot } from "./public-snapshot";
@@ -124,6 +126,18 @@ export function buildWorkloadAvailability(
 					eligible = false;
 					recovery = Math.max(recovery ?? 0, until);
 				}
+			}
+			// The same ceiling routing applies, for this group's family; a hold
+			// nothing dates (usage unknown) has no recovery to publish.
+			const ceiling = resolveUsageCeiling(
+				routingAccount,
+				usageCeilingRequestFamily(model),
+				now,
+			);
+			if (ceiling && !ceiling.eligible) {
+				eligible = false;
+				if (ceiling.recoveryAtMs === null) unscheduled = true;
+				else recovery = Math.max(recovery ?? 0, ceiling.recoveryAtMs);
 			}
 			if (eligible) result.availableAccounts++;
 			else {

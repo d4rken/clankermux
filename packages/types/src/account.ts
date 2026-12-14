@@ -199,6 +199,22 @@ export function usageCeilingsOf(account: {
 export const USAGE_CEILING_MIN_PCT = 1;
 export const USAGE_CEILING_MAX_PCT = 99;
 
+/**
+ * A window that holds an account at its usage ceiling: at or over it, or
+ * ceilinged with no usable reading (`usage_unknown`).
+ */
+export interface UsageCeilingHold {
+	axis: "five_hour" | "weekly" | "weekly_oauth_apps" | "weekly_scoped";
+	/** The model family of a `weekly_scoped` window; null otherwise. */
+	family: string | null;
+	reason: "at_ceiling" | "usage_unknown";
+	ceilingPct: number | null;
+	/** The reading that reached the ceiling; null for `usage_unknown`. */
+	utilizationPct: number | null;
+	/** Timestamp (ms) the window resets; null when undated. */
+	resetAt: number | null;
+}
+
 /** Which ceilings this account's usage evidence can enforce. */
 export interface UsageCeilingCapabilities {
 	fiveHour: boolean;
@@ -739,6 +755,12 @@ export interface AccountResponse {
 	usageCeilings?: UsageCeilings;
 	/** Which of {@link usageCeilings} can be set. Omitted where not computed. */
 	usageCeilingCapabilities?: UsageCeilingCapabilities;
+	/**
+	 * What holds the account at its ceilings now, as routing judges it. A
+	 * scoped hold names its family and refuses only that family's requests.
+	 * Empty when nothing holds it; omitted where not computed.
+	 */
+	usageCeilingHolds?: UsageCeilingHold[];
 	renewalAnchor?: string | null;
 	/**
 	 * How `renewalAnchor` got its value:
