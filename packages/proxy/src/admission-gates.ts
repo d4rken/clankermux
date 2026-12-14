@@ -7,6 +7,8 @@ import {
 	PROTECTED_FAMILY,
 	resolveModelMaxContextWindow,
 	SAFETY_MARGIN,
+	type UsageCeilingBlocker,
+	usageCeilingForAxis,
 } from "@clankermux/core";
 import { Logger } from "@clankermux/logger";
 import {
@@ -19,6 +21,7 @@ import {
 import {
 	type Account,
 	type RequestMeta,
+	type UsageCeilings,
 	usageCeilingsOf,
 } from "@clankermux/types";
 import { getCodexTransientFailureUntil } from "./codex-transient-health";
@@ -61,6 +64,26 @@ import {
 import { resolveEffectiveWeeklySlope } from "./weekly-burn-slope";
 
 const log = new Logger("Proxy");
+
+// Held accounts already announced at info, so a hold logs once when it starts
+// and once when the account next passes the gate, not on every request.
+const announcedUsageCeilingHolds = new Set<string>();
+
+function describeUsageCeilingBlockers(
+	blockers: UsageCeilingBlocker[],
+	ceilings: UsageCeilings,
+): string {
+	return blockers
+		.map((blocker) => {
+			const axis = blocker.family
+				? `${blocker.axis}:${blocker.family}`
+				: blocker.axis;
+			if (blocker.reason !== "at_ceiling") return `${axis} ${blocker.reason}`;
+			const limit = usageCeilingForAxis(blocker.axis, ceilings);
+			return `${axis} at_ceiling ${blocker.utilization}%/${limit}%`;
+		})
+		.join(", ");
+}
 
 /** An account the provider-overload gate excluded, with its block deadline. */
 export type ProviderOverloadedAccount = {
@@ -289,27 +312,40 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		);
 		return evaluation && !evaluation.eligible ? evaluation : null;
 	};
-	const usageCeilingHold = (account: Account, now: number): boolean => {
+	const usageCeilingHold = (account: Account, now: number) => {
 		const evaluation = usageCeilingRefusal(account, now);
-		if (!evaluation) return false;
+		if (!evaluation) return null;
 		recordUsageCeilingExclusion({
 			account,
 			blockers: evaluation.requestBlockers,
 			recoveryAtMs: evaluation.recoveryAtMs,
 			ceilings: usageCeilingsOf(account),
 		});
-		return true;
+		return evaluation;
 	};
 	const applyUsageCeilingGate = (candidates: Account[]): Account[] => {
 		const now = Date.now();
 		const passed: Account[] = [];
 		const held: Account[] = [];
 		for (const account of candidates) {
-			if (usageCeilingHold(account, now)) held.push(account);
-			else passed.push(account);
+			const evaluation = usageCeilingHold(account, now);
+			if (!evaluation) {
+				passed.push(account);
+				if (announcedUsageCeilingHolds.delete(account.id)) {
+					log.info(`Usage-ceiling hold ended: ${account.name}`);
+				}
+				continue;
+			}
+			held.push(account);
+			if (!announcedUsageCeilingHolds.has(account.id)) {
+				announcedUsageCeilingHolds.add(account.id);
+				log.info(
+					`Usage-ceiling hold started: ${account.name} (${describeUsageCeilingBlockers(evaluation.requestBlockers, usageCeilingsOf(account))})`,
+				);
+			}
 		}
 		if (held.length > 0) {
-			log.info(
+			log.debug(
 				`Usage-ceiling gate held back ${held.length} account(s): ${held.map((account) => account.name).join(", ")}`,
 			);
 		}
@@ -318,7 +354,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 	const isUsageCeilingHeld = (account: Account): boolean =>
 		usageCeilingRefusal(account, Date.now()) !== null;
 	const excludeIfUsageCeilingHeld = (account: Account): boolean =>
-		usageCeilingHold(account, Date.now());
+		usageCeilingHold(account, Date.now()) !== null;
 	const noteUsageCeilingRefusal = (
 		account: Account,
 		refusal: Omit<UsageCeilingExcludedAccount, "account">,
