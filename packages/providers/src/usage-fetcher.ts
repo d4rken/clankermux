@@ -1086,10 +1086,12 @@ function collectZaiObservedWindows(usage: ZaiUsageData): ObservedWindow[] {
 function readZaiWindow(
 	window: ZaiUsageWindow | null | undefined,
 ): { util: number; resetMs: number | null } | null {
-	if (!window || !Number.isFinite(window.percentage)) return null;
+	const util = window?.percentage;
+	if (!window || typeof util !== "number" || !Number.isFinite(util))
+		return null;
 	const resetMs = window.resetAt;
 	return {
-		util: window.percentage,
+		util,
 		resetMs: resetMs !== null && Number.isFinite(resetMs) ? resetMs : null,
 	};
 }
@@ -1336,6 +1338,13 @@ interface UsageCacheEntry {
 	observedAtMs: number | null;
 	/** Restored from storage rather than read by this process. */
 	restored?: true;
+	/**
+	 * The healthy cadence the poll that replaces this reading is armed on, or
+	 * null when unknown. See {@link UsageCache.observationCadenceMs}.
+	 */
+	cadenceMs: number | null;
+	/** `cadenceMs` is the one in force at the write, until the next healthy arm. */
+	cadencePending?: true;
 }
 
 /** Where Anthropic usage reads outlive the process. Must not throw. */
@@ -1491,7 +1500,12 @@ class UsageCache {
 	 */
 	private writeFetchedEntry(accountId: string, data: AnyUsageData): number {
 		const observedAtMs = Date.now();
-		this.cache.set(accountId, { data, timestamp: observedAtMs, observedAtMs });
+		this.cache.set(accountId, {
+			data,
+			timestamp: observedAtMs,
+			observedAtMs,
+			...this.pendingCadence(accountId),
+		});
 		// A poll's explicit absence raises the header store's absence watermark,
 		// so a 5h header reading observed before it never outlives it. The shape
 		// stays header evidence alone.
@@ -1694,7 +1708,7 @@ class UsageCache {
 				headerFresh,
 				holdActive,
 			);
-			this.pollCadences.set(
+			this.recordPollCadence(
 				accountId,
 				policy?.demandAware
 					? Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS)
@@ -1938,6 +1952,48 @@ class UsageCache {
 	 */
 	pollCadenceMs(accountId: string): number | null {
 		return this.pollCadences.get(accountId) ?? null;
+	}
+
+	/**
+	 * A poller outside this cache (the Codex one) armed the account's next
+	 * healthy read on `cadenceMs`, or holds no schedule for it (null). Its
+	 * readings are then stamped as this cache's own pollers' are.
+	 */
+	notePollCadence(accountId: string, cadenceMs: number | null): void {
+		if (cadenceMs === null) this.pollCadences.delete(accountId);
+		else this.recordPollCadence(accountId, cadenceMs);
+	}
+
+	/**
+	 * The cadence of the poll that replaces the cached reading: set by the
+	 * first healthy arm after its write (the one in force until then), never
+	 * moved after. Null without a reading, for a restored one, or before any
+	 * arm. E.g. a reading armed idle (9 min) keeps 9 min when traffic re-arms
+	 * to active (90 s); one armed at 90 s keeps 90 s when a later arm goes idle
+	 * without a new reading.
+	 */
+	observationCadenceMs(accountId: string): number | null {
+		return this.cache.get(accountId)?.cadenceMs ?? null;
+	}
+
+	/** The healthy cadence just armed, which settles a pending reading's. */
+	private recordPollCadence(accountId: string, cadenceMs: number): void {
+		this.pollCadences.set(accountId, cadenceMs);
+		const entry = this.cache.get(accountId);
+		if (entry?.cadencePending) {
+			entry.cadenceMs = cadenceMs;
+			delete entry.cadencePending;
+		}
+	}
+
+	/** A reading written now: the cadence in force, until the next arm. */
+	private pendingCadence(
+		accountId: string,
+	): Pick<UsageCacheEntry, "cadenceMs" | "cadencePending"> {
+		return {
+			cadenceMs: this.pollCadences.get(accountId) ?? null,
+			cadencePending: true,
+		};
 	}
 
 	/**
@@ -2309,11 +2365,14 @@ class UsageCache {
 			this.anthropicReadBudget.seed(accountId, lastRead);
 		if (restored.reading === null || observedAt === null) return;
 		if (this.cache.has(accountId)) return;
+		// The previous process's cadence is unknown and no arm here vouches for
+		// it, so the reading gets the strictest bound.
 		this.cache.set(accountId, {
 			data: restored.reading,
 			timestamp: observedAt,
 			observedAtMs: observedAt,
 			restored: true,
+			cadenceMs: null,
 		});
 	}
 
@@ -3166,6 +3225,7 @@ class UsageCache {
 			data,
 			timestamp: Date.now(),
 			observedAtMs: null,
+			...this.pendingCadence(accountId),
 		});
 
 		if (this.cache.size % 100 === 0) {
@@ -3188,6 +3248,8 @@ class UsageCache {
 		accountId: string,
 		data: AnyUsageData,
 		ageMs: number,
+		/** The arm after it settled this cadence; omitted, it is still pending. */
+		cadenceMs?: number | null,
 	): void {
 		// A live fetch that happened `ageMs` ago: both instants move back together,
 		// because that is what the entry this constructs stands in for.
@@ -3196,6 +3258,9 @@ class UsageCache {
 			data,
 			timestamp: writtenAt,
 			observedAtMs: writtenAt,
+			...(cadenceMs === undefined
+				? this.pendingCadence(accountId)
+				: { cadenceMs }),
 		});
 	}
 
@@ -3437,8 +3502,9 @@ class UsageCache {
 	 * whether it carried the 5h claim at all (`classifyFiveHourClaimShape`).
 	 * Dropped unless `epoch` is still the account's, so a response sent before
 	 * the poller stopped, restarted or was fenced cannot repopulate the store
-	 * afterwards. Merged as `mergeHeaderWindows` says. Writes nothing to the
-	 * database.
+	 * afterwards. Merged as `mergeHeaderWindows` says, each reading stamped
+	 * with the poll cadence in force, which no later arm moves. Writes nothing
+	 * to the database.
 	 */
 	recordUsageHeaders(
 		accountId: string,
@@ -3452,6 +3518,7 @@ class UsageCache {
 			claims,
 			observedAtMs,
 			fiveHourShape,
+			this.pollCadences.get(accountId) ?? null,
 		);
 		if (
 			incoming.fiveHour === null &&
@@ -3505,6 +3572,7 @@ class UsageCache {
 				writtenAtMs: cached.timestamp,
 				observedAtMs: cached.observedAtMs,
 				freshAtMs: this.pollFreshAtMs(accountId, cached, now),
+				cadenceMs: cached.cadenceMs,
 			},
 			fiveHour || sevenDay || fiveHourShape || fiveHourAbsentAtMs !== null
 				? { fiveHour, sevenDay, fiveHourShape, fiveHourAbsentAtMs }

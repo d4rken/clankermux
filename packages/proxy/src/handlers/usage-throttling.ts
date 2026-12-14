@@ -140,9 +140,12 @@ function collectWindows(
 
 	if ("tokens_limit" in data || "time_limit" in data) {
 		const zai = data as {
-			tokens_limit?: { percentage?: number; resetAt?: number | null } | null;
+			tokens_limit?: {
+				percentage?: number | null;
+				resetAt?: number | null;
+			} | null;
 			tokens_limit_weekly?: {
-				percentage?: number;
+				percentage?: number | null;
 				resetAt?: number | null;
 			} | null;
 		};

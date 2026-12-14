@@ -33,6 +33,8 @@ export interface HeaderWindowReading {
 	status: string;
 	/** When the response carrying it arrived. */
 	observedAtMs: number;
+	/** See {@link UsageAxisView.cadenceMs}; absent when unknown. */
+	cadenceMs?: number | null;
 }
 
 /** Whether one response carried the 5h claim (`classifyFiveHourClaimShape`). */
@@ -40,6 +42,8 @@ export interface FiveHourShapeObservation {
 	kind: "present" | "absent";
 	/** When the response carrying it arrived. */
 	observedAtMs: number;
+	/** See {@link UsageAxisView.cadenceMs}; absent when unknown. */
+	cadenceMs?: number | null;
 }
 
 export interface HeaderWindows {
@@ -62,6 +66,12 @@ export interface UsageAxisView {
 	observedAtMs: number | null;
 	/** The instant freshness bounds measure this axis from. */
 	freshAtMs: number;
+	/**
+	 * The healthy poll cadence in force for the observation `observedAtMs`
+	 * names, as the cache recorded it with that observation; null when
+	 * unknown. A later change of cadence leaves it as it was.
+	 */
+	cadenceMs: number | null;
 }
 
 export interface UsageView {
@@ -73,6 +83,8 @@ export interface UsageView {
 	pollObservedAtMs: number | null;
 	/** The instant freshness bounds measure the poll's own axes from. */
 	pollFreshAtMs: number;
+	/** {@link UsageAxisView.cadenceMs} of the poll reading. */
+	pollCadenceMs: number | null;
 }
 
 /** The poll reading a view is built on. */
@@ -85,6 +97,8 @@ export interface PollReading {
 	 * the cache vouches that it is still current (`UsageCache` idle trust).
 	 */
 	freshAtMs?: number;
+	/** {@link UsageAxisView.cadenceMs} of the reading; absent when unknown. */
+	cadenceMs?: number | null;
 }
 
 /** The latest instant a `Date` can hold; a later reset cannot be formatted. */
@@ -132,15 +146,21 @@ export function headerWindowFromClaim(
 	};
 }
 
-/** The account-wide `5h`/`7d` claims of one response, validated. */
+/**
+ * The account-wide `5h`/`7d` claims of one response, validated, each stamped
+ * with `cadenceMs` when it is known.
+ */
 export function headerWindowsFromClaims(
 	claims: readonly ExtractedClaimReading[],
 	observedAtMs: number,
 	fiveHourShape: FiveHourClaimShape = "unknown",
+	cadenceMs: number | null = null,
 ): HeaderWindows {
+	const stamp = cadenceMs !== null ? { cadenceMs } : {};
 	const pick = (token: string) => {
 		const found = claims.find((c) => c.claim === token);
-		return found ? headerWindowFromClaim(found, observedAtMs) : null;
+		const reading = found ? headerWindowFromClaim(found, observedAtMs) : null;
+		return reading && { ...reading, ...stamp };
 	};
 	return {
 		fiveHour: pick("5h"),
@@ -148,7 +168,7 @@ export function headerWindowsFromClaims(
 		fiveHourShape:
 			fiveHourShape === "unknown"
 				? null
-				: { kind: fiveHourShape, observedAtMs },
+				: { kind: fiveHourShape, observedAtMs, ...stamp },
 		fiveHourAbsentAtMs: fiveHourShape === "absent" ? observedAtMs : null,
 	};
 }
@@ -177,6 +197,18 @@ function newerShape(
 function laterOf(a: number | null, b: number | null): number | null {
 	if (a === null) return b;
 	return b === null ? a : Math.max(a, b);
+}
+
+/** A merged axis is timed by the newer of its two observations, cadence included. */
+function newerObservation(
+	pollObservedAtMs: number | null,
+	pollCadenceMs: number | null,
+	headerObservedAtMs: number,
+	headerCadenceMs: number | null,
+): { observedAtMs: number; cadenceMs: number | null } {
+	return pollObservedAtMs !== null && pollObservedAtMs >= headerObservedAtMs
+		? { observedAtMs: pollObservedAtMs, cadenceMs: pollCadenceMs }
+		: { observedAtMs: headerObservedAtMs, cadenceMs: headerCadenceMs };
 }
 
 /**
@@ -340,10 +372,12 @@ export function buildUsageView(
 	now: number,
 ): UsageView {
 	const pollFreshAtMs = poll.freshAtMs ?? poll.writtenAtMs;
+	const pollCadenceMs = poll.cadenceMs ?? null;
 	const pollAxis: UsageAxisView = {
 		source: "poll",
 		observedAtMs: poll.observedAtMs,
 		freshAtMs: pollFreshAtMs,
+		cadenceMs: pollCadenceMs,
 	};
 	const view: UsageView = {
 		data: poll.data,
@@ -352,6 +386,7 @@ export function buildUsageView(
 		pollWrittenAtMs: poll.writtenAtMs,
 		pollObservedAtMs: poll.observedAtMs,
 		pollFreshAtMs,
+		pollCadenceMs,
 	};
 	if (headers === null) return view;
 
@@ -388,16 +423,18 @@ export function buildUsageView(
 		);
 		if (presentAtMs === null || absentAtMs > presentAtMs) {
 			if (pollShape !== "absent") copy = withoutFiveHour(pollData, true);
-			const headerAbsentAtMs =
-				shape?.kind === "absent" ? shape.observedAtMs : null;
-			if (headerAbsentAtMs !== null) {
+			if (shape?.kind === "absent") {
+				const headerAbsentAtMs = shape.observedAtMs;
+				const headerCadenceMs = shape.cadenceMs ?? null;
 				view.fiveHour =
 					pollShape === "absent"
 						? {
 								source: "merged",
-								observedAtMs: Math.max(
-									poll.observedAtMs ?? Number.NEGATIVE_INFINITY,
+								...newerObservation(
+									poll.observedAtMs,
+									pollCadenceMs,
 									headerAbsentAtMs,
+									headerCadenceMs,
 								),
 								freshAtMs: Math.max(pollFreshAtMs, headerAbsentAtMs),
 							}
@@ -405,6 +442,7 @@ export function buildUsageView(
 								source: "header",
 								observedAtMs: headerAbsentAtMs,
 								freshAtMs: headerAbsentAtMs,
+								cadenceMs: headerCadenceMs,
 							};
 			}
 			fromHeaders.fiveHour = null;
@@ -431,6 +469,7 @@ export function buildUsageView(
 				source: "header",
 				observedAtMs: header.observedAtMs,
 				freshAtMs: header.observedAtMs,
+				cadenceMs: header.cadenceMs ?? null,
 			};
 			continue;
 		}
@@ -438,9 +477,11 @@ export function buildUsageView(
 			writeAxis(copy, axis, choice.utilization, undefined);
 		view[axis] = {
 			source: "merged",
-			observedAtMs: Math.max(
-				poll.observedAtMs ?? Number.NEGATIVE_INFINITY,
+			...newerObservation(
+				poll.observedAtMs,
+				pollCadenceMs,
 				header.observedAtMs,
+				header.cadenceMs ?? null,
 			),
 			freshAtMs: Math.max(pollFreshAtMs, header.observedAtMs),
 		};
@@ -455,6 +496,7 @@ export function buildUsageView(
 			source: "poll",
 			observedAtMs: null,
 			freshAtMs: Number.NEGATIVE_INFINITY,
+			cadenceMs: null,
 		};
 	}
 	if (copy !== null) view.data = copy;

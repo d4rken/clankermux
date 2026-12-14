@@ -1461,13 +1461,12 @@ export default async function startServer(options?: {
 		peekObservedAtMs: (accountId) =>
 			usageCache.peekWithAge(accountId)?.observedAtMs ?? null,
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
+		notePollCadence: (accountId, cadenceMs) =>
+			usageCache.notePollCadence(accountId, cadenceMs),
 	});
 	codexUsagePoller.start();
-	const ceilingCodexPoller = codexUsagePoller;
 	setUsageCeilingCadenceSource({
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
-		codexPollCadenceMs: (accountId) =>
-			ceilingCodexPoller.pollCadenceMs(accountId),
 	});
 
 	// Initialize cache keepalive scheduler

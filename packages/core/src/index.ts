@@ -429,6 +429,7 @@ export {
 	normalizeAnthropicUsage,
 	type ObservedWindow,
 	reportsNoSessionWindow,
+	type ScopedWeeklyEntry,
 } from "./usage-normalizer";
 export {
 	computeUsagePrediction,

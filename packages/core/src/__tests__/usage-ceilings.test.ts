@@ -37,9 +37,50 @@ describe("effectiveUsageEvidenceState", () => {
 		["fresh observed reading", {}, "observed"],
 		["idle window", { state: "idle", utilization: 0, resetAtMs: null }, "idle"],
 		[
-			"verified absent window",
-			{ state: "absent_verified", utilization: null, observedAtMs: null },
+			"structurally absent window",
+			{
+				state: "absent_verified",
+				utilization: null,
+				observedAtMs: null,
+				structural: true,
+			},
 			"absent_verified",
+		],
+		[
+			"structural absence never ages",
+			{
+				state: "absent_verified",
+				utilization: null,
+				resetAtMs: null,
+				observedAtMs: NOW - 10 * HOUR,
+				structural: true,
+			},
+			"absent_verified",
+		],
+		[
+			"absence a fresh reading reported",
+			{ state: "absent_verified", utilization: null, resetAtMs: null },
+			"absent_verified",
+		],
+		[
+			"absence a stale reading reported",
+			{
+				state: "absent_verified",
+				utilization: null,
+				resetAtMs: null,
+				observedAtMs: NOW - 19 * MIN,
+			},
+			"unknown",
+		],
+		[
+			"absence from an untimed reading",
+			{
+				state: "absent_verified",
+				utilization: null,
+				resetAtMs: null,
+				observedAtMs: null,
+			},
+			"unknown",
 		],
 		[
 			"unknown stays unknown",
@@ -193,12 +234,37 @@ describe("evaluateUsageCeilings", () => {
 					state: "absent_verified",
 					utilization: null,
 					observedAtMs: null,
+					structural: true,
 				}),
 			],
 			{ fiveHourPct: 1, weeklyPct: null },
 			NOW,
 		);
 		expect(result.eligible).toBe(true);
+	});
+
+	it("an absence from a reading past its bound is unknown, so it blocks", () => {
+		const result = evaluateUsageCeilings(
+			[
+				axis({
+					axis: "five_hour",
+					state: "absent_verified",
+					utilization: null,
+					resetAtMs: null,
+					observedAtMs: NOW - 30 * MIN,
+				}),
+			],
+			{ fiveHourPct: 50, weeklyPct: null },
+			NOW,
+		);
+		expect(result.blockers).toEqual([
+			{
+				axis: "five_hour",
+				reason: "usage_unknown",
+				utilization: null,
+				resetAtMs: null,
+			},
+		]);
 	});
 
 	const unknownCases: Array<[string, Partial<UsageAxisEvidence>]> = [
@@ -363,6 +429,64 @@ describe("evaluateUsageCeilings", () => {
 			expect(result.recoveryAtMs).toBe(fiveReset);
 		});
 
+		describe("several windows of one family are simultaneous constraints", () => {
+			const fable = (overrides: Partial<UsageAxisEvidence>) =>
+				axis({ axis: "weekly_scoped", family: "fable", ...overrides });
+
+			it("each blocks on its own, and the latest reset recovers", () => {
+				const result = evaluateUsageCeilings(
+					[
+						fable({ utilization: 80, resetAtMs: NOW + 20 * HOUR }),
+						fable({ utilization: 75, resetAtMs: NOW + 60 * HOUR }),
+						fable({ utilization: 10, resetAtMs: NOW + 90 * HOUR }),
+					],
+					BOTH,
+					NOW,
+					"fable",
+				);
+				expect(
+					result.requestBlockers.map((b) => [b.reason, b.resetAtMs]),
+				).toEqual([
+					["at_ceiling", NOW + 20 * HOUR],
+					["at_ceiling", NOW + 60 * HOUR],
+				]);
+				expect(result.recoveryAtMs).toBe(NOW + 60 * HOUR);
+			});
+
+			it("an unreadable sibling keeps its own blocker beside one at the ceiling", () => {
+				const result = evaluateUsageCeilings(
+					[
+						fable({ utilization: 80, resetAtMs: NOW + 20 * HOUR }),
+						fable({ state: "unknown", utilization: null, resetAtMs: null }),
+					],
+					BOTH,
+					NOW,
+					"fable",
+				);
+				expect(result.requestBlockers.map((b) => b.reason)).toEqual([
+					"at_ceiling",
+					"usage_unknown",
+				]);
+				expect(result.eligible).toBe(false);
+				expect(result.recoveryAtMs).toBeNull();
+			});
+
+			it("an unreadable sibling blocks even when the readable one is below", () => {
+				const result = evaluateUsageCeilings(
+					[
+						fable({ utilization: 5, resetAtMs: NOW + 20 * HOUR }),
+						fable({ state: "unknown", utilization: null, resetAtMs: null }),
+					],
+					BOTH,
+					NOW,
+					"fable",
+				);
+				expect(result.requestBlockers.map((b) => b.reason)).toEqual([
+					"usage_unknown",
+				]);
+			});
+		});
+
 		it("account recovery is null without blockers", () => {
 			expect(usageCeilingRecoveryAtMs([])).toBeNull();
 		});
@@ -395,6 +519,7 @@ describe("usageCeilingHeadroom", () => {
 					state: "absent_verified",
 					utilization: null,
 					observedAtMs: null,
+					structural: true,
 				}),
 			],
 			{ fiveHourPct: null, weeklyPct: 70 },

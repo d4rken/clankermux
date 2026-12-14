@@ -60,6 +60,28 @@ export type ZaiUsageFetchOutcome =
 
 const FAILED = { status: "failed" } as const;
 
+const isFiniteNumber = (v: unknown): v is number =>
+	typeof v === "number" && Number.isFinite(v);
+
+/**
+ * The row's percentage: the reported one, else `used / usage` from a positive
+ * total and a remaining count within it, else null. `currentValue` is no
+ * operand: it lags, as the live row on {@link windowFrom} shows.
+ *
+ * E.g. `{usage: 2000, remaining: 1500}` is 25; `{usage: 0, remaining: 0}`,
+ * `{usage: 2000}` and `{}` are null.
+ */
+function percentageOf(limit: ZaiLimitEntry): number | null {
+	if (isFiniteNumber(limit.percentage) && limit.percentage >= 0)
+		return limit.percentage;
+	const total = limit.usage;
+	const remaining = limit.remaining;
+	if (!isFiniteNumber(total) || total <= 0) return null;
+	if (!isFiniteNumber(remaining) || remaining < 0 || remaining > total)
+		return null;
+	return ((total - remaining) / total) * 100;
+}
+
 /**
  * One quota row as a window, shared by every recognised type so the renamed and
  * legacy payloads cannot diverge.
@@ -73,16 +95,13 @@ function windowFrom(limit: ZaiLimitEntry, type: string): ZaiUsageWindow {
 	const total = limit.usage;
 	const remaining = limit.remaining;
 	const used =
-		typeof total === "number" &&
-		Number.isFinite(total) &&
-		typeof remaining === "number" &&
-		Number.isFinite(remaining)
+		isFiniteNumber(total) && isFiniteNumber(remaining)
 			? total - remaining
 			: (limit.currentValue ?? 0);
 	return {
 		used,
 		remaining: limit.remaining ?? 0,
-		percentage: limit.percentage ?? 0,
+		percentage: percentageOf(limit),
 		resetAt: limit.nextResetTime ?? null,
 		type,
 	};
@@ -231,11 +250,13 @@ export function getRepresentativeZaiTokenWindow(
 		["five_hour", usage?.tokens_limit],
 		["seven_day", usage?.tokens_limit_weekly],
 	] as const) {
-		if (!window || !Number.isFinite(window.percentage)) continue;
+		const percentage = window?.percentage;
+		if (!window || !isFiniteNumber(percentage)) continue;
+		const best = winner?.window.percentage ?? Number.NEGATIVE_INFINITY;
 		if (
 			!winner ||
-			window.percentage > winner.window.percentage ||
-			(window.percentage === winner.window.percentage &&
+			percentage > best ||
+			(percentage === best &&
 				(window.resetAt ?? Infinity) > (winner.window.resetAt ?? Infinity))
 		) {
 			winner = { name, window };

@@ -211,6 +211,46 @@ describe("Zai renamed quota types", () => {
 	});
 });
 
+describe("Zai percentage", () => {
+	const { percentage: _omitted, ...row } = short;
+	const percentageOf = async (fields: Record<string, unknown>) =>
+		(await parseLimits([{ ...row, ...fields }]))?.tokens_limit?.percentage;
+
+	it("takes the reported percentage over the totals", async () => {
+		expect(
+			await percentageOf({ percentage: 1, usage: 2000, remaining: 1999 }),
+		).toBe(1);
+	});
+
+	it("derives it from a positive total and the remaining count", async () => {
+		expect(await percentageOf({ usage: 2000, remaining: 1500 })).toBe(25);
+		expect(await percentageOf({ usage: 2000, remaining: 0 })).toBe(100);
+	});
+
+	it("is null, never 0, without independently observed operands", async () => {
+		for (const fields of [
+			{},
+			{ percentage: null },
+			{ percentage: Number.NaN },
+			{ usage: 2000 },
+			{ usage: 2000, currentValue: 0 },
+			{ remaining: 10 },
+			{ usage: 0, remaining: 0 },
+			{ usage: 100, remaining: 150 },
+			{ usage: 100, remaining: -1 },
+		]) {
+			expect(await percentageOf(fields)).toBeNull();
+		}
+	});
+
+	it("leaves an unknown window out of the representative utilization", async () => {
+		const data = await parseLimits([row, { ...weekly, percentage: 30 }]);
+		expect(data?.tokens_limit?.percentage).toBeNull();
+		expect(getRepresentativeZaiUtilization(data)).toBe(30);
+		expect(getRepresentativeZaiWindow(data)).toBe("seven_day");
+	});
+});
+
 /**
  * "We asked and there are no windows" and "we asked and could not read the
  * answer" used to collapse into the same all-null reading.

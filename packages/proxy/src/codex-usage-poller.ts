@@ -76,6 +76,12 @@ export interface CodexUsagePollerDeps {
 	peekObservedAtMs(accountId: string): number | null;
 	/** The configured active poll cadence (shared with the Anthropic poller). */
 	activeIntervalMs(): number;
+	/**
+	 * The account's next healthy read was armed on `cadenceMs`, or the poller
+	 * holds no schedule for it (null); `usageCache.notePollCadence`. Not called
+	 * for a failure backoff, which is not a cadence.
+	 */
+	notePollCadence?(accountId: string, cadenceMs: number | null): void;
 	/** Clock seam for tests. */
 	now?(): number;
 	/** Jitter seam: a value in [-0.2, 0.2]; tests pass () => 0. */
@@ -171,6 +177,7 @@ export class CodexUsagePoller {
 			this.unregisterHeartbeat = null;
 			log.info("Codex usage poller stopped");
 		}
+		for (const id of this.state.keys()) this.deps.notePollCadence?.(id, null);
 		this.state.clear();
 	}
 
@@ -217,6 +224,20 @@ export class CodexUsagePoller {
 		return this.deps.now?.() ?? Date.now();
 	}
 
+	private dropSchedule(accountId: string): void {
+		if (this.state.delete(accountId))
+			this.deps.notePollCadence?.(accountId, null);
+	}
+
+	/** A healthy schedule was just set; a failure backoff reports nothing. */
+	private noteHealthySchedule(
+		accountId: string,
+		state: AccountPollState,
+	): void {
+		if (state.failures > 0) return;
+		this.deps.notePollCadence?.(accountId, this.pollCadenceMs(accountId));
+	}
+
 	private jitterFraction(): number {
 		return this.deps.jitterFraction?.() ?? (Math.random() - 0.5) * 0.4;
 	}
@@ -252,7 +273,7 @@ export class CodexUsagePoller {
 		// fresh (due immediately) instead of inheriting a stale schedule.
 		const liveIds = new Set(accounts.map((a) => a.id));
 		for (const id of this.state.keys()) {
-			if (!liveIds.has(id)) this.state.delete(id);
+			if (!liveIds.has(id)) this.dropSchedule(id);
 		}
 		const listedIds = new Set(listed.map((a) => a.id));
 		for (const id of this.skipped) {
@@ -265,7 +286,7 @@ export class CodexUsagePoller {
 			// Keep no schedule; the account is re-checked on every heartbeat and
 			// picked up the moment tokens appear (e.g. after an OAuth flow).
 			if (!account.access_token && !account.refresh_token) {
-				this.state.delete(account.id);
+				this.dropSchedule(account.id);
 				continue;
 			}
 			// Per-account isolation: readUsage normally reports failure as an
@@ -387,6 +408,7 @@ export class CodexUsagePoller {
 				});
 				state.dueAt = now + delayMs;
 				state.isIdle = isIdle;
+				this.noteHealthySchedule(account.id, state);
 			}
 			return;
 		}
@@ -451,5 +473,6 @@ export class CodexUsagePoller {
 		});
 		state.dueAt = this.now() + delayMs;
 		state.isIdle = isIdle;
+		this.noteHealthySchedule(account.id, state);
 	}
 }

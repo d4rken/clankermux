@@ -32,6 +32,8 @@ interface Harness {
 	poller: CodexUsagePoller;
 	accounts: PolledCodexAccount[];
 	readCalls: string[];
+	/** Every `notePollCadence` call, in order. */
+	cadenceNotes: Array<[string, number | null]>;
 	setNow(ms: number): void;
 	now(): number;
 	setObservedAt(accountId: string, observedAtMs: number | null): void;
@@ -62,6 +64,7 @@ function makeAccount(
 function makeHarness(accounts: PolledCodexAccount[]): Harness {
 	let nowMs = T0;
 	const readCalls: string[] = [];
+	const cadenceNotes: Array<[string, number | null]> = [];
 	const observedAt = new Map<string, number | null>();
 	let readResult = { success: true, message: "ok" };
 	let readProducesTimedReading = true;
@@ -76,6 +79,8 @@ function makeHarness(accounts: PolledCodexAccount[]): Harness {
 		},
 		peekObservedAtMs: (accountId) => observedAt.get(accountId) ?? null,
 		activeIntervalMs: () => ACTIVE_MS,
+		notePollCadence: (accountId, cadenceMs) =>
+			cadenceNotes.push([accountId, cadenceMs]),
 		now: () => nowMs,
 		jitterFraction: () => 0,
 	};
@@ -83,6 +88,7 @@ function makeHarness(accounts: PolledCodexAccount[]): Harness {
 		poller: new CodexUsagePoller(deps),
 		accounts,
 		readCalls,
+		cadenceNotes,
 		setNow: (ms) => {
 			nowMs = ms;
 		},
@@ -147,6 +153,53 @@ describe("CodexUsagePoller", () => {
 		h.setNow(T0 + IDLE_MS);
 		await h.poller.tick();
 		expect(h.poller.pollCadenceMs("acct-1")).toBe(ACTIVE_MS);
+	});
+
+	it("reports each healthy schedule's cadence to the cache, never a backoff", async () => {
+		await h.poller.tick();
+		expect(h.cadenceNotes).toEqual([["acct-1", IDLE_MS]]);
+		h.setReadResult({ success: false, message: "boom" });
+		h.setNow(T0 + IDLE_MS);
+		await h.poller.tick();
+		h.setNow(T0 + IDLE_MS + ACTIVE_MS * 2);
+		await h.poller.tick();
+		expect(h.readCalls).toHaveLength(3);
+		expect(h.cadenceNotes).toEqual([["acct-1", IDLE_MS]]);
+		h.setReadResult({ success: true, message: "ok" });
+		h.accounts[0].last_used = h.now();
+		h.setNow(T0 + IDLE_MS + ACTIVE_MS * 6);
+		await h.poller.tick();
+		expect(h.cadenceNotes).toEqual([
+			["acct-1", IDLE_MS],
+			["acct-1", ACTIVE_MS],
+		]);
+	});
+
+	it("reports the cadence when traffic made the read redundant", async () => {
+		h.accounts[0].last_used = T0;
+		h.setObservedAt("acct-1", T0 - 1_000);
+		await h.poller.tick();
+		expect(h.readCalls).toEqual([]);
+		expect(h.cadenceNotes).toEqual([["acct-1", ACTIVE_MS]]);
+	});
+
+	it("withdraws the cadence when it drops an account's schedule", async () => {
+		await h.poller.tick();
+		h.accounts[0].access_token = null;
+		h.accounts[0].refresh_token = null;
+		await h.poller.tick();
+		expect(h.cadenceNotes.at(-1)).toEqual(["acct-1", null]);
+
+		const removed = makeHarness([makeAccount()]);
+		await removed.poller.tick();
+		removed.accounts.pop();
+		await removed.poller.tick();
+		expect(removed.cadenceNotes.at(-1)).toEqual(["acct-1", null]);
+
+		const stopped = makeHarness([makeAccount()]);
+		await stopped.poller.tick();
+		stopped.poller.stop();
+		expect(stopped.cadenceNotes.at(-1)).toEqual(["acct-1", null]);
 	});
 
 	it("reports no cadence for an account it skips for its endpoint", async () => {

@@ -4,15 +4,16 @@
  *
  * Every reading is timed by when the provider observed it, never by when it
  * was cached, so an untimed (recovered) reading and an idle-trusted poll both
- * come out as unknown: the account's owner may have used it since.
+ * come out as unknown: the account's owner may have used it since. Each
+ * observation carries its own bound, from the poll cadence the cache recorded
+ * with it (`UsageCache.observationCadenceMs`).
  */
 import {
 	hasUsageCeiling,
 	isNearUsageCeiling,
-	type ModelFamily,
-	type NormalizedUsageWindow,
 	normalizeAnthropicUsage,
 	reportsNoSessionWindow,
+	type ScopedWeeklyEntry,
 	type UsageAxisEvidence,
 	type UsageCeilingAxis,
 	type UsageEvidenceChannel,
@@ -26,11 +27,7 @@ import type {
 	ZaiUsageWindow,
 } from "@clankermux/types";
 import { targetsChatGptCodexBackend } from "./providers/codex/provider";
-import {
-	UI_STALE_HORIZON_MS,
-	type UsageData,
-	type UsageWindow,
-} from "./usage-fetcher";
+import { UI_STALE_HORIZON_MS, type UsageData } from "./usage-fetcher";
 import type { UsageAxisView, UsageView } from "./usage-header-view";
 import { ANTHROPIC_USAGE_READ_MIN_GAP_MS } from "./usage-read-budget";
 
@@ -66,11 +63,25 @@ export interface UsageCeilingEvidenceInput {
 	/** The account's usage view, or null without a reading. */
 	view: UsageView | null;
 	now: number;
-	/** See {@link usageCeilingFreshnessBoundMs}. */
+	/**
+	 * The bound for an observation recorded without a cadence (restored, or
+	 * taken before any poll was armed): {@link usageCeilingFreshnessBoundMs}
+	 * with no cadence. One with a cadence is bound by that cadence.
+	 */
 	freshForMs: number;
 }
 
-type Item = Omit<UsageAxisEvidence, "freshForMs">;
+/** When and how one observation was made, and the cadence it was taken under. */
+interface Observation {
+	observedAtMs: number | null;
+	channel: UsageEvidenceChannel;
+	cadenceMs: number | null;
+}
+
+type Item = Omit<UsageAxisEvidence, "freshForMs"> & {
+	/** {@link Observation.cadenceMs}, which sets the item's bound. */
+	cadenceMs: number | null;
+};
 
 function unknown(axis: UsageCeilingAxis, channel: UsageEvidenceChannel): Item {
 	return {
@@ -80,17 +91,32 @@ function unknown(axis: UsageCeilingAxis, channel: UsageEvidenceChannel): Item {
 		resetAtMs: null,
 		observedAtMs: null,
 		channel,
+		cadenceMs: null,
 	};
 }
 
-function absent(axis: UsageCeilingAxis, observedAtMs: number | null): Item {
+/** A window the provider has on no account; it needs no observation. */
+function structurallyAbsent(axis: UsageCeilingAxis): Item {
 	return {
 		axis,
 		state: "absent_verified",
 		utilization: null,
 		resetAtMs: null,
-		observedAtMs,
+		observedAtMs: null,
 		channel: "poll",
+		cadenceMs: null,
+		structural: true,
+	};
+}
+
+/** A window a reading said the account lacks; it ages like that reading. */
+function observedAbsent(axis: UsageCeilingAxis, at: Observation): Item {
+	return {
+		axis,
+		state: "absent_verified",
+		utilization: null,
+		resetAtMs: null,
+		...at,
 	};
 }
 
@@ -99,25 +125,14 @@ function reading(
 	axis: UsageCeilingAxis,
 	utilization: number,
 	resetAtMs: number | null,
-	observedAtMs: number | null,
-	channel: UsageEvidenceChannel,
+	at: Observation,
 ): Item {
-	if (utilization === 0 && resetAtMs === null)
-		return {
-			axis,
-			state: "idle",
-			utilization: 0,
-			resetAtMs,
-			observedAtMs,
-			channel,
-		};
 	return {
 		axis,
-		state: "observed",
+		state: utilization === 0 && resetAtMs === null ? "idle" : "observed",
 		utilization,
 		resetAtMs,
-		observedAtMs,
-		channel,
+		...at,
 	};
 }
 
@@ -127,102 +142,82 @@ function parseResetMs(resetsAt: string | null | undefined): number | null {
 	return Number.isFinite(ms) ? ms : null;
 }
 
+const isFiniteNumber = (v: unknown): v is number =>
+	typeof v === "number" && Number.isFinite(v);
+
+function pollObservation(view: UsageView): Observation {
+	return {
+		observedAtMs: view.pollObservedAtMs,
+		channel: "poll",
+		cadenceMs: view.pollCadenceMs,
+	};
+}
+
 /** A `merged` axis is the header's when it is newer than the poll. */
-function channelOf(axis: UsageAxisView, view: UsageView): UsageEvidenceChannel {
-	if (axis.source === "header") return "header";
-	if (axis.source === "merged" && axis.observedAtMs !== view.pollObservedAtMs)
-		return "header";
-	return "poll";
+function axisObservation(axis: UsageAxisView, view: UsageView): Observation {
+	const header =
+		axis.source === "header" ||
+		(axis.source === "merged" && axis.observedAtMs !== view.pollObservedAtMs);
+	return {
+		observedAtMs: axis.observedAtMs,
+		channel: header ? "header" : "poll",
+		cadenceMs: axis.cadenceMs,
+	};
 }
 
 function headerCapableAxis(
 	axis: "five_hour" | "weekly",
-	window: NormalizedUsageWindow | null,
+	window: { utilization: number; resetMs: number | null } | null,
 	axisView: UsageAxisView,
 	view: UsageView,
 ): Item {
-	const channel = channelOf(axisView, view);
-	if (window === null) return unknown(axis, channel);
-	return reading(
-		axis,
-		window.utilization,
-		window.resetMs,
-		axisView.observedAtMs,
-		channel,
-	);
+	const at = axisObservation(axisView, view);
+	if (window === null) return unknown(axis, at.channel);
+	return reading(axis, window.utilization, window.resetMs, at);
+}
+
+/** One reported scoped window, read on its own: siblings never merge. */
+function scopedItem(entry: ScopedWeeklyEntry, at: Observation): Item {
+	const item =
+		entry.state === "reading" && entry.percent !== null
+			? reading("weekly_scoped", entry.percent, entry.resetsAtMs, at)
+			: entry.state === "idle"
+				? reading("weekly_scoped", 0, null, at)
+				: unknown("weekly_scoped", "poll");
+	return { ...item, family: entry.family };
 }
 
 function anthropicEvidence(view: UsageView, now: number): Item[] {
 	const data = view.data as AnthropicUsageData;
 	const normalized = normalizeAnthropicUsage(data, now);
-	const pollAt = view.pollObservedAtMs;
+	const poll = pollObservation(view);
 	const items: Item[] = [
 		reportsNoSessionWindow(data)
-			? absent("five_hour", view.fiveHour.observedAtMs)
+			? observedAbsent("five_hour", axisObservation(view.fiveHour, view))
 			: headerCapableAxis("five_hour", normalized.session, view.fiveHour, view),
 		headerCapableAxis("weekly", normalized.weeklyAll, view.sevenDay, view),
 	];
 
-	const oauth = (data as UsageData).seven_day_oauth_apps as
-		| UsageWindow
-		| null
-		| undefined;
-	if (oauth && typeof oauth.utilization === "number") {
+	// JSON null or no key: not reported. Any other value is a reported window,
+	// unknown unless it carries a finite utilization.
+	const oauth = (data as UsageData).seven_day_oauth_apps;
+	if (oauth !== null && oauth !== undefined) {
+		const utilization = (oauth as { utilization?: unknown }).utilization;
 		items.push(
-			Number.isFinite(oauth.utilization)
+			isFiniteNumber(utilization)
 				? reading(
 						"weekly_oauth_apps",
-						oauth.utilization,
+						utilization,
 						parseResetMs(oauth.resets_at),
-						pollAt,
-						"poll",
+						poll,
 					)
 				: unknown("weekly_oauth_apps", "poll"),
 		);
 	}
 
-	for (const family of normalized.weeklyScopedPresent) {
-		const scoped = scopedFamilyEvidence(family, normalized, pollAt);
-		items.push({ ...scoped, family });
-	}
+	for (const entry of normalized.weeklyScopedEntries)
+		items.push(scopedItem(entry, poll));
 	return items;
-}
-
-/**
- * A family's scoped weekly window: the highest usable reading, else the idle
- * form, else unknown. The normalizer drops a reading it cannot use (elapsed
- * reset, non-finite percent), so a present family without one is a window
- * that exists and cannot be read, never "no limit".
- */
-function scopedFamilyEvidence(
-	family: ModelFamily,
-	normalized: ReturnType<typeof normalizeAnthropicUsage>,
-	pollAt: number | null,
-): Item {
-	let highest: { percent: number; resetsAtMs: number } | null = null;
-	for (const limit of normalized.weeklyScoped) {
-		if (limit.family !== family) continue;
-		if (highest === null || limit.percent > highest.percent) highest = limit;
-	}
-	if (highest !== null)
-		return {
-			axis: "weekly_scoped",
-			state: "observed",
-			utilization: highest.percent,
-			resetAtMs: highest.resetsAtMs,
-			observedAtMs: pollAt,
-			channel: "poll",
-		};
-	if (normalized.weeklyScopedIdle.includes(family))
-		return {
-			axis: "weekly_scoped",
-			state: "idle",
-			utilization: 0,
-			resetAtMs: null,
-			observedAtMs: pollAt,
-			channel: "poll",
-		};
-	return unknown("weekly_scoped", "poll");
 }
 
 /**
@@ -234,42 +229,31 @@ function codexEvidence(view: UsageView): Item[] {
 	const week = (view.data as UsageData).seven_day;
 	const resetAtMs = parseResetMs(week?.resets_at);
 	const weekly =
-		week &&
-		typeof week.utilization === "number" &&
-		Number.isFinite(week.utilization) &&
-		resetAtMs !== null
-			? reading(
-					"weekly",
-					week.utilization,
-					resetAtMs,
-					view.pollObservedAtMs,
-					"poll",
-				)
+		week && isFiniteNumber(week.utilization) && resetAtMs !== null
+			? reading("weekly", week.utilization, resetAtMs, pollObservation(view))
 			: unknown("weekly", "poll");
-	return [absent("five_hour", null), weekly];
+	return [structurallyAbsent("five_hour"), weekly];
 }
 
 /** Null is a quota the account does not have; a missing key is no answer. */
 function zaiAxis(
 	axis: "five_hour" | "weekly",
 	window: ZaiUsageWindow | null | undefined,
-	observedAtMs: number | null,
+	at: Observation,
 ): Item {
 	if (window === undefined) return unknown(axis, "poll");
-	if (window === null) return absent(axis, observedAtMs);
-	if (!Number.isFinite(window.percentage)) return unknown(axis, "poll");
-	const resetAtMs =
-		window.resetAt !== null && Number.isFinite(window.resetAt)
-			? window.resetAt
-			: null;
-	return reading(axis, window.percentage, resetAtMs, observedAtMs, "poll");
+	if (window === null) return observedAbsent(axis, at);
+	if (!isFiniteNumber(window.percentage)) return unknown(axis, "poll");
+	const resetAtMs = isFiniteNumber(window.resetAt) ? window.resetAt : null;
+	return reading(axis, window.percentage, resetAtMs, at);
 }
 
 function zaiEvidence(view: UsageView): Item[] {
 	const data = view.data as ZaiUsageData;
+	const poll = pollObservation(view);
 	return [
-		zaiAxis("five_hour", data.tokens_limit, view.pollObservedAtMs),
-		zaiAxis("weekly", data.tokens_limit_weekly, view.pollObservedAtMs),
+		zaiAxis("five_hour", data.tokens_limit, poll),
+		zaiAxis("weekly", data.tokens_limit_weekly, poll),
 	];
 }
 
@@ -277,19 +261,18 @@ function zaiEvidence(view: UsageView): Item[] {
 function grokEvidence(view: UsageView): Item[] {
 	const data = view.data as GrokSubscriptionUsageData;
 	const util = data.weeklyUtilization;
-	const resetAtMs = Number.isFinite(data.weeklyResetAt)
+	const resetAtMs = isFiniteNumber(data.weeklyResetAt)
 		? data.weeklyResetAt
 		: null;
 	return [
-		absent("five_hour", null),
-		util !== null && Number.isFinite(util)
+		structurallyAbsent("five_hour"),
+		isFiniteNumber(util)
 			? {
 					axis: "weekly",
 					state: "observed",
 					utilization: util,
 					resetAtMs,
-					observedAtMs: view.pollObservedAtMs,
-					channel: "poll",
+					...pollObservation(view),
 				}
 			: unknown("weekly", "poll"),
 	];
@@ -303,7 +286,7 @@ function skeleton(provider: string): Item[] {
 			return [unknown("five_hour", "poll"), unknown("weekly", "poll")];
 		case "codex":
 		case "grok-subscription":
-			return [absent("five_hour", null), unknown("weekly", "poll")];
+			return [structurallyAbsent("five_hour"), unknown("weekly", "poll")];
 		default:
 			return [];
 	}
@@ -324,13 +307,21 @@ export function buildUsageCeilingEvidence(
 	else if (provider === "zai") items = zaiEvidence(view);
 	else if (provider === "grok-subscription") items = grokEvidence(view);
 	else items = [];
-	return items.map((item) => ({ ...item, freshForMs }));
+	return items.map(({ cadenceMs, ...item }) => ({
+		...item,
+		freshForMs:
+			cadenceMs === null
+				? freshForMs
+				: usageCeilingFreshnessBoundMs(provider, cadenceMs, cadenceMs),
+	}));
 }
 
 /**
- * {@link buildUsageCeilingEvidence} over the cache. The view is read with the
- * freshness bound as its horizon: a poll written longer ago than the bound
- * reads as no reading, header windows included.
+ * {@link buildUsageCeilingEvidence} over the cache. The view is read back to
+ * the UI horizon, never less than `freshForMs`, so header readings newer than
+ * an expired poll still count; how long the cache keeps an entry is not
+ * changed by it. Each observation then ages by its own bound, so poll-only
+ * windows of that expired poll come out unknown.
  */
 export function readUsageCeilingEvidence(
 	cache: UsageViewSource,
@@ -341,7 +332,12 @@ export function readUsageCeilingEvidence(
 ): UsageAxisEvidence[] {
 	return buildUsageCeilingEvidence({
 		provider,
-		view: cache.peekUsageView(accountId, provider, now, freshForMs),
+		view: cache.peekUsageView(
+			accountId,
+			provider,
+			now,
+			Math.max(freshForMs, UI_STALE_HORIZON_MS),
+		),
 		now,
 		freshForMs,
 	});
@@ -387,10 +383,14 @@ export function usageCeilingCapabilities(
 	evidence: readonly UsageAxisEvidence[],
 ): UsageCeilingCapabilities {
 	if (!hasUsageCeilingEvidencePath(account))
-		return { fiveHour: false, weekly: false };
+		return { fiveHour: false, weekly: false, usageTracked: false };
 	const lacks = (axis: UsageCeilingAxis) =>
 		evidence.some((e) => e.axis === axis && e.state === "absent_verified");
-	return { fiveHour: !lacks("five_hour"), weekly: !lacks("weekly") };
+	return {
+		fiveHour: !lacks("five_hour"),
+		weekly: !lacks("weekly"),
+		usageTracked: true,
+	};
 }
 
 /**

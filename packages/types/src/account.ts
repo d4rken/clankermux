@@ -215,10 +215,21 @@ export interface UsageCeilingHold {
 	resetAt: number | null;
 }
 
-/** Which ceilings this account's usage evidence can enforce. */
+/**
+ * Which ceilings this account's usage evidence can enforce. A false axis on a
+ * tracked account is a window the account verifiably lacks (Codex or Ultra
+ * 5h); an untracked account has every axis false.
+ */
 export interface UsageCeilingCapabilities {
 	fiveHour: boolean;
 	weekly: boolean;
+	/**
+	 * Whether anything reads this account's usage. False without an OAuth
+	 * sign-in or key, on an endpoint with no usage read, and on providers
+	 * without one; signing in again or moving back to a tracked endpoint can
+	 * make it true.
+	 */
+	usageTracked: boolean;
 }
 
 // Usage data types for Anthropic accounts
@@ -256,7 +267,8 @@ export interface AnthropicUsageData {
 export interface ZaiUsageWindow {
 	used: number;
 	remaining: number;
-	percentage: number; // 0-100 from API
+	/** 0-100, as the API reports it or derived from its totals; null when unknown. */
+	percentage: number | null;
 	resetAt: number | null; // Unix timestamp in milliseconds
 	type: string;
 }

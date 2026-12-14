@@ -13,6 +13,7 @@ import {
 import type {
 	AnthropicLimitEntry,
 	GrokSubscriptionUsageData,
+	UsageCeilings,
 	ZaiUsageData,
 } from "@clankermux/types";
 import { parseCodexUsageHeaders } from "../providers/codex/usage";
@@ -206,6 +207,111 @@ describe("Anthropic", () => {
 			} as UsageData);
 			expect(plain.filter((e) => e.axis === "weekly_scoped")).toEqual([]);
 		});
+
+		it("every window of one family is its own evidence, an unreadable one unknown", () => {
+			const fable = evidence("anthropic", {
+				five_hour: null,
+				seven_day: week,
+				limits: [
+					scoped("Fable", 40, iso(NOW + 20 * HOUR)),
+					scoped("Mythos 5", 92, iso(NOW + 60 * HOUR)),
+					scoped("Fable", Number.NaN, iso(NOW + 30 * HOUR)),
+				],
+			} as UsageData).filter((e) => e.family === "fable");
+			expect(fable.map((e) => [e.state, e.utilization, e.resetAtMs])).toEqual([
+				["observed", 40, NOW + 20 * HOUR],
+				["observed", 92, NOW + 60 * HOUR],
+				["unknown", null, null],
+			]);
+			const verdict = evaluateUsageCeilings(
+				fable,
+				{ fiveHourPct: null, weeklyPct: 90 },
+				NOW,
+				"fable",
+			);
+			expect(verdict.requestBlockers.map((b) => b.reason)).toEqual([
+				"at_ceiling",
+				"usage_unknown",
+			]);
+			expect(verdict.recoveryAtMs).toBeNull();
+		});
+	});
+
+	describe("the OAuth-apps weekly", () => {
+		const apps = (seven_day_oauth_apps: unknown) =>
+			pick(
+				evidence("anthropic", {
+					five_hour: null,
+					seven_day: week,
+					seven_day_oauth_apps,
+				} as UsageData),
+				"weekly_oauth_apps",
+			);
+
+		it("JSON null, as every live account reports it, is not reported", () => {
+			expect(apps(null)).toBeUndefined();
+		});
+
+		it("a reported window without a finite utilization is unknown, whatever its reset", () => {
+			for (const window of [
+				{ utilization: null, resets_at: null },
+				{ utilization: null, resets_at: iso(NOW + 50 * HOUR) },
+				{ utilization: null, resets_at: iso(NOW - HOUR) },
+				{ utilization: Number.NaN, resets_at: iso(NOW + 50 * HOUR) },
+				{ utilization: "12", resets_at: iso(NOW + 50 * HOUR) },
+				{},
+			]) {
+				expect(apps(window)?.state).toBe("unknown");
+			}
+		});
+
+		it("a reported window blocks a weekly ceiling while it cannot be read", () => {
+			const verdict = evaluateUsageCeilings(
+				[apps({ utilization: null, resets_at: null }) as UsageAxisEvidence],
+				{ fiveHourPct: null, weeklyPct: 90 },
+				NOW,
+			);
+			expect(verdict.blockers).toEqual([
+				{
+					axis: "weekly_oauth_apps",
+					reason: "usage_unknown",
+					utilization: null,
+					resetAtMs: null,
+				},
+			]);
+		});
+	});
+
+	describe("an absence a reading reported", () => {
+		const ultra = { five_hour: null, seven_day: week } as UsageData;
+
+		it("carries that reading's observation and ages with it", () => {
+			const fresh = pick(evidence("anthropic", ultra), "five_hour");
+			expect(fresh).toMatchObject({
+				state: "absent_verified",
+				observedAtMs: NOW - MIN,
+			});
+			expect(fresh?.structural).toBeUndefined();
+			const fiveHourOnly = { fiveHourPct: 50, weeklyPct: null };
+			expect(
+				evaluateUsageCeilings(evidence("anthropic", ultra), fiveHourOnly, NOW)
+					.eligible,
+			).toBe(true);
+			expect(
+				evaluateUsageCeilings(
+					evidence("anthropic", ultra, NOW - 30 * MIN),
+					fiveHourOnly,
+					NOW,
+				).blockers,
+			).toEqual([
+				{
+					axis: "five_hour",
+					reason: "usage_unknown",
+					utilization: null,
+					resetAtMs: null,
+				},
+			]);
+		});
 	});
 });
 
@@ -236,10 +342,31 @@ describe("Codex", () => {
 		expect(pick(items, "weekly")?.state).toBe("unknown");
 		expect(pick(items, "five_hour")?.state).toBe("absent_verified");
 	});
+
+	it("its missing 5h window is structural and never ages", () => {
+		const items = evidence(
+			"codex",
+			{
+				five_hour: null,
+				seven_day: { utilization: 55, resets_at: iso(NOW + 30 * HOUR) },
+			} as UsageData,
+			NOW - 5 * HOUR,
+		);
+		expect(pick(items, "five_hour")).toMatchObject({
+			state: "absent_verified",
+			structural: true,
+		});
+		const verdict = evaluateUsageCeilings(
+			items,
+			{ fiveHourPct: 50, weeklyPct: null },
+			NOW,
+		);
+		expect(verdict.eligible).toBe(true);
+	});
 });
 
 describe("Z.ai", () => {
-	const window = (percentage: number, resetAt: number | null) => ({
+	const window = (percentage: number | null, resetAt: number | null) => ({
 		used: 0,
 		remaining: 0,
 		percentage,
@@ -276,6 +403,42 @@ describe("Z.ai", () => {
 			tokens_limit_weekly: null,
 		} satisfies ZaiUsageData);
 		expect(pick(noWeekly, "weekly")?.state).toBe("absent_verified");
+	});
+
+	it("an unknown percentage is unknown, not 0%", () => {
+		const items = evidence("zai", {
+			time_limit: null,
+			tokens_limit: window(null, NOW + HOUR),
+			tokens_limit_weekly: window(20, NOW + 70 * HOUR),
+		} satisfies ZaiUsageData);
+		expect(pick(items, "five_hour")?.state).toBe("unknown");
+		expect(
+			evaluateUsageCeilings(items, { fiveHourPct: 90, weeklyPct: null }, NOW)
+				.eligible,
+		).toBe(false);
+	});
+
+	it("a quota listed as null in a stale reading is unknown, not absent", () => {
+		const items = evidence(
+			"zai",
+			{
+				time_limit: null,
+				tokens_limit: window(10, NOW + HOUR),
+				tokens_limit_weekly: null,
+			} satisfies ZaiUsageData,
+			NOW - 30 * MIN,
+		);
+		expect(
+			evaluateUsageCeilings(items, { fiveHourPct: null, weeklyPct: 90 }, NOW)
+				.blockers,
+		).toEqual([
+			{
+				axis: "weekly",
+				reason: "usage_unknown",
+				utilization: null,
+				resetAtMs: null,
+			},
+		]);
 	});
 });
 
@@ -349,6 +512,7 @@ describe("through the usage cache", () => {
 		for (const id of cleanups.splice(0)) {
 			usageCache.stopPolling(id);
 			usageCache.delete(id);
+			usageCache.notePollCadence(id, null);
 		}
 	});
 	function register(id: string, provider = "anthropic"): void {
@@ -426,17 +590,153 @@ describe("through the usage cache", () => {
 		);
 	});
 
-	it("reads with the bound as horizon: a poll older than it is no reading", () => {
-		const id = freshId("horizon");
+	const eligible = (id: string, ceiling: UsageCeilings = ceilings) =>
+		evaluateUsageCeilings(read(id), ceiling, Date.now()).eligible;
+
+	it("bounds a poll by the cadence recorded with it, the fallback without one", () => {
+		const id = freshId("bound");
 		register(id);
-		usageCache.setWithAgeForTests(id, reading(), 15 * MIN);
-		expect(read(id, "anthropic", 18 * MIN).map((e) => e.state)).toEqual([
-			"observed",
-			"observed",
+		usageCache.setWithAgeForTests(id, reading(), 15 * MIN, 9 * MIN);
+		expect(read(id).map((e) => [e.state, e.freshForMs])).toEqual([
+			["observed", 18 * MIN],
+			["observed", 18 * MIN],
 		]);
-		expect(read(id, "anthropic", 10 * MIN).map((e) => e.state)).toEqual([
-			"unknown",
-			"unknown",
+		expect(eligible(id)).toBe(true);
+		usageCache.setWithAgeForTests(id, reading(), 19 * MIN, 9 * MIN);
+		expect(eligible(id)).toBe(false);
+		usageCache.setWithAgeForTests(id, reading(), 6 * MIN, null);
+		expect(read(id).map((e) => e.freshForMs)).toEqual([5 * MIN, 5 * MIN]);
+		expect(eligible(id)).toBe(false);
+	});
+
+	describe("the cadence a reading is bound by", () => {
+		it("is the one armed after it, kept when traffic moves the account to active", () => {
+			const id = freshId("idle-to-active");
+			register(id);
+			usageCache.setWithAgeForTests(id, reading(), 8 * MIN);
+			usageCache.notePollCadence(id, 9 * MIN);
+			usageCache.notePollCadence(id, 90_000);
+			expect(usageCache.pollCadenceMs(id)).toBe(90_000);
+			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
+			// Under the 90 s cadence alone it would be 3 min past its bound.
+			expect(eligible(id)).toBe(true);
+		});
+
+		it("does not grow when a later arm goes idle without a new reading", () => {
+			const id = freshId("active-to-idle");
+			register(id);
+			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
+			usageCache.notePollCadence(id, 90_000);
+			usageCache.notePollCadence(id, 9 * MIN);
+			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
+			expect(eligible(id)).toBe(false);
+		});
+
+		it("is the one in force until the arm after the write settles it", () => {
+			const id = freshId("pending");
+			register(id);
+			usageCache.notePollCadence(id, 90_000);
+			usageCache.set(id, reading());
+			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
+			usageCache.notePollCadence(id, 9 * MIN);
+			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
+		});
+
+		it("outlives a replaced poller generation", () => {
+			const id = freshId("generation");
+			register(id);
+			usageCache.setWithAgeForTests(id, reading(), 8 * MIN, 9 * MIN);
+			register(id);
+			expect(usageCache.pollCadenceMs(id)).toBeNull();
+			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
+			expect(eligible(id)).toBe(true);
+		});
+
+		it("is unknown for a reading restored from storage, whatever is armed later", () => {
+			const id = freshId("restored");
+			register(id);
+			usageCache.restoreAnthropicUsageRead(id, {
+				lastReadAt: null,
+				reading: reading(),
+				readingObservedAt: Date.now() - 6 * MIN,
+			});
+			usageCache.notePollCadence(id, 9 * MIN);
+			expect(usageCache.observationCadenceMs(id)).toBeNull();
+			expect(eligible(id)).toBe(false);
+		});
+
+		it("is the Codex poller's for a Codex reading", () => {
+			const id = freshId("codex");
+			usageCache.set(id, {
+				five_hour: null,
+				seven_day: { utilization: 20, resets_at: iso(Date.now() + 90 * HOUR) },
+			} as UsageData);
+			usageCache.notePollCadence(id, 9 * MIN);
+			expect(pick(read(id, "codex"), "weekly")?.freshForMs).toBe(18 * MIN);
+		});
+	});
+
+	it("fresh headers over a poll past its bound still count; the poll's own windows do not", () => {
+		const id = freshId("expired-base");
+		register(id);
+		const fiveReset = Math.floor((Date.now() + 2 * HOUR) / 1000) * 1000;
+		const weekReset = Math.floor((Date.now() + 90 * HOUR) / 1000) * 1000;
+		usageCache.setWithAgeForTests(
+			id,
+			{
+				five_hour: { utilization: 30, resets_at: iso(fiveReset) },
+				seven_day: { utilization: 40, resets_at: iso(weekReset) },
+				seven_day_oauth_apps: {
+					utilization: 10,
+					resets_at: iso(Date.now() + 50 * HOUR),
+				},
+			} as UsageData,
+			25 * MIN,
+			9 * MIN,
+		);
+		const arrived = Date.now() - 10_000;
+		usageCache.recordUsageHeaders(
+			id,
+			usageCache.usageHeaderEpoch(id),
+			[
+				{
+					claim: "5h",
+					status: "allowed",
+					utilization: 0.5,
+					resetMs: fiveReset,
+					surpassedThreshold: null,
+				},
+				{
+					claim: "7d",
+					status: "allowed",
+					utilization: 0.45,
+					resetMs: weekReset,
+					surpassedThreshold: null,
+				},
+			],
+			arrived,
+		);
+		const items = read(id);
+		for (const axis of ["five_hour", "weekly"])
+			expect(pick(items, axis)).toMatchObject({
+				state: "observed",
+				channel: "header",
+				observedAtMs: arrived,
+			});
+		expect(eligible(id, { fiveHourPct: 90, weeklyPct: null })).toBe(true);
+		expect(
+			evaluateUsageCeilings(
+				items,
+				{ fiveHourPct: null, weeklyPct: 90 },
+				Date.now(),
+			).blockers,
+		).toEqual([
+			{
+				axis: "weekly_oauth_apps",
+				reason: "usage_unknown",
+				utilization: null,
+				resetAtMs: null,
+			},
 		]);
 	});
 
@@ -527,6 +827,7 @@ describe("capabilities", () => {
 			expect(usageCeilingCapabilities(account, [])).toEqual({
 				fiveHour: false,
 				weekly: false,
+				usageTracked: false,
 			});
 		}
 	});
@@ -540,6 +841,7 @@ describe("capabilities", () => {
 		expect(usageCeilingCapabilities(codex, evidence("codex", null))).toEqual({
 			fiveHour: false,
 			weekly: true,
+			usageTracked: true,
 		});
 	});
 
@@ -551,12 +853,14 @@ describe("capabilities", () => {
 		expect(usageCeilingCapabilities(anthropicOAuth, ultra)).toEqual({
 			fiveHour: false,
 			weekly: true,
+			usageTracked: true,
 		});
 		expect(
 			usageCeilingCapabilities(anthropicOAuth, evidence("anthropic", null)),
 		).toEqual({
 			fiveHour: true,
 			weekly: true,
+			usageTracked: true,
 		});
 	});
 
@@ -566,7 +870,7 @@ describe("capabilities", () => {
 				{ provider: "grok-subscription", access_token: "a" },
 				evidence("grok-subscription", null),
 			),
-		).toEqual({ fiveHour: false, weekly: true });
+		).toEqual({ fiveHour: false, weekly: true, usageTracked: true });
 	});
 });
 

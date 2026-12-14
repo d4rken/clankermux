@@ -45,6 +45,36 @@ it("displays both Zai token quotas with the matching reset and weekly label", ()
 		["Weekly", 90, new Date(NOW + 10000).toISOString()],
 	]);
 });
+
+it("shows a Zai quota with no percentage as unknown, never as 0%", () => {
+	const card = classifyUsageCard(
+		{
+			resetIso: null,
+			provider: "zai",
+			showWeekly: true,
+			usageData: {
+				time_limit: null,
+				tokens_limit: {
+					used: 0,
+					remaining: 0,
+					percentage: null,
+					resetAt: NOW + 20000,
+					type: "tokens_limit",
+				},
+			},
+		},
+		NOW,
+	);
+	if (card.kind !== "windows") throw new Error("missing quotas");
+	expect(card.usages).toEqual([
+		{
+			utilization: null,
+			window: "tokens_limit",
+			resetTime: new Date(NOW + 20000).toISOString(),
+			state: "unknown",
+		},
+	]);
+});
 const inHours = (hours: number) =>
 	new Date(NOW + hours * 60 * 60 * 1000).toISOString();
 

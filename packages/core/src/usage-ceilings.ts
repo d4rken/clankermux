@@ -22,7 +22,8 @@ export type UsageCeilingAxis =
 /**
  * - `observed`: a reading with a utilization.
  * - `idle`: the provider states the window exists with nothing spent (0%).
- * - `absent_verified`: the provider states the account has no such window.
+ * - `absent_verified`: the account has no such window, either because the
+ *   provider never has it (`structural`) or because a reading said so.
  * - `unknown`: no usable reading.
  */
 export type UsageEvidenceState =
@@ -49,6 +50,13 @@ export interface UsageAxisEvidence {
 	channel: UsageEvidenceChannel;
 	/** How long after `observedAtMs` the reading still counts. */
 	freshForMs: number;
+	/**
+	 * On `absent_verified` only: the provider has no such window for any
+	 * account (Codex 5h), so no observation backs it and it never ages. An
+	 * absence a reading reported (Anthropic Ultra 5h, a Z.ai quota listed as
+	 * null) ages like any reading.
+	 */
+	structural?: true;
 }
 
 export type UsageCeilingBlockReason = "at_ceiling" | "usage_unknown";
@@ -94,18 +102,21 @@ export function isAccountWideUsageCeilingAxis(axis: UsageCeilingAxis): boolean {
 }
 
 /**
- * The state the evidence supports at `now`: `observed` and `idle` turn
- * `unknown` without an observation time, past `freshForMs`, or once the
- * window's reset has passed (the reading describes a window that is gone).
+ * The state the evidence supports at `now`: `observed`, `idle` and an
+ * observed (not `structural`) absence turn `unknown` without an observation
+ * time or past `freshForMs`; a reading also once the window's reset has
+ * passed (it describes a window that is gone).
  */
 export function effectiveUsageEvidenceState(
 	evidence: UsageAxisEvidence,
 	now: number,
 ): UsageEvidenceState {
 	const { state } = evidence;
-	if (state !== "observed" && state !== "idle") return state;
+	if (state === "unknown") return state;
+	if (state === "absent_verified" && evidence.structural) return state;
 	if (evidence.observedAtMs === null) return "unknown";
 	if (now - evidence.observedAtMs > evidence.freshForMs) return "unknown";
+	if (state === "absent_verified") return state;
 	if (state === "observed" && evidence.utilization === null) return "unknown";
 	if (evidence.resetAtMs !== null && evidence.resetAtMs <= now)
 		return "unknown";

@@ -242,4 +242,40 @@ describe("prefersActiveCadence on a live poller", () => {
 			expect(usageCache.pollCadenceMs(id)).toBeNull();
 		});
 	});
+
+	describe("observationCadenceMs", () => {
+		const observedAt = (id: string) => usageCache.peekWithAge(id)?.observedAtMs;
+
+		it("keeps the idle cadence a reading was armed on when traffic re-arms to active", async () => {
+			const id = start("wake", {});
+			await wait(30);
+			expect(usageCache.observationCadenceMs(id)).toBe(100_000);
+			const first = observedAt(id);
+			usageCache.noteActivity(id);
+			expect(usageCache.pollCadenceMs(id)).toBe(40);
+			expect(observedAt(id)).toBe(first);
+			expect(usageCache.observationCadenceMs(id)).toBe(100_000);
+			await wait(120);
+			expect(observedAt(id)).not.toBe(first);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+		});
+
+		it("a failed poll leaves the earlier reading's cadence as it was", async () => {
+			const id = start("fails", { prefersActiveCadence: () => true });
+			await wait(30);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+			const first = observedAt(id);
+			fetchSpy.mockImplementation(
+				mockFetch(async () => {
+					fetchCalls++;
+					return new Response("down", { status: 500 });
+				}),
+			);
+			const before = fetchCalls;
+			await wait(150);
+			expect(fetchCalls).toBeGreaterThan(before);
+			expect(observedAt(id)).toBe(first);
+			expect(usageCache.observationCadenceMs(id)).toBe(40);
+		});
+	});
 });

@@ -2,8 +2,8 @@
  * Per-account usage ceilings, enforced: {@link resolveUsageCeiling} is the one
  * answer to whether an account is held, for routing and for every surface
  * that has to agree with it. The policy is `evaluateUsageCeilings` (core);
- * this module supplies the account's evidence, read with the freshness bound
- * for the cadence it is polled at.
+ * this module supplies the account's evidence, each reading bound by the
+ * cadence it was polled at.
  */
 import {
 	capacityToUsageCeilings,
@@ -46,12 +46,11 @@ export const USAGE_CEILING_LABEL = "usage_ceiling";
 export const USAGE_CEILING_POOL_STATUS = "usage-ceiling";
 
 /**
- * The poll cadences behind the freshness bound that the usage cache cannot
- * report: the Codex poller's, and the configured active interval.
+ * The configured active poll interval, which bounds a reading the usage cache
+ * holds no cadence for. Every other reading's cadence travels with it.
  */
 export interface UsageCeilingCadenceSource {
 	activeIntervalMs(): number;
-	codexPollCadenceMs(accountId: string): number | null;
 }
 
 let cadenceSource: UsageCeilingCadenceSource | null = null;
@@ -68,18 +67,18 @@ export type UsageCeilingAccount = Pick<
 	"id" | "provider" | "usage_ceiling_5h_pct" | "usage_ceiling_weekly_pct"
 >;
 
-/** How long a reading of this account counts toward its ceiling. */
+/**
+ * How long a reading of this account counts toward its ceiling when the
+ * cache recorded no cadence with it: the active cadence's bound, the
+ * strictest. A reading with a recorded cadence is bound by that cadence
+ * (`buildUsageCeilingEvidence`).
+ */
 export function usageCeilingFreshForMs(
 	account: Pick<Account, "id" | "provider">,
 ): number {
-	const provider = account.provider || "anthropic";
-	const cadence =
-		provider === "codex"
-			? (cadenceSource?.codexPollCadenceMs(account.id) ?? null)
-			: usageCache.pollCadenceMs(account.id);
 	return usageCeilingFreshnessBoundMs(
-		provider,
-		cadence,
+		account.provider || "anthropic",
+		null,
 		cadenceSource?.activeIntervalMs() ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS,
 	);
 }

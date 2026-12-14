@@ -424,6 +424,72 @@ describe("normalizeAnthropicUsage — weeklyScopedIdle", () => {
 	});
 });
 
+describe("normalizeAnthropicUsage — weeklyScopedEntries", () => {
+	it("keeps every entry of one family, each with its own state", () => {
+		const later = new Date(NOW + 5 * 60 * 60 * 1000).toISOString();
+		const n = normalizeAnthropicUsage(
+			{
+				limits: [
+					scoped("Fable", { percent: 40, resets_at: FUTURE_ISO }),
+					scoped("Mythos 5", { percent: 92, resets_at: later }),
+					scoped("Fable", { percent: Number.NaN }),
+					scoped("Fable", { percent: 0, resets_at: null }),
+					scoped("Fable", { percent: 10, resets_at: PAST_ISO }),
+					scoped("Unknown model", { percent: 99 }),
+				],
+			},
+			NOW,
+		);
+		expect(n.weeklyScopedEntries).toEqual([
+			{
+				family: "fable",
+				displayName: "Fable",
+				state: "reading",
+				percent: 40,
+				resetsAtMs: FUTURE_MS,
+			},
+			{
+				family: "fable",
+				displayName: "Mythos 5",
+				state: "reading",
+				percent: 92,
+				resetsAtMs: Date.parse(later),
+			},
+			{
+				family: "fable",
+				displayName: "Fable",
+				state: "unreadable",
+				percent: null,
+				resetsAtMs: FUTURE_MS,
+			},
+			{
+				family: "fable",
+				displayName: "Fable",
+				state: "idle",
+				percent: 0,
+				resetsAtMs: null,
+			},
+			{
+				family: "fable",
+				displayName: "Fable",
+				state: "unreadable",
+				percent: 10,
+				resetsAtMs: Date.parse(PAST_ISO),
+			},
+		]);
+		// The family-level views over the same entries are unchanged.
+		expect(n.weeklyScopedPresent).toEqual(["fable"]);
+		expect(n.weeklyScopedIdle).toEqual(["fable"]);
+		expect(n.weeklyScoped.map((s) => s.percent)).toEqual([40, 92]);
+	});
+
+	it("is empty for a null / non-object payload", () => {
+		for (const d of [null, undefined, {} as AnthropicUsageData]) {
+			expect(normalizeAnthropicUsage(d, NOW).weeklyScopedEntries).toEqual([]);
+		}
+	});
+});
+
 describe("reportsNoSessionWindow", () => {
 	const weekly = { utilization: 21, resets_at: FUTURE_ISO };
 

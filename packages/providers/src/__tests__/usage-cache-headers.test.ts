@@ -374,6 +374,7 @@ describe("UsageCache header store — 5h claim shape", () => {
 			source: "header",
 			observedAtMs: observedAt,
 			freshAtMs: observedAt,
+			cadenceMs: null,
 		});
 	});
 
