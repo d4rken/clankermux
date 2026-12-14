@@ -3,8 +3,9 @@
  * an account outside the gate chain: affinity re-pointing, the last-attempt
  * predicate, the burst hold and the cooled-sibling resolver.
  */
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { SessionStrategy } from "@clankermux/load-balancer";
+import { Logger } from "@clankermux/logger";
 import { getFreshRoutingCapacity, usageCache } from "@clankermux/providers";
 import type { Account, RequestMeta } from "@clankermux/types";
 import { createAdmissionGates } from "../admission-gates";
@@ -456,6 +457,38 @@ describe("admission gates", () => {
 			blockers: [{ axis: "weekly", reason: "at_ceiling", utilization: 55 }],
 			ceilings: { fiveHourPct: null, weeklyPct: 50 },
 		});
+	});
+
+	it("logs a hold at info when it starts and ends, not on every request", () => {
+		const info = spyOn(Logger.prototype, "info").mockImplementation(() => {});
+		try {
+			const held = makeAccount({
+				id: "ceiling-log-held",
+				name: "Lent",
+				usage_ceiling_weekly_pct: 50,
+			});
+			seedAnthropic(held.id, 10, 55);
+			const holdLines = () =>
+				info.mock.calls
+					.map(([message]) => String(message))
+					.filter((message) => message.includes("Usage-ceiling hold"));
+
+			for (let i = 0; i < 3; i++)
+				gatesFor(meta(), [held]).applyUsageCeilingGate([held]);
+			expect(holdLines()).toEqual([
+				"Usage-ceiling hold started: Lent (weekly at_ceiling 55%/50%)",
+			]);
+
+			held.usage_ceiling_weekly_pct = null;
+			for (let i = 0; i < 2; i++)
+				gatesFor(meta(), [held]).applyUsageCeilingGate([held]);
+			expect(holdLines()).toEqual([
+				"Usage-ceiling hold started: Lent (weekly at_ceiling 55%/50%)",
+				"Usage-ceiling hold ended: Lent",
+			]);
+		} finally {
+			info.mockRestore();
+		}
 	});
 
 	it("reserves the weekly tail below the ceiling for pool liveness", () => {
