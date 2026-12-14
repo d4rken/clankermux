@@ -809,8 +809,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 					ctx,
 					effectiveRequestModel ?? undefined,
 				);
-				const { available: reAvailable } =
-					gates.applyProviderOverloadGate(reSelected);
+				const { available: reAvailable } = gates.applyProviderOverloadGate(
+					gates.applyUsageCeilingGate(reSelected),
+				);
 				const { available: rePostThrottle } =
 					gates.applyUsageThrottling(reAvailable);
 				const candidates = gates.applyFallbackCreditPlacement(
@@ -1001,9 +1002,12 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		label: string,
 		opts?: { eligible?: (a: Account) => boolean; clearPinFailure?: boolean },
 	): Promise<Response | null> => {
+		// An account held at its usage ceiling is neither waited on nor retried:
+		// no cooldown it carries lifts the ceiling.
 		const isEligible = (a: Account): boolean =>
 			a.rate_limited_reason !== "org_permission_denied" &&
-			(opts?.eligible ? opts.eligible(a) : a.provider !== "codex");
+			(opts?.eligible ? opts.eligible(a) : a.provider !== "codex") &&
+			!gates.isUsageCeilingBlocked(a);
 		const holdStart = nonCodexNow();
 		// The candidates the PREVIOUS round skipped via the single-flight
 		// recovery-probe gate. Such a candidate has no cooldown deadline to wait
@@ -1107,8 +1111,9 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 				ctx,
 				effectiveRequestModel ?? undefined,
 			);
-			const { available: reAvailable } =
-				gates.applyProviderOverloadGate(reSelected);
+			const { available: reAvailable } = gates.applyProviderOverloadGate(
+				gates.applyUsageCeilingGate(reSelected),
+			);
 			const { available: rePostThrottle } =
 				gates.applyUsageThrottling(reAvailable);
 			const candidates = gates.applyFallbackCreditPlacement(
@@ -1244,6 +1249,13 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 		// only feed more requests into the incident. Skip the hold entirely (no
 		// give-up bookkeeping — nothing was attempted) and fall through to normal
 		// failover, whose overload gate/terminal handles it.
+		// Held at its usage ceiling, re-probing would be refused at every send.
+		if (gates.isUsageCeilingBlocked(heldAccount)) {
+			log.info(
+				`Burst-retry hold skipped for ${heldAccount.name}: held at its usage ceiling — deferring to normal failover`,
+			);
+			return { kind: "gave-up" };
+		}
 		const heldOverloadedUntil = getProviderOverloadUntil(
 			heldAccount.provider,
 			Date.now(),
@@ -1264,6 +1276,7 @@ export function createRecoveryHolds(deps: RecoveryHoldsDeps): RecoveryHolds {
 			// Family-scoped overload precedence inside the hold's reprobe loop
 			// (defense in depth for a breaker that opens mid-hold).
 			model: overloadAttributionModelFor(heldAccount),
+			usageCeilingHeld: () => gates.isUsageCeilingBlocked(heldAccount),
 			// Deterministic-timing overrides (maxHoldMs/now/jitterMs). Undefined in
 			// production — the hold falls back to its fixed source-level defaults.
 			...(burstHoldTimingOverride ?? {}),

@@ -247,6 +247,17 @@ export {
 	unmatchedPathTracker,
 } from "./unmatched-paths";
 export {
+	createUsageCeilingResponse,
+	resolveUsageCeiling,
+	setUsageCeilingCadenceSource,
+	USAGE_CEILING_LABEL,
+	type UsageCeilingCadenceSource,
+	UsageCeilingError,
+	type UsageCeilingExcludedAccount,
+	usageCeilingFreshForMs,
+	usageCeilingRequestFamily,
+} from "./usage-ceiling";
+export {
 	clearUsageRevisionAnchors,
 	getUsageRevisionAnchor,
 	observeUsageReading,

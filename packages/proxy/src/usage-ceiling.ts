@@ -1,0 +1,255 @@
+/**
+ * Per-account usage ceilings, enforced: {@link resolveUsageCeiling} is the one
+ * answer to whether an account is held, for routing and for every surface
+ * that has to agree with it. The policy is `evaluateUsageCeilings` (core);
+ * this module supplies the account's evidence, read with the freshness bound
+ * for the cadence it is polled at.
+ */
+import {
+	evaluateUsageCeilings,
+	getModelFamily,
+	hasUsageCeiling,
+	type ModelFamily,
+	poolUsageCeilingRecoveryAtMs,
+	type UsageAxisEvidence,
+	type UsageCeilingBlocker,
+	type UsageCeilingEvaluation,
+	usageCeilingForAxis,
+} from "@clankermux/core";
+import {
+	readUsageCeilingEvidence,
+	usageCache,
+	usageCeilingFreshnessBoundMs,
+} from "@clankermux/providers";
+import {
+	type Account,
+	type UsageCeilings,
+	usageCeilingsOf,
+} from "@clankermux/types";
+import {
+	ceilRetryAfterSeconds,
+	clampRetryAfterSeconds,
+	DEFAULT_RECHECK_RETRY_AFTER_SECONDS,
+} from "./retry-after";
+
+/** The `usage_poll_interval_ms` default, for a process that registered no source. */
+const DEFAULT_ACTIVE_POLL_INTERVAL_MS = 90_000;
+
+/** Label of the ceiling terminal and of a refused attempt's routing row. */
+export const USAGE_CEILING_LABEL = "usage_ceiling";
+
+/**
+ * The poll cadences behind the freshness bound that the usage cache cannot
+ * report: the Codex poller's, and the configured active interval.
+ */
+export interface UsageCeilingCadenceSource {
+	activeIntervalMs(): number;
+	codexPollCadenceMs(accountId: string): number | null;
+}
+
+let cadenceSource: UsageCeilingCadenceSource | null = null;
+
+export function setUsageCeilingCadenceSource(
+	source: UsageCeilingCadenceSource | null,
+): void {
+	cadenceSource = source;
+}
+
+/** The slice of an account the resolver reads. */
+export type UsageCeilingAccount = Pick<
+	Account,
+	"id" | "provider" | "usage_ceiling_5h_pct" | "usage_ceiling_weekly_pct"
+>;
+
+/** How long a reading of this account counts toward its ceiling. */
+export function usageCeilingFreshForMs(
+	account: Pick<Account, "id" | "provider">,
+): number {
+	const provider = account.provider || "anthropic";
+	const cadence =
+		provider === "codex"
+			? (cadenceSource?.codexPollCadenceMs(account.id) ?? null)
+			: usageCache.pollCadenceMs(account.id);
+	return usageCeilingFreshnessBoundMs(
+		provider,
+		cadence,
+		cadenceSource?.activeIntervalMs() ?? DEFAULT_ACTIVE_POLL_INTERVAL_MS,
+	);
+}
+
+/** A ceiling on a provider nothing reads usage for is never satisfied. */
+function noEvidence(
+	ceilings: UsageCeilings,
+	freshForMs: number,
+): UsageAxisEvidence[] {
+	const axes = [
+		...(ceilings.fiveHourPct !== null ? (["five_hour"] as const) : []),
+		...(ceilings.weeklyPct !== null ? (["weekly"] as const) : []),
+	];
+	return axes.map((axis) => ({
+		axis,
+		state: "unknown",
+		utilization: null,
+		resetAtMs: null,
+		observedAtMs: null,
+		channel: "poll",
+		freshForMs,
+	}));
+}
+
+/**
+ * The account's ceiling evaluation for a request of `requestFamily`, or null
+ * when the account has no ceiling. Without a family only account-wide
+ * blockers refuse; `blockers` lists the scoped ones either way.
+ */
+export function resolveUsageCeiling(
+	account: UsageCeilingAccount,
+	requestFamily: ModelFamily | null,
+	now: number = Date.now(),
+): UsageCeilingEvaluation | null {
+	const ceilings = usageCeilingsOf(account);
+	if (!hasUsageCeiling(ceilings)) return null;
+	const provider = account.provider || "anthropic";
+	const freshForMs = usageCeilingFreshForMs(account);
+	const evidence = readUsageCeilingEvidence(
+		usageCache,
+		account.id,
+		provider,
+		now,
+		freshForMs,
+	);
+	return evaluateUsageCeilings(
+		evidence.length > 0 ? evidence : noEvidence(ceilings, freshForMs),
+		ceilings,
+		now,
+		requestFamily,
+	);
+}
+
+/** The family whose scoped ceiling a request for `model` is judged against. */
+export function usageCeilingRequestFamily(
+	model: string | null | undefined,
+): ModelFamily | null {
+	return model ? getModelFamily(model) : null;
+}
+
+/**
+ * Thrown by `sendAuthorizedRequest` when the account reached its ceiling
+ * after it was selected. Nothing was sent; the attempt fails over.
+ */
+export class UsageCeilingError extends Error {
+	constructor(
+		readonly blockers: UsageCeilingBlocker[],
+		readonly recoveryAtMs: number | null,
+		/** The ceilings as the send read them, which selection may not have. */
+		readonly ceilings: UsageCeilings,
+	) {
+		super(
+			`Account is held at its usage ceiling (${blockers
+				.map(describeBlocker)
+				.join(", ")})`,
+		);
+		this.name = "UsageCeilingError";
+	}
+}
+
+/** An account the ceiling held back from this request, and why. */
+export interface UsageCeilingExcludedAccount {
+	account: Account;
+	/** The blockers that refused this request. */
+	blockers: UsageCeilingBlocker[];
+	/** When every one of them clears; null when any is undated. */
+	recoveryAtMs: number | null;
+	/** The ceilings the blockers were judged against. */
+	ceilings: UsageCeilings;
+}
+
+function axisLabel(blocker: UsageCeilingBlocker): string {
+	switch (blocker.axis) {
+		case "five_hour":
+			return "5h";
+		case "weekly":
+			return "weekly";
+		case "weekly_oauth_apps":
+			return "OAuth-apps weekly";
+		case "weekly_scoped":
+			return `${blocker.family ?? "model"} weekly`;
+	}
+}
+
+function describeBlocker(blocker: UsageCeilingBlocker): string {
+	return blocker.reason === "usage_unknown"
+		? `${axisLabel(blocker)} usage unknown`
+		: `${axisLabel(blocker)} at ${blocker.utilization}%`;
+}
+
+const iso = (ms: number | null) =>
+	ms !== null && Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+
+/**
+ * The 429 a request gets when every candidate it could use is held at its
+ * usage ceiling. `Retry-After` is the earliest dated account recovery,
+ * clamped to a re-check interval, or the default re-check when no blocker is
+ * dated (usage unknown); `earliest_known_reset_at` carries that recovery
+ * itself.
+ */
+export function createUsageCeilingResponse(
+	excluded: readonly UsageCeilingExcludedAccount[],
+	requestModel: string | null,
+	now: number,
+): Response {
+	const earliest = poolUsageCeilingRecoveryAtMs(
+		excluded.map((e) =>
+			e.recoveryAtMs !== null && e.recoveryAtMs > now ? e.recoveryAtMs : null,
+		),
+	);
+	const retryAfterSeconds =
+		earliest !== null
+			? clampRetryAfterSeconds(ceilRetryAfterSeconds(earliest, now))
+			: DEFAULT_RECHECK_RETRY_AFTER_SECONDS;
+	const names = excluded
+		.map(
+			(e) =>
+				`${e.account.name} (${e.blockers.map(describeBlocker).join(", ")})`,
+		)
+		.join("; ");
+	const message =
+		`Every account that could serve this request is held at the usage ceiling ` +
+		`its owner set: ${names}.` +
+		(earliest !== null
+			? ` Earliest recovery at ${iso(earliest)}.`
+			: " No recovery time is known until usage is observed again.");
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "rate_limit_error",
+				message,
+				request_model: requestModel,
+				earliest_known_reset_at: iso(earliest),
+				excluded_accounts: excluded.map((e) => {
+					return {
+						name: e.account.name,
+						recovers_at: iso(e.recoveryAtMs),
+						blockers: e.blockers.map((b) => ({
+							reason: b.reason,
+							axis: b.axis,
+							family: b.family ?? null,
+							ceiling_pct: usageCeilingForAxis(b.axis, e.ceilings),
+							utilization_pct: b.utilization,
+							resets_at: iso(b.resetAtMs),
+						})),
+					};
+				}),
+			},
+		}),
+		{
+			status: 429,
+			headers: {
+				"Content-Type": "application/json",
+				"Retry-After": String(retryAfterSeconds),
+				"x-clankermux-pool-status": "usage-ceiling",
+			},
+		},
+	);
+}

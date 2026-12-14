@@ -103,6 +103,7 @@ import {
 	rollbackCapacityRestoredProbePending,
 	sessionProjectCache,
 	setRequestRecorder,
+	setUsageCeilingCadenceSource,
 	startGlobalTokenHealthChecks,
 	startIntegrityScheduler,
 	stopGlobalTokenHealthChecks,
@@ -1457,6 +1458,12 @@ export default async function startServer(options?: {
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
 	});
 	codexUsagePoller.start();
+	const ceilingCodexPoller = codexUsagePoller;
+	setUsageCeilingCadenceSource({
+		activeIntervalMs: () => config.getUsagePollIntervalMs(),
+		codexPollCadenceMs: (accountId) =>
+			ceilingCodexPoller.pollCadenceMs(accountId),
+	});
 
 	// Initialize cache keepalive scheduler
 	cacheKeepaliveScheduler = new CacheKeepaliveScheduler(proxyContext, config);
@@ -2097,6 +2104,7 @@ async function handleGracefulShutdown(signal: string) {
 		if (codexUsagePoller) {
 			codexUsagePoller.stop();
 			codexUsagePoller = null;
+			setUsageCeilingCadenceSource(null);
 		}
 		if (cacheKeepaliveScheduler) {
 			cacheKeepaliveScheduler.stop();

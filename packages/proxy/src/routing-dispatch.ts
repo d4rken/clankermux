@@ -27,6 +27,7 @@ import {
 	SdkBridgeUnavailableError,
 	SdkBridgeVersionTooOldError,
 	type ServiceTierGroup,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { AccountIdentityChangedError } from "./account-model-permissions";
 import type { ProxyContext } from "./handlers/proxy-types";
@@ -49,6 +50,12 @@ import {
 	isModelSuppressedFor,
 } from "./routing-service";
 import { noteSdkBridgeInnerSend } from "./sdk-bridge-inner-outcome";
+import {
+	resolveUsageCeiling,
+	USAGE_CEILING_LABEL,
+	UsageCeilingError,
+	usageCeilingRequestFamily,
+} from "./usage-ceiling";
 
 /** Owned by one proxyWithAccount invocation, never shared across accounts. */
 export interface RoutingAttemptAudit {
@@ -320,6 +327,22 @@ export async function sendAuthorizedRequest(
 				throw new RoutingPolicyError("Unexpected Devin local response");
 			}
 		}
+		// Judged on the account as it stands now, against the model this send
+		// carries, so a ceiling set or reached since selection stops every send:
+		// the first, a repair or resend after it, and a bridged turn. A local
+		// answer spends nothing and is never held.
+		if (!synthetic) {
+			const ceiling = resolveUsageCeiling(
+				current,
+				usageCeilingRequestFamily(target.upstreamModel),
+			);
+			if (ceiling && !ceiling.eligible)
+				throw new UsageCeilingError(
+					ceiling.requestBlockers,
+					ceiling.recoveryAtMs,
+					usageCeilingsOf(current),
+				);
+		}
 		if (synthetic && transport)
 			throw new RoutingPolicyError("Unexpected local inference response");
 		if (synthetic) {
@@ -409,26 +432,30 @@ export async function sendAuthorizedRequest(
 			? answered.status
 			: error instanceof RoutingPolicyError
 				? 403
-				: error instanceof SdkBridgeRefusalError
-					? error.status
-					: error instanceof SdkBridgeUnavailableError
-						? 503
-						: 502;
+				: error instanceof UsageCeilingError
+					? 429
+					: error instanceof SdkBridgeRefusalError
+						? error.status
+						: error instanceof SdkBridgeUnavailableError
+							? 503
+							: 502;
 		attempt.error = answered
 			? `Upstream HTTP ${answered.status}`
 			: error instanceof RoutingPolicyError
 				? error.message
-				: error instanceof SdkBridgeCapacityError
-					? `${ATTEMPT_SDK_BRIDGE_AT_CAPACITY}${error.message}`
-					: error instanceof SdkBridgeExtraUsageError
-						? `${ATTEMPT_SDK_BRIDGE_EXTRA_USAGE}${error.message}`
-						: error instanceof SdkBridgeVersionTooOldError
-							? `${ATTEMPT_SDK_BRIDGE_VERSION_TOO_OLD}${error.message}`
-							: error instanceof SdkBridgeSafetyRefusalError
-								? `${ATTEMPT_SDK_BRIDGE_SAFETY_REFUSAL}${error.message}`
-								: error instanceof SdkBridgeUnavailableError
-									? `${ATTEMPT_SDK_BRIDGE_UNAVAILABLE}${error.message}`
-									: ATTEMPT_TRANSPORT_FAILED;
+				: error instanceof UsageCeilingError
+					? USAGE_CEILING_LABEL
+					: error instanceof SdkBridgeCapacityError
+						? `${ATTEMPT_SDK_BRIDGE_AT_CAPACITY}${error.message}`
+						: error instanceof SdkBridgeExtraUsageError
+							? `${ATTEMPT_SDK_BRIDGE_EXTRA_USAGE}${error.message}`
+							: error instanceof SdkBridgeVersionTooOldError
+								? `${ATTEMPT_SDK_BRIDGE_VERSION_TOO_OLD}${error.message}`
+								: error instanceof SdkBridgeSafetyRefusalError
+									? `${ATTEMPT_SDK_BRIDGE_SAFETY_REFUSAL}${error.message}`
+									: error instanceof SdkBridgeUnavailableError
+										? `${ATTEMPT_SDK_BRIDGE_UNAVAILABLE}${error.message}`
+										: ATTEMPT_TRANSPORT_FAILED;
 		try {
 			if (!recorded) await ctx.dbOps.routing.recordAttempt(attempt);
 			else

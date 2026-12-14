@@ -168,6 +168,8 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 		contextExcludedAccounts,
 		familyWeeklyExcludedAccounts,
 		familyWeeklyPacedAccounts,
+		usageCeilingExcludedAccounts: [],
+		isUsageCeilingBlocked: () => false,
 		softDemotionReasons: new Map<string, string>(),
 	} as unknown as AdmissionGates;
 

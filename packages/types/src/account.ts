@@ -186,12 +186,13 @@ export interface UsageCeilings {
 
 /** An account's ceilings, as {@link UsageCeilings}. */
 export function usageCeilingsOf(account: {
-	usage_ceiling_5h_pct: number | null;
-	usage_ceiling_weekly_pct: number | null;
+	usage_ceiling_5h_pct?: number | null;
+	usage_ceiling_weekly_pct?: number | null;
 }): UsageCeilings {
+	// A partial account object without the columns has no ceiling.
 	return {
-		fiveHourPct: account.usage_ceiling_5h_pct,
-		weeklyPct: account.usage_ceiling_weekly_pct,
+		fiveHourPct: account.usage_ceiling_5h_pct ?? null,
+		weeklyPct: account.usage_ceiling_weekly_pct ?? null,
 	};
 }
 

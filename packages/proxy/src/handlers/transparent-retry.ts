@@ -385,6 +385,12 @@ export async function holdAndRetryCacheAccount(args: {
 	 * checks the provider's conservative aggregate (every open bucket).
 	 */
 	model?: string | null;
+	/**
+	 * Whether the held account is at its usage ceiling. Asked before every
+	 * re-probe: a ceiling reached mid-hold ends it, since the send would be
+	 * refused.
+	 */
+	usageCeilingHeld?: () => boolean;
 	/** Injectable clock for tests; defaults to Date.now. */
 	now?: () => number;
 	/**
@@ -436,6 +442,12 @@ export async function holdAndRetryCacheAccount(args: {
 			if (isFamilyWeeklyMemoExhausted(account, args.model ?? null, clock())) {
 				log.info(
 					`Burst-retry giving up on ${account.name}: requested family has a known weekly quota rejection`,
+				);
+				return null;
+			}
+			if (args.usageCeilingHeld?.()) {
+				log.info(
+					`Burst-retry giving up on ${account.name}: held at its usage ceiling`,
 				);
 				return null;
 			}

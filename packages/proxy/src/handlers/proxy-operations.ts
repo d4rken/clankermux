@@ -18,6 +18,7 @@ import {
 	PAUSE_REASON_SUBSCRIPTION_EXPIRED,
 	resolveModelMaxContextWindow,
 	TIME_CONSTANTS,
+	type UsageCeilingBlocker,
 	ValidationError,
 } from "@clankermux/core";
 import {
@@ -69,6 +70,7 @@ import {
 	SdkBridgeVersionTooOldError,
 	SERVICE_TIER_ADAPTATION_HEADER,
 	transferChatContext,
+	type UsageCeilings,
 } from "@clankermux/types";
 import { bindAnthropicAccountUuid } from "../anthropic-account-uuid";
 import { cacheBodyStore } from "../cache-body-store";
@@ -144,6 +146,7 @@ import {
 	sdkBridgeRefusalLabel,
 } from "../sdk-bridge-refusal";
 import { dispatchObservationSource } from "../should-record-request";
+import { USAGE_CEILING_LABEL, UsageCeilingError } from "../usage-ceiling";
 import { getRoutingAffinity } from "./account-selector";
 import {
 	type AccountQuota429,
@@ -362,6 +365,19 @@ export type ProxyAttemptOutcome =
 	 * account, which would refuse the same content.
 	 */
 	| { kind: "sdk_bridge_safety_refusal" }
+	/**
+	 * `sendAuthorizedRequest` refused the send: the account reached its usage
+	 * ceiling after it was selected. `dispatched` says whether an earlier send
+	 * of this attempt (one a repair or resend followed) reached the upstream;
+	 * without one nothing left the proxy.
+	 */
+	| {
+			kind: "usage_ceiling";
+			blockers: UsageCeilingBlocker[];
+			recoveryAtMs: number | null;
+			ceilings: UsageCeilings;
+			dispatched: boolean;
+	  }
 	| { kind: "other" };
 
 /**
@@ -1494,6 +1510,9 @@ export async function proxyWithAccount(
 	// success; if forwardToClient itself throws, discard's locked-guard no-ops).
 	let liveUpstream: Response | null = null;
 	let activeUpstreamModel: string | null = null;
+	// Sends of this attempt that reached the upstream, so a later send the
+	// usage ceiling refuses can say whether anything left the proxy.
+	let upstreamSends = 0;
 	// The client left after the response head arrived but before any byte was
 	// forwarded: the same pre-head terminal as an abort that throws, with the
 	// cleanup a forward would otherwise have owned. The stamp goes first, as in
@@ -1961,6 +1980,7 @@ export async function proxyWithAccount(
 					},
 				);
 				liveUpstream = response;
+				upstreamSends++;
 				return response;
 			};
 			const response = await send();
@@ -2158,6 +2178,7 @@ export async function proxyWithAccount(
 				sentBody = next as unknown as Record<string, unknown>;
 			} catch (err) {
 				if (err instanceof RoutingPolicyError) throw err;
+				if (err instanceof UsageCeilingError) throw err;
 				if (options?.signal?.aborted || req.signal.aborted) throw err;
 				liveUpstream = rawResponse;
 				log.warn(`Failed to retry with the ${repair} repair:`, err);
@@ -3703,6 +3724,30 @@ export async function proxyWithAccount(
 			settleOverloadProbe("abandoned", "attempt_failed");
 			discardUpstreamBody(liveUpstream);
 			throw err;
+		}
+		if (err instanceof UsageCeilingError) {
+			// Refused before the send, so there is nothing to classify: the
+			// account is out of this request and the next candidate is tried.
+			log.info(
+				`Account ${account.name} reached its usage ceiling before dispatch — failing over without an upstream send`,
+			);
+			const failed = await fail(
+				{
+					kind: "usage_ceiling",
+					blockers: err.blockers,
+					recoveryAtMs: err.recoveryAtMs,
+					ceilings: err.ceilings,
+					dispatched: upstreamSends > 0,
+				},
+				liveUpstream,
+				undefined,
+				USAGE_CEILING_LABEL,
+			);
+			if (req.signal.aborted) {
+				cacheBodyStore.discardStaged(requestMeta.id);
+				return createClientAbortResponse();
+			}
+			return failed;
 		}
 		handleProxyError(err, account, log);
 		// Release any upstream body owned at the point of failure so a thrown

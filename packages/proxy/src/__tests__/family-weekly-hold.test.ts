@@ -344,4 +344,70 @@ describe("family-weekly transient-cooldown hold", () => {
 			"family-weekly-exhausted",
 		);
 	});
+
+	it("never holds for a sibling held at its usage ceiling", async () => {
+		globalThis.fetch = mockFetch(mock(async () => ok200()));
+		seedUsage(EXHAUSTED_ID, {
+			fiveHourUtil: 2,
+			sevenDayUtil: 60,
+			fableExhausted: true,
+		});
+		// Fable-capable and only briefly cooled, but at its 5h ceiling: the
+		// cooldown lifting would not let it serve.
+		seedUsage(SIBLING_ID, {
+			fiveHourUtil: 60,
+			sevenDayUtil: 24,
+			fableExhausted: false,
+		});
+
+		const exhausted = makeAccount({ id: EXHAUSTED_ID, name: "Main-me" });
+		const sibling = makeAccount({
+			id: SIBLING_ID,
+			name: "Backup1",
+			rate_limited_until: Date.now() + 250,
+			usage_ceiling_5h_pct: 50,
+		});
+		const bridge = makeFakeBridge();
+		const ctx = makeContext([exhausted, sibling], bridge);
+
+		const startedAt = Date.now();
+		const res = await callHandleProxy(
+			fableRequest(),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+
+		expect(res.status).toBe(429);
+		expect(res.headers.get("x-clankermux-pool-status")).toBe(
+			"family-weekly-exhausted",
+		);
+		expect(bridge.starts).toEqual([]);
+		// No hold ran: the sibling's 250 ms cooldown was never waited out.
+		expect(Date.now() - startedAt).toBeLessThan(250);
+	});
+
+	it("starts no bridged turn on an account that reached its ceiling after selection", async () => {
+		globalThis.fetch = mockFetch(mock(async () => ok200()));
+		seedUsage(SIBLING_ID, {
+			fiveHourUtil: 60,
+			sevenDayUtil: 24,
+			fableExhausted: false,
+		});
+		const account = makeAccount({ id: SIBLING_ID, name: "Backup1" });
+		const bridge = makeFakeBridge();
+		const ctx = makeContext([account], bridge);
+		ctx.dbOps.getAccount = mock(async (id: string) =>
+			id === SIBLING_ID ? { ...account, usage_ceiling_5h_pct: 50 } : null,
+		) as never;
+
+		const res = await callHandleProxy(
+			fableRequest(),
+			new URL("https://proxy.local/v1/messages"),
+			ctx,
+		);
+
+		expect(bridge.starts).toEqual([]);
+		expect(res.status).toBe(429);
+		expect(res.headers.get("x-clankermux-pool-status")).toBe("usage-ceiling");
+	});
 });

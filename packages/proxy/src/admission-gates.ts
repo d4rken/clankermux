@@ -15,7 +15,11 @@ import {
 	USAGE_CACHE_TTL_MS,
 	usageCache,
 } from "@clankermux/providers";
-import type { Account, RequestMeta } from "@clankermux/types";
+import {
+	type Account,
+	type RequestMeta,
+	usageCeilingsOf,
+} from "@clankermux/types";
 import { getCodexTransientFailureUntil } from "./codex-transient-health";
 import { getFamilyWeeklyExhaustedUntil } from "./family-weekly-memo";
 import {
@@ -45,6 +49,11 @@ import {
 	isProviderOverloaded,
 } from "./provider-overload-cooldown";
 import { getAttemptTarget } from "./resolved-route";
+import {
+	resolveUsageCeiling,
+	type UsageCeilingExcludedAccount,
+	usageCeilingRequestFamily,
+} from "./usage-ceiling";
 import { resolveEffectiveWeeklySlope } from "./weekly-burn-slope";
 
 const log = new Logger("Proxy");
@@ -110,6 +119,22 @@ export interface AdmissionGates {
 		candidates: Account[],
 	) => ((served: Account) => void) | null;
 	modelForAccount: (account: Account) => string | null;
+	/**
+	 * Drops every account held at its usage ceiling for this request. First in
+	 * the chain: a held account is out whatever the later gates would say.
+	 */
+	applyUsageCeilingGate: (candidates: Account[]) => Account[];
+	/**
+	 * Whether the account is held at its usage ceiling for this request, for
+	 * the paths that pick an account outside the gate chain (holds, pins,
+	 * last-resort loops). Records it like the gate does.
+	 */
+	isUsageCeilingBlocked: (account: Account) => boolean;
+	/** Record an attempt `sendAuthorizedRequest` refused at the ceiling. */
+	noteUsageCeilingRefusal: (
+		account: Account,
+		refusal: Omit<UsageCeilingExcludedAccount, "account">,
+	) => void;
 	applyProviderOverloadGate: (accounts: Account[]) => {
 		available: Account[];
 		overloaded: ProviderOverloadedAccount[];
@@ -151,6 +176,12 @@ export interface AdmissionGates {
 	readonly contextExcludedAccounts: readonly ContextWindowExcludedBackend[];
 	/** Same accumulate-and-dedup contract for the family-weekly gate. */
 	readonly familyWeeklyExcludedAccounts: readonly FamilyWeeklyExcludedAccount[];
+	/**
+	 * Accounts held at their usage ceiling, by the gate or at the send, same
+	 * accumulate contract; a later record for an account replaces its earlier
+	 * one, so the terminal reports the latest blockers.
+	 */
+	readonly usageCeilingExcludedAccounts: readonly UsageCeilingExcludedAccount[];
 	/**
 	 * Accounts the family-weekly gate held back for PACING (the family is ahead
 	 * of an even burn but not yet spent), same accumulate-and-dedup contract.
@@ -200,6 +231,66 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 	// destination for this request, which is a caller error.
 	const modelForAccount = (account: Account): string =>
 		getAttemptTarget(requestMeta, account).upstreamModel;
+
+	const usageCeilingExcludedAccounts: UsageCeilingExcludedAccount[] = [];
+	const recordUsageCeilingExclusion = (
+		entry: UsageCeilingExcludedAccount,
+	): void => {
+		const index = usageCeilingExcludedAccounts.findIndex(
+			(excluded) => excluded.account.id === entry.account.id,
+		);
+		if (index >= 0) usageCeilingExcludedAccounts[index] = entry;
+		else usageCeilingExcludedAccounts.push(entry);
+	};
+	// The family the account would serve. An account that is not a destination
+	// of this route is judged on its account-wide windows alone.
+	const usageCeilingFamilyFor = (account: Account) => {
+		try {
+			return usageCeilingRequestFamily(modelForAccount(account));
+		} catch {
+			return null;
+		}
+	};
+	const usageCeilingRefusal = (account: Account, now: number) => {
+		const evaluation = resolveUsageCeiling(
+			account,
+			usageCeilingFamilyFor(account),
+			now,
+		);
+		return evaluation && !evaluation.eligible ? evaluation : null;
+	};
+	const usageCeilingHold = (account: Account, now: number): boolean => {
+		const evaluation = usageCeilingRefusal(account, now);
+		if (!evaluation) return false;
+		recordUsageCeilingExclusion({
+			account,
+			blockers: evaluation.requestBlockers,
+			recoveryAtMs: evaluation.recoveryAtMs,
+			ceilings: usageCeilingsOf(account),
+		});
+		return true;
+	};
+	const applyUsageCeilingGate = (candidates: Account[]): Account[] => {
+		const now = Date.now();
+		const passed: Account[] = [];
+		const held: Account[] = [];
+		for (const account of candidates) {
+			if (usageCeilingHold(account, now)) held.push(account);
+			else passed.push(account);
+		}
+		if (held.length > 0) {
+			log.info(
+				`Usage-ceiling gate held back ${held.length} account(s): ${held.map((account) => account.name).join(", ")}`,
+			);
+		}
+		return passed;
+	};
+	const isUsageCeilingBlocked = (account: Account): boolean =>
+		usageCeilingHold(account, Date.now());
+	const noteUsageCeilingRefusal = (
+		account: Account,
+		refusal: Omit<UsageCeilingExcludedAccount, "account">,
+	): void => recordUsageCeilingExclusion({ account, ...refusal });
 
 	const applyProviderOverloadGate = (accounts: Account[]) => {
 		const now = Date.now();
@@ -269,7 +360,8 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 	/**
 	 * True when every candidate AFTER `index` would be refused before it could
 	 * ever reach upstream — by the account's own cooldown, by the single-flight
-	 * recovery-probe gate, or by the provider-overload gate — so this attempt is
+	 * recovery-probe gate, by the provider-overload gate, or by its usage
+	 * ceiling — so this attempt is
 	 * the request's last realistic one and its real 529 body must be FORWARDED,
 	 * not discarded.
 	 *
@@ -298,7 +390,12 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 				(account) =>
 					!isAccountAvailable(account, now) ||
 					wouldSuppressProbe(account, now) ||
-					isProviderOverloaded(account.provider, now, modelForAccount(account)),
+					isProviderOverloaded(
+						account.provider,
+						now,
+						modelForAccount(account),
+					) ||
+					usageCeilingRefusal(account, now) !== null,
 			);
 	};
 
@@ -800,6 +897,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		const durable = [
 			...contextExcludedAccounts,
 			...familyWeeklyExcludedAccounts,
+			...usageCeilingExcludedAccounts,
 		].some((entry) => entry.account.id === original);
 		if (durable) deps.strategy?.reassignAffinity?.(requestMeta, candidates[0]);
 	};
@@ -849,6 +947,9 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		reconcileAffinity,
 		prepareSoftDemotionFollow,
 		modelForAccount,
+		applyUsageCeilingGate,
+		isUsageCeilingBlocked,
+		noteUsageCeilingRefusal,
 		applyProviderOverloadGate,
 		shouldForwardProviderOverloadIfNoCrossProviderFallback,
 		everyRemainingCandidateUnattemptable,
@@ -861,6 +962,7 @@ export function createAdmissionGates(deps: AdmissionGateDeps): AdmissionGates {
 		contextExcludedAccounts,
 		familyWeeklyExcludedAccounts,
 		familyWeeklyPacedAccounts,
+		usageCeilingExcludedAccounts,
 		get softDemotionReasons() {
 			return softDemotionReasons;
 		},

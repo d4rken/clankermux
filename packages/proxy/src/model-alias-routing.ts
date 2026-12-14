@@ -29,6 +29,11 @@ import {
 	sdkBridgeRefusalTerminal,
 } from "./sdk-bridge-refusal";
 import { createSyntheticTerminalRecorder } from "./synthetic-terminal-recorder";
+import {
+	createUsageCeilingResponse,
+	USAGE_CEILING_LABEL,
+	type UsageCeilingExcludedAccount,
+} from "./usage-ceiling";
 
 const AFFINITY_TTL_MS = 60 * 60 * 1000;
 const MAX_AFFINITIES = 5000;
@@ -92,6 +97,9 @@ export function aliasFallbackReason(
 		// Another target may be a model or provider whose translator takes the body.
 		case "invalid_request":
 			return "request_untranslatable";
+		// The same account may serve another target whose family is not held.
+		case "usage_ceiling":
+			return "usage_ceiling";
 		default:
 			return null;
 	}
@@ -156,6 +164,11 @@ export async function handleAliasProxy(
 		| undefined;
 	let servableReached = false;
 	let attempts = 0;
+	// Accounts a usage ceiling held back in any stage, and whether anything
+	// else stopped a candidate: the ceiling answers only for a request it
+	// alone stopped.
+	const ceilingHeld = new Map<string, UsageCeilingExcludedAccount>();
+	let stoppedOtherwise = false;
 	// The marker suppresses sibling diversion, not the first recovery attempt.
 	const oauthAccountIds = new Set(
 		(await ctx.dbOps.getAllAccounts())
@@ -216,7 +229,9 @@ export async function handleAliasProxy(
 			config: ctx.config,
 			strategy: ctx.strategy,
 		});
-		const provider = gates.applyProviderOverloadGate(selected);
+		const provider = gates.applyProviderOverloadGate(
+			gates.applyUsageCeilingGate(selected),
+		);
 		const throttle = gates.applyUsageThrottling(provider.available);
 		const family = gates.applyFamilyWeeklyGate(throttle.available);
 		const accounts = gates.applyFallbackCreditPlacement(
@@ -232,6 +247,19 @@ export async function handleAliasProxy(
 			meta.routing.primaryAttemptAccountId = accounts[0]?.id ?? null;
 			meta.routing.candidatesCount = accounts.length;
 		}
+		const collectCeilingHeld = () => {
+			for (const entry of gates.usageCeilingExcludedAccounts)
+				ceilingHeld.set(entry.account.id, entry);
+		};
+		collectCeilingHeld();
+		if (
+			provider.overloaded.length ||
+			throttle.throttled.length ||
+			gates.familyWeeklyExcludedAccounts.length ||
+			gates.familyWeeklyPacedAccounts.length ||
+			gates.contextExcludedAccounts.length
+		)
+			stoppedOtherwise = true;
 		if (!accounts.length && gates.contextExcludedAccounts.length) {
 			unservable ??= { stage, reason, permission: null };
 			reason = "pool_unavailable";
@@ -244,7 +272,9 @@ export async function handleAliasProxy(
 		let mayAdvance = true;
 		let stageReason = provider.overloaded.length
 			? "provider_overloaded"
-			: "pool_unavailable";
+			: gates.usageCeilingExcludedAccounts.length
+				? "usage_ceiling"
+				: "pool_unavailable";
 		if (gates.familyWeeklyExcludedAccounts.length || throttle.throttled.length)
 			stageReason = "quota_exhausted";
 		for (const [accountIndex, account] of accounts.entries()) {
@@ -253,8 +283,12 @@ export async function handleAliasProxy(
 				return createClientAbortResponse();
 			}
 			// Selection can race a sibling request applying an account cooldown.
-			if (!isAccountAvailable(account)) continue;
+			if (!isAccountAvailable(account)) {
+				stoppedOtherwise = true;
+				continue;
+			}
 			if (burstSuppressed(account.id)) {
+				stoppedOtherwise = true;
 				stageReason = "rate_limited";
 				continue;
 			}
@@ -292,6 +326,17 @@ export async function handleAliasProxy(
 						forwardTransientServerError: isLastAliasAttempt,
 						onOutcome: (o) => {
 							outcome = o;
+							// Refused before anything was sent: a local skip, not
+							// one of the alias's dispatched attempts.
+							if (o.kind === "usage_ceiling") {
+								if (!o.dispatched) attempts--;
+								gates.noteUsageCeilingRefusal(account, {
+									blockers: o.blockers,
+									recoveryAtMs: o.recoveryAtMs,
+									ceilings: o.ceilings,
+								});
+								collectCeilingHeld();
+							} else stoppedOtherwise = true;
 							if (o.kind === "invalid_request") {
 								untranslatable++;
 								untranslatableReasons.add(o.message);
@@ -309,6 +354,7 @@ export async function handleAliasProxy(
 				return result.response;
 			}
 			if (result.suppressed) {
+				stoppedOtherwise = true;
 				stageReason = "temporarily_unavailable";
 				continue;
 			}
@@ -341,6 +387,24 @@ export async function handleAliasProxy(
 		terminalStatus = 400;
 		terminalLabel = "request_untranslatable";
 		terminalMessage = `The request could not be translated for any attempted account (${attempts}): ${[...untranslatableReasons].join("; ")}`;
+	}
+	// Every target's every candidate was held at its usage ceiling.
+	if (
+		terminalStatus === 503 &&
+		ceilingHeld.size > 0 &&
+		!stoppedOtherwise &&
+		attempts === 0
+	) {
+		const ceilingResponse = createUsageCeilingResponse(
+			[...ceilingHeld.values()],
+			meta.requestedModel ?? null,
+			Date.now(),
+		);
+		if (!ctx.requestRecorder.hasRecord(meta.id))
+			await record(ceilingResponse, USAGE_CEILING_LABEL, {
+				failoverAttempts: attempts,
+			});
+		return ceilingResponse;
 	}
 	// As in the ordinary give-up: the bridge's own refusal answers.
 	const bridgeRefusal =

@@ -1,0 +1,479 @@
+/**
+ * Usage ceilings end to end through `handleProxy`: what reaches the upstream
+ * and what the client gets. Every case counts the upstream sends, because a
+ * ceiling that answers the right status after sending anyway has failed.
+ *
+ * Fake API-key accounts and a mock upstream only; the usage cache is seeded
+ * directly.
+ */
+import {
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+} from "bun:test";
+import { usageCache } from "@clankermux/providers";
+import type { Account } from "@clankermux/types";
+import { clearAnthropicBurstThrottle } from "../handlers/burst-cooldown";
+import { resetRateLimitProbeGatesForTests } from "../handlers/rate-limit-cooldown";
+import { resetOverloadHoldSlots } from "../overload-hold";
+import { clearProviderOverloadCooldown } from "../provider-overload-cooldown";
+import {
+	callHandleProxy,
+	makeAccount,
+	makeContext,
+	upstreamOnlyFetch,
+} from "./fixtures/proxy-terminal-harness";
+import { routingAttempts } from "./fixtures/routing-harness";
+
+const MODEL = "claude-sonnet-4-5";
+const HOUR = 3_600_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+
+const seeded = new Set<string>();
+function seedUsage(
+	accountId: string,
+	fiveHour: number,
+	weekly: number,
+	opts: { ageMs?: number; fiveHourResetMs?: number; limits?: unknown[] } = {},
+): void {
+	seeded.add(accountId);
+	const data = {
+		five_hour: {
+			utilization: fiveHour,
+			resets_at: iso(opts.fiveHourResetMs ?? Date.now() + 2 * HOUR),
+		},
+		seven_day: { utilization: weekly, resets_at: iso(Date.now() + 90 * HOUR) },
+		...(opts.limits ? { limits: opts.limits } : {}),
+	};
+	if (opts.ageMs)
+		usageCache.setWithAgeForTests(accountId, data as never, opts.ageMs);
+	else usageCache.set(accountId, data as never);
+}
+
+function makeRequest(body: Record<string, unknown> = {}): Request {
+	return new Request("https://proxy.local/v1/messages", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			model: MODEL,
+			messages: [{ role: "user", content: "hello" }],
+			max_tokens: 16,
+			...body,
+		}),
+	});
+}
+
+function ok200(): Response {
+	return new Response(
+		JSON.stringify({
+			id: "msg_1",
+			type: "message",
+			role: "assistant",
+			content: [{ type: "text", text: "hi" }],
+			model: MODEL,
+			stop_reason: "end_turn",
+			usage: { input_tokens: 10, output_tokens: 5 },
+		}),
+		{ status: 200, headers: { "content-type": "application/json" } },
+	);
+}
+
+function unauthorized(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: { type: "authentication_error", message: "bad token" },
+		}),
+		{ status: 401, headers: { "content-type": "application/json" } },
+	);
+}
+
+/** The mock upstream, recording which account's key each send carried. */
+function upstream(handler: (key: string | null) => Response) {
+	const sends: Array<string | null> = [];
+	globalThis.fetch = upstreamOnlyFetch(async (input) => {
+		const key =
+			input instanceof Request ? input.headers.get("x-api-key") : null;
+		sends.push(key);
+		return handler(key);
+	});
+	return sends;
+}
+
+/**
+ * Accounts as selection reads them, and as the per-send re-read returns
+ * them: `dispatched` overrides what `getAccount` answers, which is how a
+ * ceiling set after selection reaches the send.
+ */
+function contextFor(
+	accounts: Account[],
+	dispatched: (account: Account) => Account = (a) => a,
+) {
+	const ctx = makeContext(accounts);
+	(ctx.dbOps as unknown as Record<string, unknown>).getAccount = mock(
+		async (id: string) => {
+			const account = accounts.find((a) => a.id === id);
+			return account ? dispatched(account) : null;
+		},
+	);
+	return ctx;
+}
+
+async function send(ctx: ReturnType<typeof makeContext>, req = makeRequest()) {
+	return callHandleProxy(req, new URL(req.url), ctx);
+}
+
+function labels(ctx: ReturnType<typeof makeContext>): string[] {
+	return (ctx.recorder.recordSynthetic.mock.calls as unknown[][]).map(
+		(call) => call[2] as string,
+	);
+}
+
+type CeilingBody = {
+	error: {
+		type: string;
+		earliest_known_reset_at: string | null;
+		excluded_accounts: Array<{
+			name: string;
+			recovers_at: string | null;
+			blockers: Array<{
+				reason: string;
+				axis: string;
+				family: string | null;
+				ceiling_pct: number | null;
+				utilization_pct: number | null;
+				resets_at: string | null;
+			}>;
+		}>;
+	};
+};
+
+describe("usage-ceiling enforcement through handleProxy", () => {
+	let originalFetch: typeof globalThis.fetch;
+
+	beforeAll(async () => {
+		await import("./fixtures/routing-harness");
+	});
+
+	beforeEach(() => {
+		originalFetch = globalThis.fetch;
+		clearProviderOverloadCooldown();
+		clearAnthropicBurstThrottle();
+		resetOverloadHoldSlots();
+		resetRateLimitProbeGatesForTests();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		for (const id of seeded) usageCache.delete(id);
+		seeded.clear();
+	});
+
+	it("stops every request against an unchanged reading at the ceiling", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		seedUsage(capped.id, 60, 10);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped]);
+
+		for (let i = 0; i < 3; i++) {
+			const response = await send(ctx);
+			expect(response.status).toBe(429);
+			expect(response.headers.get("x-clankermux-pool-status")).toBe(
+				"usage-ceiling",
+			);
+		}
+		expect(sends).toEqual([]);
+		expect(labels(ctx)).toEqual([
+			"usage_ceiling",
+			"usage_ceiling",
+			"usage_ceiling",
+		]);
+	});
+
+	it("routes around a capped account to an uncapped one", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			priority: 0,
+			usage_ceiling_weekly_pct: 50,
+		});
+		const free = makeAccount({
+			name: "Borrower",
+			api_key: "key-free",
+			priority: 1,
+		});
+		seedUsage(capped.id, 5, 55);
+		seedUsage(free.id, 5, 55);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, free]);
+
+		for (let i = 0; i < 2; i++) expect((await send(ctx)).status).toBe(200);
+		expect(sends).toEqual(["key-free", "key-free"]);
+	});
+
+	it("stops once an under-ceiling reading is older than its freshness bound", async () => {
+		const capped = makeAccount({
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 80,
+		});
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped]);
+
+		seedUsage(capped.id, 20, 10, { ageMs: 60_000 });
+		expect((await send(ctx)).status).toBe(200);
+
+		// No poll cadence is registered, so the bound is twice the 150 s
+		// Anthropic read gap.
+		seedUsage(capped.id, 20, 10, { ageMs: 301_000 });
+		const response = await send(ctx);
+		expect(response.status).toBe(429);
+		expect(response.headers.get("retry-after")).toBe("60");
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.earliest_known_reset_at).toBeNull();
+		expect(body.error.excluded_accounts[0].blockers).toEqual([
+			{
+				reason: "usage_unknown",
+				axis: "five_hour",
+				family: null,
+				ceiling_pct: 80,
+				utilization_pct: null,
+				resets_at: null,
+			},
+		]);
+		expect(sends).toHaveLength(1);
+	});
+
+	it("refuses at the send a ceiling set between selection and dispatch", async () => {
+		const account = makeAccount({ name: "Owner", api_key: "key-a" });
+		const resetMs = Date.now() + 30_000;
+		seedUsage(account.id, 70, 10, { fiveHourResetMs: resetMs });
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([account], (a) => ({
+			...a,
+			usage_ceiling_5h_pct: 60,
+		}));
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(429);
+		// A deadline inside the re-check ceiling is advertised as it is.
+		const retryAfter = Number(response.headers.get("retry-after"));
+		expect(retryAfter).toBeGreaterThan(0);
+		expect(retryAfter).toBeLessThanOrEqual(30);
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.type).toBe("rate_limit_error");
+		expect(body.error.earliest_known_reset_at).toBe(iso(resetMs));
+		expect(body.error.excluded_accounts).toEqual([
+			{
+				name: "Owner",
+				recovers_at: iso(resetMs),
+				blockers: [
+					{
+						reason: "at_ceiling",
+						axis: "five_hour",
+						family: null,
+						ceiling_pct: 60,
+						utilization_pct: 70,
+						resets_at: iso(resetMs),
+					},
+				],
+			},
+		]);
+
+		const calls = ctx.recorder.recordSynthetic.mock.calls as unknown[][];
+		expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
+		// Nothing left the proxy, so no upstream attempt is counted.
+		expect((calls[0][0] as { failoverAttempts: number }).failoverAttempts).toBe(
+			0,
+		);
+		const row = routingAttempts(ctx).find((a) => a.account_id === account.id);
+		expect(row).toMatchObject({
+			kind: "local_reject",
+			status: 429,
+			error: "usage_ceiling",
+		});
+	});
+
+	it("fails over to the next candidate when the first is capped at the send", async () => {
+		const first = makeAccount({ api_key: "key-first", priority: 0 });
+		const second = makeAccount({ api_key: "key-second", priority: 1 });
+		seedUsage(first.id, 70, 10);
+		seedUsage(second.id, 70, 10);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([first, second], (a) =>
+			a.id === first.id ? { ...a, usage_ceiling_5h_pct: 60 } : a,
+		);
+
+		expect((await send(ctx)).status).toBe(200);
+		expect(sends).toEqual(["key-second"]);
+	});
+
+	it("answers the ceiling 429 when every candidate is capped at the send", async () => {
+		const first = makeAccount({ name: "A", api_key: "key-first", priority: 0 });
+		const second = makeAccount({
+			name: "B",
+			api_key: "key-second",
+			priority: 1,
+		});
+		seedUsage(first.id, 70, 10);
+		seedUsage(second.id, 10, 95);
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([first, second], (a) => ({
+			...a,
+			usage_ceiling_5h_pct: 60,
+			usage_ceiling_weekly_pct: 90,
+		}));
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(429);
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.excluded_accounts.map((e) => e.name)).toEqual(["A", "B"]);
+		expect(labels(ctx)).toEqual(["usage_ceiling"]);
+	});
+
+	it("keeps the real terminal when another candidate failed upstream", async () => {
+		const first = makeAccount({ api_key: "key-first", priority: 0 });
+		const second = makeAccount({ api_key: "key-second", priority: 1 });
+		seedUsage(first.id, 70, 10);
+		seedUsage(second.id, 10, 10);
+		const sends = upstream(() => unauthorized());
+		const ctx = contextFor([first, second], (a) =>
+			a.id === first.id ? { ...a, usage_ceiling_5h_pct: 60 } : a,
+		);
+
+		await expect(send(ctx)).rejects.toThrow();
+		expect(sends).toEqual(["key-second"]);
+		expect(labels(ctx)).toEqual(["all_accounts_failed"]);
+	});
+
+	it("keeps the real terminal when the gate held one account and the other failed", async () => {
+		const capped = makeAccount({
+			api_key: "key-capped",
+			priority: 0,
+			usage_ceiling_5h_pct: 60,
+		});
+		const other = makeAccount({ api_key: "key-other", priority: 1 });
+		seedUsage(capped.id, 70, 10);
+		seedUsage(other.id, 10, 10);
+		const sends = upstream(() => unauthorized());
+		const ctx = contextFor([capped, other]);
+
+		await expect(send(ctx)).rejects.toThrow();
+		expect(sends).toEqual(["key-other"]);
+		expect(labels(ctx)).toEqual(["all_accounts_failed"]);
+	});
+
+	it("answers for a pool the ceiling emptied alongside a family wall", async () => {
+		const capped = makeAccount({
+			name: "Owner",
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const spent = makeAccount({ name: "Spent", api_key: "key-spent" });
+		seedUsage(capped.id, 70, 10);
+		seedUsage(spent.id, 2, 60, {
+			limits: [
+				{
+					kind: "weekly_scoped",
+					group: "weekly",
+					percent: 100,
+					resets_at: iso(Date.now() + 90 * HOUR),
+					scope: { model: { id: null, display_name: "Fable" } },
+					is_active: true,
+				},
+			],
+		});
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, spent]);
+
+		const response = await send(ctx, makeRequest({ model: "claude-fable-5" }));
+		expect(sends).toEqual([]);
+		expect(response.status).toBe(429);
+		expect(response.headers.get("x-clankermux-pool-status")).toBe(
+			"usage-ceiling",
+		);
+	});
+
+	it("lets a usage throttle answer before the ceiling", async () => {
+		const capped = makeAccount({
+			api_key: "key-capped",
+			usage_ceiling_5h_pct: 60,
+		});
+		const paced = makeAccount({ api_key: "key-paced" });
+		seedUsage(capped.id, 70, 10);
+		// 90% one hour into a 5h window: far ahead of pace.
+		seedUsage(paced.id, 90, 5, { fiveHourResetMs: Date.now() + 4 * HOUR });
+		const sends = upstream(() => ok200());
+		const ctx = contextFor([capped, paced]);
+		ctx.config = {
+			...ctx.config,
+			getUsageThrottlingFiveHourEnabled: () => true,
+		} as never;
+
+		const response = await send(ctx);
+		expect(sends).toEqual([]);
+		expect(labels(ctx)).toEqual(["usage_throttled"]);
+		expect(response.status).not.toBe(429);
+	});
+
+	it("refuses a repair resend once the ceiling is reached after the first send", async () => {
+		const account = makeAccount({ api_key: "key-a" });
+		seedUsage(account.id, 70, 10);
+		let capped = false;
+		const sends = upstream(() => {
+			// The owner's use, observed between the two sends of one attempt.
+			capped = true;
+			return new Response(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "invalid_request_error",
+						message:
+							"messages.1.content.0: Invalid `signature` in `thinking` block",
+					},
+				}),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		});
+		const ctx = contextFor([account], (a) =>
+			capped ? { ...a, usage_ceiling_5h_pct: 60 } : a,
+		);
+
+		const response = await send(
+			ctx,
+			makeRequest({
+				messages: [
+					{ role: "user", content: "hello" },
+					{
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "hmm", signature: "stale" },
+							{ type: "text", text: "hi" },
+						],
+					},
+					{ role: "user", content: "again" },
+				],
+			}),
+		);
+		expect(sends).toHaveLength(1);
+		expect(response.status).toBe(429);
+		expect(response.headers.get("x-clankermux-pool-status")).toBe(
+			"usage-ceiling",
+		);
+		const calls = ctx.recorder.recordSynthetic.mock.calls as unknown[][];
+		expect(calls.map((c) => c[2])).toEqual(["usage_ceiling"]);
+		// The first send did reach the upstream.
+		expect((calls[0][0] as { failoverAttempts: number }).failoverAttempts).toBe(
+			1,
+		);
+	});
+});

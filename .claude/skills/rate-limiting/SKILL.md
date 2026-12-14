@@ -117,7 +117,12 @@ isAccountAvailable = !paused && (!rate_limited_until || rate_limited_until < now
 
 That is the whole routing contract. Independently, an account can still be
 excluded per-request by: the family-weekly gate, the 529 provider-overload
-breaker, context-window fit, and API-key account/class pinning.
+breaker, context-window fit, API-key account/class pinning, and its usage
+ceiling. The ceiling is the one exclusion checked twice: as the first gate,
+and again by `sendAuthorizedRequest` on every send (repairs, resends and
+bridged turns included), so a path that picks an account outside the gate
+chain (a hold, a pin, a last-resort loop) must ask `isUsageCeilingBlocked`
+itself rather than rely on the send to refuse it after it has waited.
 
 ## Background loops
 

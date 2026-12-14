@@ -380,7 +380,9 @@ export interface TransientlyCooledFamilySibling {
  *    and/or `providerOverloadUntil` in the future), and
  *  - it still HAS weekly quota for `family` (the family is NOT in its exhausted
  *    set — positive evidence of exhaustion is required to reject it).
- * Otherwise returns null.
+ * Otherwise returns null. A sibling held at its usage ceiling
+ * (`heldAtUsageCeiling`) is never one: its cooldown lifting would not let it
+ * serve.
  *
  * Fails toward holding: missing/stale usage data yields an empty exhausted set,
  * so the sibling is treated as capable — a brief bounded hold then re-checks on
@@ -396,8 +398,9 @@ export function resolveTransientlyCooledFamilySibling(
 	rateLimitedUntil: number | null | undefined,
 	providerOverloadUntil: number | null,
 	now: number,
+	heldAtUsageCeiling = false,
 ): TransientlyCooledFamilySibling | null {
-	if (account.provider !== "anthropic") return null;
+	if (account.provider !== "anthropic" || heldAtUsageCeiling) return null;
 	// An admin-gated restriction is not evidence of transient recovery.
 	if (account.paused || account.rate_limited_reason === "org_permission_denied")
 		return null;

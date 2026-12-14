@@ -10,9 +10,9 @@ import { eligibleRouteAccounts } from "./routing-service";
  * storm-degrade burst hold and its give-up 429, the context-window hold with
  * its last-resort relaxation and size 400, both family-weekly terminals (and
  * the cooled-sibling hold in front of them), the usage-throttled 529, the
- * provider-overload hold and its 529, and finally the pinned-target and
- * pool-exhausted terminals. Every path returns a Response; there is no
- * fall-through back to the caller.
+ * provider-overload hold and its 529, the usage-ceiling 429, and finally the
+ * pinned-target and pool-exhausted terminals. Every path returns a Response;
+ * there is no fall-through back to the caller.
  *
  * `accounts.length === 0` is a caller-enforced PRECONDITION, not something this
  * module re-checks: the gated candidate list is not even passed in.
@@ -75,6 +75,10 @@ import {
 	type RecoveryHolds,
 } from "./recovery-holds";
 import { retryAfterFromDeadlines } from "./retry-after";
+import {
+	createUsageCeilingResponse,
+	USAGE_CEILING_LABEL,
+} from "./usage-ceiling";
 
 // Same channel name as handleProxy's own logger: this module was carved out of
 // it, and the log lines below must keep their historical prefix.
@@ -243,7 +247,9 @@ export async function resolveZeroAccountsOutcome(
 				if (
 					a.paused ||
 					!isPinAllowed(a) ||
-					a.rate_limited_reason === "org_permission_denied"
+					a.rate_limited_reason === "org_permission_denied" ||
+					// Its cooldown lifting would not make it servable.
+					gates.isUsageCeilingBlocked(a)
 				)
 					return false;
 				const rl =
@@ -378,7 +384,8 @@ export async function resolveZeroAccountsOutcome(
 			heldAccount &&
 			!heldAccount.paused &&
 			isOAuthAnthropicAccount(heldAccount) &&
-			isAnthropicBurstThrottleActive()
+			isAnthropicBurstThrottleActive() &&
+			!gates.isUsageCeilingBlocked(heldAccount)
 		) {
 			const heldCapacity = getFreshRoutingCapacity(
 				usageCache,
@@ -473,6 +480,23 @@ export async function resolveZeroAccountsOutcome(
 		throttledAccounts.length === 0 &&
 		gates.familyWeeklyPacedAccounts.length === 0
 	) {
+		// An account held at its usage ceiling never reached the context gate.
+		// If it could hold this request once the ceiling lifts, the request is
+		// not too large for the pool and the size 400 must not answer for it.
+		const ceilingHeldCouldFit = gates.usageCeilingExcludedAccounts.some(
+			({ account }) => {
+				if (account.provider !== "codex") return true;
+				try {
+					return codexAccountFitsRequestUnmargined(
+						account,
+						resolvedModelFor(account),
+						gateTokenEstimate,
+					);
+				} catch {
+					return true;
+				}
+			},
+		);
 		// Pre-compute the last-resort relaxation candidates (Codex accounts that
 		// fit the FULL/unmargined window) so we can both (a) pick the hold budget
 		// and (b) reuse them in the relaxation block below without re-filtering.
@@ -517,6 +541,8 @@ export async function resolveZeroAccountsOutcome(
 			let relaxSuppressed = 0;
 			for (let i = 0; i < relaxCandidates.length; i++) {
 				const { account } = relaxCandidates[i];
+				// Fits, but held: not evidence about the request's size either.
+				if (gates.isUsageCeilingBlocked(account)) continue;
 				log.info(
 					`Context-window last-resort: attempting excluded Codex account ` +
 						`"${account.name}" against full window (estimate=${gateTokenEstimate})`,
@@ -587,7 +613,7 @@ export async function resolveZeroAccountsOutcome(
 			// request was too large whenever every fitting candidate was merely
 			// probe-suppressed — a non-retryable answer to a purely temporary,
 			// retryable condition.
-			if (relaxCandidates.length === 0) {
+			if (relaxCandidates.length === 0 && !ceilingHeldCouldFit) {
 				// Assigned rather than returned: the recorder call below must run
 				// after this block's `finally` has stopped the idle re-arm.
 				contextWindowTerminal = createContextWindowExceededResponse(
@@ -635,7 +661,8 @@ export async function resolveZeroAccountsOutcome(
 		gates.familyWeeklyExcludedAccounts.length > 0 &&
 		gates.contextExcludedAccounts.length === 0 &&
 		throttledAccounts.length === 0 &&
-		gates.familyWeeklyPacedAccounts.length === 0
+		gates.familyWeeklyPacedAccounts.length === 0 &&
+		gates.usageCeilingExcludedAccounts.length === 0
 	) {
 		const family = gates.familyWeeklyExcludedAccounts[0].family;
 
@@ -672,6 +699,7 @@ export async function resolveZeroAccountsOutcome(
 								overloadAttributionModelFor(a),
 							),
 							nowGate,
+							gates.isUsageCeilingBlocked(a),
 						),
 					)
 					.filter((s): s is TransientlyCooledFamilySibling => s !== null);
@@ -773,6 +801,23 @@ export async function resolveZeroAccountsOutcome(
 			holds.refreshOverloadUntils(providerOverloadedAccounts),
 			{ failoverAttempts: getUpstreamAttempts() },
 		);
+	}
+
+	// Every remaining candidate is held at its usage ceiling, and nothing
+	// above (a throttle, an overload, a family wall that alone emptied the
+	// pool) answered first. A ceiling stays until the window it caps resets or
+	// is observed under it again, so nothing here holds for it.
+	if (gates.usageCeilingExcludedAccounts.length > 0 && !req.signal.aborted) {
+		cacheBodyStore.discardStaged(requestMeta.id);
+		const ceilingResponse = createUsageCeilingResponse(
+			gates.usageCeilingExcludedAccounts,
+			effectiveRequestModel ?? requestMeta.requestedModel ?? null,
+			Date.now(),
+		);
+		await recordSyntheticErrorResponse(ceilingResponse, USAGE_CEILING_LABEL, {
+			failoverAttempts: getUpstreamAttempts(),
+		});
+		return ceilingResponse;
 	}
 
 	// The client hung up while account selection was running. Both terminals
