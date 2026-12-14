@@ -105,6 +105,7 @@ const ALIAS_REASONS: Record<string, string> = {
 	claude_code_version_too_old: "the SDK bridge's Claude Code is too old",
 	safety_refusal: "the model refused the request",
 	pool_unavailable: "no eligible account available",
+	usage_ceiling: "held at its usage ceiling",
 	conversation_affinity: "continuing with this conversation's backend",
 };
 function AliasDecisionLine({ snapshot }: { snapshot: string | null }) {

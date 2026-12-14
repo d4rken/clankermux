@@ -138,6 +138,14 @@ const KNOWN_TERMINAL_META: Record<string, ErrorMeta> = {
 			"Check the individual attempt rows for this request to see what each account returned.",
 		severity: "error",
 	},
+	usage_ceiling: {
+		title: "Held at usage ceiling",
+		description:
+			"Every account that could serve the request was held at the usage ceiling set on it, or its usage was too stale to tell. Nothing was sent upstream for the held accounts.",
+		suggestion:
+			"Wait for the capped window to reset (the response names the earliest recovery), or raise or clear the ceiling from the account's menu.",
+		severity: "warning",
+	},
 	pool_exhausted: {
 		title: "Pool exhausted",
 		description:

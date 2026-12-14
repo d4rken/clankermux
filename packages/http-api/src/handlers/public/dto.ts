@@ -580,6 +580,7 @@ export type PublicStopCauseDto =
 	| "pinned_target_unavailable"
 	| "provider_overloaded"
 	| "usage_throttled"
+	| "usage_ceiling"
 	| "context_window_exceeded"
 	| "upstream_error"
 	| "other";
@@ -614,6 +615,8 @@ export function toPublicStopCause(cause: string): PublicStopCauseDto {
 			return "provider_overloaded";
 		case "usage_throttled":
 			return "usage_throttled";
+		case "usage_ceiling":
+			return "usage_ceiling";
 		case "context_window_exceeded":
 			return "context_window_exceeded";
 		case "upstream_error":
