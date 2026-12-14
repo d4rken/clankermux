@@ -377,6 +377,9 @@ export async function sendAuthorizedRequest(
 				throw new RoutingPolicyError(
 					"Destination identity changed before dispatch",
 				);
+			// Accepted overshoot: the audit write awaited below can wait out a
+			// busy database, and a ceiling reached in that window lets this one
+			// send through.
 			const ceiling = resolveUsageCeiling(
 				latest,
 				usageCeilingRequestFamily(target.upstreamModel),
