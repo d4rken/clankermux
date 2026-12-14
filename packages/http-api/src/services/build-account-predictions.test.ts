@@ -394,3 +394,51 @@ describe("buildAccountUsagePredictions — the live point's time", () => {
 		expect(result.has(accountId)).toBe(false);
 	});
 });
+
+describe("buildAccountUsagePredictions — 5h usage ceiling", () => {
+	const accountId = "acc-ceiling";
+	// 10 %/h: 20, 30, 40 over the last two hours.
+	const samples = [2, 1, 0].map((h) =>
+		sample({
+			accountId,
+			sampledAt: NOW - h * HOUR_MS,
+			fiveHourPct: 40 - 10 * h,
+			fiveHourReset: RESET,
+		}),
+	);
+
+	test("projects the regression to the ceiling and states it", () => {
+		const pred = buildAccountUsagePredictions(
+			[
+				{
+					accountId,
+					fiveHour: { utilization: 40, resetsAtMs: RESET },
+					observedAtMs: null,
+					fiveHourCeilingPct: 50,
+				},
+			],
+			samples,
+			NOW,
+		).get(accountId)?.fiveHour;
+		expect(pred?.targetPct).toBe(50);
+		expect(pred?.etaExhaustMs).toBe(NOW + HOUR_MS);
+		expect(pred?.willExhaustBeforeReset).toBe(true);
+	});
+
+	test("projects to 100 without one", () => {
+		const pred = buildAccountUsagePredictions(
+			[
+				{
+					accountId,
+					fiveHour: { utilization: 40, resetsAtMs: RESET },
+					observedAtMs: null,
+					fiveHourCeilingPct: null,
+				},
+			],
+			samples,
+			NOW,
+		).get(accountId)?.fiveHour;
+		expect(pred?.targetPct).toBeUndefined();
+		expect(pred?.etaExhaustMs).toBe(NOW + 6 * HOUR_MS);
+	});
+});

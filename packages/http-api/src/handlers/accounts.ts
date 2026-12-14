@@ -926,7 +926,11 @@ export async function listAccountResponses(
 		// service appends this poll reading at its own observation time.
 		const predictionByAccount = await buildPredictionsForAccounts(
 			dbOps,
-			accounts.map((a) => ({ id: a.id, provider: a.provider ?? null })),
+			accounts.map((a) => ({
+				id: a.id,
+				provider: a.provider ?? null,
+				usage_ceiling_5h_pct: a.usage_ceiling_5h_pct,
+			})),
 			routingFreshUsageByAccount,
 			now,
 		);
@@ -1311,6 +1315,7 @@ export async function listAccountResponses(
 						// unknown provider takes no provider-specific branch.
 						account.provider ?? "",
 						subscriptionBudgetEndMs,
+						account.usage_ceiling_weekly_pct,
 					);
 					usageThrottledUntil = usageThrottleStatus.throttleUntil;
 					usageThrottledWindows = usageThrottleStatus.throttledWindows;

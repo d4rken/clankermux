@@ -39,6 +39,46 @@ it("keeps Zai weekly pacing active after the short quota resets", () => {
 	).toBeNull();
 });
 
+describe("weekly pacing with a weekly usage ceiling", () => {
+	const DAY = 24 * 60 * 60 * 1000;
+	const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+	// Two days into the week: even burn to 100 is at 28.6%, to 70 at 20%. The
+	// 5h window is far behind its own pace either way.
+	const data = {
+		five_hour: {
+			utilization: 1,
+			resets_at: new Date(now + 4 * 60 * 60 * 1000).toISOString(),
+		},
+		seven_day: {
+			utilization: 25,
+			resets_at: new Date(now + 5 * DAY).toISOString(),
+		},
+	};
+	const settings = { fiveHourEnabled: true, weeklyEnabled: true };
+
+	it("is on pace to 100 without a ceiling", () => {
+		expect(
+			getUsageThrottleStatus(data, settings, now, "anthropic").throttleUntil,
+		).toBeNull();
+	});
+
+	it("paces the weekly window to the ceiling", () => {
+		const status = getUsageThrottleStatus(
+			data,
+			settings,
+			now,
+			"anthropic",
+			null,
+			70,
+		);
+		expect(status.throttledWindows).toEqual(["seven_day"]);
+		expect(status.throttleUntil).toBeCloseTo(
+			now - 2 * DAY + (25 / 70) * 7 * DAY,
+			-1,
+		);
+	});
+});
+
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return canonicalAccount({
 		name: "Codex Account",

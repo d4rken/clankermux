@@ -191,6 +191,77 @@ describe("router: GET /api/runway", () => {
 		}
 	});
 
+	it("models no credit redemption on an account with a usage ceiling", async () => {
+		const now = Date.now();
+		const HOUR = 60 * 60 * 1000;
+		const sevenReset = now + 2 * 24 * HOUR;
+
+		// The same spent Codex account and credit as above, with a weekly
+		// ceiling: the applier never auto-applies on it, so neither may the scan.
+		const codexContext = makeContext();
+		(
+			codexContext.dbOps as unknown as {
+				getAllAccounts: () => Promise<unknown[]>;
+			}
+		).getAllAccounts = async () => [
+			{
+				id: ACCOUNT_ID,
+				name: "Router account",
+				provider: "codex",
+				codex_auto_apply_reset_credits_enabled: true,
+				codex_auto_apply_reset_on_weekly_limit_enabled: true,
+				usage_ceiling_5h_pct: null,
+				usage_ceiling_weekly_pct: 90,
+			},
+		];
+		usageCache.set(ACCOUNT_ID, {
+			five_hour: null,
+			seven_day: {
+				utilization: 95,
+				resets_at: new Date(sevenReset).toISOString(),
+			},
+		} as never);
+		codexRateLimitResetCreditsCache.set(
+			ACCOUNT_ID,
+			{
+				availableCount: 1,
+				credits: [
+					{
+						id: "credit-1",
+						resetType: "usage",
+						status: "available",
+						grantedAt: Math.floor(now / 1000) - 3600,
+						expiresAt: null,
+						title: null,
+						description: null,
+					},
+				],
+			} as never,
+			now,
+		);
+
+		try {
+			const router = new APIRouter(codexContext);
+			const url = new URL("http://localhost/api/runway");
+			const response = await router.handleRequest(
+				url,
+				new Request(url, { method: "GET" }),
+			);
+			const body = (await response?.json()) as RunwayResponse;
+
+			// 95% is past the 90% ceiling: out now, and no credit revives it.
+			const key = body.keys[0];
+			expect(key.outcome.kind).toBe("out-now");
+			expect(
+				"assumedResetCredits" in key.outcome
+					? key.outcome.assumedResetCredits
+					: undefined,
+			).toBeUndefined();
+		} finally {
+			codexRateLimitResetCreditsCache.delete(ACCOUNT_ID);
+		}
+	});
+
 	it("pads a capped detail list up to the authoritative availableCount", async () => {
 		const now = Date.now();
 		const HOUR = 60 * 60 * 1000;

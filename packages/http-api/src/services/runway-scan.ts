@@ -9,6 +9,7 @@ import {
 	extractSevenDay,
 	FIVE_HOUR_ELIGIBLE_PROVIDERS,
 	fiveHourKnownAbsent,
+	hasUsageCeiling,
 	isUnstartedWindow,
 	type KeyRunway,
 	normalizeAnthropicUsage,
@@ -29,14 +30,15 @@ import {
 	usageCache,
 } from "@clankermux/providers";
 import { getUsageRevisionAnchor } from "@clankermux/proxy";
-import type {
-	Account,
-	AccountUsagePrediction,
-	FullUsageData,
-	RunwayAccountSummary,
-	RunwayWindowKind,
-	RunwayWindowSummary,
-	UsagePrediction,
+import {
+	type Account,
+	type AccountUsagePrediction,
+	type FullUsageData,
+	type RunwayAccountSummary,
+	type RunwayWindowKind,
+	type RunwayWindowSummary,
+	type UsagePrediction,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import {
 	buildPredictionsForAccounts,
@@ -169,9 +171,11 @@ const CREDIT_BANK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 /**
  * The reset-credit bank the scan may model for one account, or null.
  *
- * Null unless ALL of: a Codex account, at least one auto-apply opt-in enabled
- * (the scan must never assume a redemption the applier would not perform), and
- * a fresh credit-cache reading with at least one available credit.
+ * Null unless ALL of: a Codex account with no usage ceiling, at least one
+ * auto-apply opt-in enabled (the scan must never assume a redemption the
+ * applier would not perform, and it never auto-applies on a ceilinged
+ * account), and a fresh credit-cache reading with at least one available
+ * credit.
  *
  * `availableCount` is the authoritative bank SIZE — in both directions. The
  * detail list only refines expiries: capped short of the count, the missing
@@ -187,6 +191,7 @@ function buildCreditBank(
 	now: number,
 ): RunwayResetCreditBank | null {
 	if (account.provider !== "codex") return null;
+	if (hasUsageCeiling(usageCeilingsOf(account))) return null;
 	const onExpiryEnabled =
 		account.codex_auto_apply_reset_credits_enabled === true;
 	const onWeeklyLimitEnabled =
@@ -560,7 +565,11 @@ export async function computeRunwayScan(
 	// column reports its utilization with `prediction: null`.
 	const predictionByAccount = await buildPredictionsForAccounts(
 		dbOps,
-		accounts.map((a) => ({ id: a.id, provider: a.provider ?? null })),
+		accounts.map((a) => ({
+			id: a.id,
+			provider: a.provider ?? null,
+			usage_ceiling_5h_pct: a.usage_ceiling_5h_pct,
+		})),
 		new Map(
 			accounts.map(
 				(a) => [a.id, predictionLiveReading(entryByAccount.get(a.id))] as const,
@@ -816,6 +825,7 @@ export async function computeRunwayScan(
 					? { fiveHour: fiveHourAnchor, sevenDay: sevenDayAnchor }
 					: null,
 			codexResetCredits: buildCreditBank(account, now),
+			usageCeilings: usageCeilingsOf(account),
 		};
 	});
 

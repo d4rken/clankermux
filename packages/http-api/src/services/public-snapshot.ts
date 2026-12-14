@@ -29,14 +29,15 @@ import {
 	getProviderOverloadSnapshot,
 	getUsageRevisionAnchor,
 } from "@clankermux/proxy";
-import type {
-	Account,
-	AnthropicUsageData,
-	FullUsageData,
-	LoadBalancingStrategy,
-	RateLimitCause,
-	RunwayWindowForecast,
-	UsagePrediction,
+import {
+	type Account,
+	type AnthropicUsageData,
+	type FullUsageData,
+	type LoadBalancingStrategy,
+	type RateLimitCause,
+	type RunwayWindowForecast,
+	type UsagePrediction,
+	usageCeilingsOf,
 } from "@clankermux/types";
 import { resolveRateLimitPresentation } from "../handlers/accounts";
 // The public availability vocabulary is decided in ONE place, and the pool
@@ -966,7 +967,11 @@ export function createPublicSnapshotReader(
 		// prediction, exactly as `/api/accounts` and `/api/runway` do.
 		const predictions = await buildPredictionsForAccounts(
 			dbOps,
-			rows.map((row) => ({ id: row.id, provider: row.provider ?? null })),
+			rows.map((row) => ({
+				id: row.id,
+				provider: row.provider ?? null,
+				usage_ceiling_5h_pct: row.usage_ceiling_5h_pct,
+			})),
 			new Map(
 				rows.map(
 					(row) =>
@@ -1109,6 +1114,7 @@ export function createPublicSnapshotReader(
 						usageData: fresh,
 						usageObservedAtMs: entry?.observedAtMs ?? null,
 						prediction: predictions.get(row.id) ?? null,
+						usageCeilings: usageCeilingsOf(row),
 						burnAnchors: {
 							fiveHour: getUsageRevisionAnchor(
 								row.id,

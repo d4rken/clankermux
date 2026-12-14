@@ -161,6 +161,7 @@ function activeGateExclusions(
 			now,
 			account.provider,
 			nonRenewingSubscriptionEnd(account, now),
+			account.usage_ceiling_weekly_pct ?? null,
 		);
 		if (tu && tu > now) {
 			gates.push({

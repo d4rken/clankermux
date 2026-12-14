@@ -230,7 +230,8 @@ function isWindowThrottlingEnabled(
  *
  * `budgetEndMs` is when the account's quota is lost before its windows reset
  * (`nonRenewingSubscriptionEnd`); weekly-paced windows pace to it instead of
- * their reset.
+ * their reset. `weeklyCeilingPct` is the account's weekly usage ceiling, which
+ * weekly-paced windows pace to instead of 100%.
  */
 export function getUsageThrottleStatus(
 	data: AnyUsageData | null,
@@ -238,6 +239,7 @@ export function getUsageThrottleStatus(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
+	weeklyCeilingPct: number | null = null,
 ): UsageThrottleStatus {
 	const windows = collectWindows(data, now, provider);
 	let throttleUntil: number | null = null;
@@ -252,6 +254,7 @@ export function getUsageThrottleStatus(
 			now,
 			window.durationMs,
 			budgetEndMs,
+			isWeeklyPacedWindow(window.window) ? weeklyCeilingPct : null,
 		);
 		if (resumeAt === null) continue;
 		throttledWindows.push(window.window);
@@ -269,9 +272,16 @@ export function getUsageThrottleUntil(
 	now = Date.now(),
 	provider: string,
 	budgetEndMs: number | null = null,
+	weeklyCeilingPct: number | null = null,
 ): number | null {
-	return getUsageThrottleStatus(data, settings, now, provider, budgetEndMs)
-		.throttleUntil;
+	return getUsageThrottleStatus(
+		data,
+		settings,
+		now,
+		provider,
+		budgetEndMs,
+		weeklyCeilingPct,
+	).throttleUntil;
 }
 
 export function createUsageThrottledResponse(accounts: Account[]): Response {

@@ -140,11 +140,15 @@ export function resolveFamilyWeeklyPacing(
 	let resumeAt: number | null = null;
 	for (const entry of getScopedFamilyLimits(data, family, now)) {
 		if (entry.percent >= FAMILY_WEEKLY_EXHAUSTED_THRESHOLD_PERCENT) continue;
+		// The weekly ceiling caps scoped weekly windows too.
 		const entryResumeAt = computeThrottleResumeAt(
 			entry.resetsAtMs,
 			"seven_day_scoped",
 			entry.percent,
 			now,
+			undefined,
+			null,
+			account.usage_ceiling_weekly_pct,
 		);
 		if (entryResumeAt === null) continue;
 		if (resumeAt === null || entryResumeAt > resumeAt) resumeAt = entryResumeAt;
