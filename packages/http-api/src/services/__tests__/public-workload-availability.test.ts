@@ -18,7 +18,9 @@ const account = {
 	name: "Example",
 	provider: "anthropic",
 	paused: false,
+	cause: "ok",
 	availableAtMs: null,
+	usageCeilingHold: null,
 	windows: [{ kind: "weekly_scoped", scopeId: "fable", label: "Fable" }],
 } as PublicAccountSnapshot;
 const routing = { id: "a", name: "Example", provider: "anthropic" } as Account;
@@ -205,7 +207,7 @@ describe("usage ceilings", () => {
 		});
 	});
 
-	describe("an account-wide hold the snapshot does not date", () => {
+	describe("an account-wide hold out of the candidates", () => {
 		const resetMs = Date.now() + 2 * 3_600_000;
 		const fiveHourCapped = {
 			...capped,
@@ -234,16 +236,31 @@ describe("usage ceilings", () => {
 			).find((r) => r.id === "class:anthropic");
 		};
 
+		const held = {
+			...snapshot,
+			usageCeilingHold: { recoveryAtMs: resetMs },
+		} as PublicAccountSnapshot;
+
 		it("is scheduled by the hold's recovery", () => {
-			expect(run(snapshot)).toMatchObject({
+			expect(run(held)).toMatchObject({
 				availableAccounts: 0,
 				constrainedAccounts: 1,
 				nextRecoveryAtMs: resetMs,
 			});
 		});
 
+		it("is not scheduled by a soft status's reset", () => {
+			expect(
+				run({
+					...held,
+					cause: "allowed",
+					availableAtMs: Date.now() + 86_400_000,
+				}),
+			).toMatchObject({ nextRecoveryAtMs: resetMs });
+		});
+
 		it("stays unscheduled for a paused account", () => {
-			expect(run({ ...snapshot, paused: true })).toMatchObject({
+			expect(run({ ...held, paused: true })).toMatchObject({
 				constrainedAccounts: 1,
 				nextRecoveryAtMs: null,
 			});

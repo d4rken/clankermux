@@ -138,6 +138,7 @@
         "usage_permission_denied",
         "queueing",
         "payment_required",
+        "usage_ceiling",
         "other"
       ],
       "description": "The finer reason behind an availability state, or null when the state already says everything there is to say.\n\nEmitted ONLY where it adds information: a `usage_exhausted` state needs no reason repeating it back, but a `paused` state has seven quite different meanings and a `rate_limited` state does not distinguish the provider throttling us from our own queue holding a request back."
@@ -303,6 +304,11 @@
             "null"
           ],
           "format": "date-time"
+        },
+        "targetPct": {
+          "type": "number",
+          "description": "The utilization this window counts as spent at, on every outcome: the usage ceiling the account's owner set, or 100 without one.",
+          "minimum": 0
         }
       },
       "required": [
@@ -310,7 +316,8 @@
         "quality",
         "reason",
         "exhaustsAt",
-        "reassessAt"
+        "reassessAt",
+        "targetPct"
       ],
       "additionalProperties": true
     }

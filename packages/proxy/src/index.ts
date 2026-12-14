@@ -257,6 +257,7 @@ export {
 	type UsageCeilingCadenceSource,
 	UsageCeilingError,
 	type UsageCeilingExcludedAccount,
+	usageCeilingEvidence,
 	usageCeilingFreshForMs,
 	usageCeilingRequestFamily,
 	usageCeilingRoutingCapacity,

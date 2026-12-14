@@ -3018,4 +3018,112 @@ describe("usage ceilings", () => {
 		expect(pacing.classes[0].unavailable).toBe(1);
 		expect(pacing.nextLiftMs).toBe(Date.parse(fiveHourReset));
 	});
+
+	describe("server holds without a usage payload", () => {
+		const unknownHold = (
+			axis: "five_hour" | "weekly" | "weekly_scoped",
+		): NonNullable<AccountResponse["usageCeilingHolds"]>[number] => ({
+			axis,
+			family: axis === "weekly_scoped" ? "fable" : null,
+			reason: "usage_unknown",
+			ceilingPct: 60,
+			utilizationPct: null,
+			resetAt: null,
+		});
+		const blind = (partial: Partial<AccountResponse>) =>
+			ceilinged(
+				"blind",
+				0,
+				0,
+				{ fiveHourPct: 60, weeklyPct: 60 },
+				{ usageData: null, usageAsOfIso: null, ...partial },
+			);
+
+		it("holds an account with no payload at all on an unknown reading", () => {
+			const result = computePoolUsage(
+				[blind({ usageCeilingHolds: [unknownHold("five_hour")] })],
+				"seven_day",
+				NOW,
+			);
+			expect(result.exhausted).toEqual([
+				{
+					accountId: "blind",
+					name: "blind",
+					reason: "ceiling_usage_unknown",
+					resetMs: null,
+				},
+			]);
+		});
+
+		it("dates an account-wide hold the server reports at the ceiling", () => {
+			const resetAt = NOW + 86_400_000;
+			const result = computePoolUsage(
+				[
+					blind({
+						usageCeilingHolds: [
+							{
+								axis: "weekly_oauth_apps",
+								family: null,
+								reason: "at_ceiling",
+								ceilingPct: 60,
+								utilizationPct: 64,
+								resetAt,
+							},
+						],
+					}),
+				],
+				"seven_day",
+				NOW,
+			);
+			expect(result.exhausted[0]).toMatchObject({
+				reason: "seven_day_ceiling",
+				resetMs: resetAt,
+			});
+		});
+
+		it("leaves a family-only hold to the family surfaces", () => {
+			const result = computePoolUsage(
+				[blind({ usageCeilingHolds: [unknownHold("weekly_scoped")] })],
+				"seven_day",
+				NOW,
+			);
+			expect(result.exhausted).toEqual([]);
+			expect(result.classes[0].accounts[0]).toMatchObject({
+				state: "unknown",
+				reason: "no_usage_data",
+			});
+		});
+
+		it("reads an unheld account with no payload as no data", () => {
+			const result = computePoolUsage([blind({})], "five_hour", NOW);
+			expect(result.exhausted).toEqual([]);
+			expect(result.classes[0].accounts[0]).toMatchObject({
+				state: "unknown",
+				reason: "no_usage_data",
+			});
+		});
+
+		it("holds an account whose retained payload is stale", () => {
+			const result = computePoolUsage(
+				[
+					ceilinged(
+						"stale",
+						20,
+						20,
+						{ fiveHourPct: 60, weeklyPct: 60 },
+						{
+							usageAsOfIso: new Date(NOW - 25 * 60_000).toISOString(),
+							usageCeilingHolds: [unknownHold("weekly")],
+						},
+					),
+				],
+				"five_hour",
+				NOW,
+			);
+			expect(result.exhausted[0]).toMatchObject({
+				reason: "ceiling_usage_unknown",
+				resetMs: null,
+			});
+		});
+	});
 });

@@ -29,7 +29,10 @@ import {
 	USAGE_CACHE_TTL_MS,
 	usageCache,
 } from "@clankermux/providers";
-import { getUsageRevisionAnchor } from "@clankermux/proxy";
+import {
+	getUsageRevisionAnchor,
+	usageCeilingEvidence,
+} from "@clankermux/proxy";
 import {
 	type Account,
 	type AccountUsagePrediction,
@@ -521,8 +524,9 @@ export interface RunwayScan {
  *
  * PURE: DB and in-memory cache reads only, on any path. No provider I/O, and no
  * WRITE either — the usage cache is read through the non-evicting
- * `peekWithAge`, the persisted Codex column and the bounded (LIMIT 20)
- * stored-payload scan are ordinary reads resolved with `seedCache: false`, and
+ * `peekWithAge` and `peekUsageView`, the persisted Codex column and the
+ * bounded (LIMIT 20) stored-payload scan are ordinary reads resolved with
+ * `seedCache: false`, and
  * the predictions regress rows already in the database.
  */
 export async function computeRunwayScan(
@@ -791,6 +795,10 @@ export async function computeRunwayScan(
 
 	const sources: RunwayAccountSource[] = accounts.map((account) => {
 		const scan = scanObservationsByAccount.get(account.id) ?? null;
+		// A ceiling is judged on the evidence routing reads, not on the reading
+		// projected here: a fresher header or the OAuth-apps window can hold the
+		// account while its windows still read under the ceiling.
+		const ceilings = usageCeilingsOf(account);
 		// Anchors are keyed to the SCAN WINNER's window resets — the reading the
 		// runway actually projects from. An anchor from another window instance
 		// returns null here rather than shipping something the estimator would
@@ -825,7 +833,10 @@ export async function computeRunwayScan(
 					? { fiveHour: fiveHourAnchor, sevenDay: sevenDayAnchor }
 					: null,
 			codexResetCredits: buildCreditBank(account, now),
-			usageCeilings: usageCeilingsOf(account),
+			usageCeilings: ceilings,
+			usageCeilingEvidence: hasUsageCeiling(ceilings)
+				? { atMs: now, axes: usageCeilingEvidence(account, now) }
+				: null,
 		};
 	});
 

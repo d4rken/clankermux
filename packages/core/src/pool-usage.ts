@@ -622,7 +622,19 @@ function classifyQuotaExhaustion(
 	account: AccountResponse,
 	window: PoolWindow,
 ): { reason: ExcludedReason; resetMs: number | null } | null {
-	if (!account.usageData) return null;
+	const heldFiveHour = heldAtCeiling(account, "five_hour");
+	const heldSevenDay = heldAtCeiling(account, "seven_day");
+	// Without a payload only the server's holds speak, in the same window order.
+	if (!account.usageData) {
+		const held =
+			window === "five_hour"
+				? [heldFiveHour, heldSevenDay]
+				: [heldSevenDay, heldFiveHour];
+		return (
+			held.find((candidate) => candidate !== null) ??
+			heldWithoutReading(account)
+		);
+	}
 
 	const spent = (
 		reading: ExtractedValue | null,
@@ -641,8 +653,6 @@ function classifyQuotaExhaustion(
 		"seven_day_exhausted",
 	);
 	const spentDaily = spent(extractDaily(account.usageData), "daily_exhausted");
-	const heldFiveHour = heldAtCeiling(account, "five_hour");
-	const heldSevenDay = heldAtCeiling(account, "seven_day");
 
 	// The window being computed first, then the rest in a fixed order. A real
 	// spend outranks a ceiling on the same window: it is the provider's state.

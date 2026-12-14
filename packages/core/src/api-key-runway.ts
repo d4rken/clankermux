@@ -14,12 +14,20 @@ import {
 	computeCapacityRunwayBand,
 	type LifetimeConfidence,
 	type RunwayAccountInput,
+	type RunwayCeilingHold,
 	type RunwayResetCreditBank,
 	type RunwayWindowInput,
 } from "./capacity-runway";
 import type { ModelFamily } from "./model-mappings";
 import type { ScopedFamilyLimit } from "./scoped-limits";
 import { computeWindowStartMs } from "./throttle-utils";
+import {
+	evaluateUsageCeilings,
+	hasUsageCeiling,
+	isAccountWideUsageCeilingAxis,
+	type UsageAxisEvidence,
+	type UsageCeilingBlocker,
+} from "./usage-ceilings";
 import { normalizeAnthropicUsage } from "./usage-normalizer";
 import {
 	DAILY_ELIGIBLE_PROVIDERS,
@@ -119,6 +127,18 @@ export interface RunwayAccountSource {
 	 * ceiling rather than to 100%: past it the account serves nothing.
 	 */
 	usageCeilings?: UsageCeilings | null;
+	/**
+	 * The ceiling evidence routing judges the account on, which can see what
+	 * the windows above cannot (a fresher header reading, the OAuth-apps
+	 * window). Absent: only the windows' own readings count.
+	 */
+	usageCeilingEvidence?: RunwayUsageCeilingEvidence | null;
+}
+
+/** Usage-ceiling evidence, read by the caller at `atMs` and judged there. */
+export interface RunwayUsageCeilingEvidence {
+	atMs: number;
+	axes: readonly UsageAxisEvidence[];
 }
 
 /**
@@ -380,6 +400,82 @@ function targetFor(
 	return ceilingPct != null ? { targetPct: ceilingPct } : {};
 }
 
+type CeilingConstraints = Pick<
+	RunwayAccountInput,
+	"ceilingHolds" | "ceilingUsageUnknown"
+>;
+
+/**
+ * What the account's usage ceiling holds it on, judged on its
+ * {@link RunwayAccountSource.usageCeilingEvidence}: with `family` null the
+ * account-wide windows, with a family only that family's scoped ones. A
+ * dated hold is a dead span until its reset; an undated one makes the
+ * account unprojectable rather than spent for the whole horizon.
+ */
+function ceilingConstraints(
+	account: RunwayAccountSource,
+	family: ModelFamily | null,
+): CeilingConstraints {
+	const ceilings = account.usageCeilings;
+	const evidence = account.usageCeilingEvidence;
+	if (!ceilings || !evidence || !hasUsageCeiling(ceilings)) return {};
+	const { blockers } = evaluateUsageCeilings(
+		evidence.axes,
+		ceilings,
+		evidence.atMs,
+	);
+	const holds: RunwayCeilingHold[] = [];
+	let unknown = false;
+	for (const blocker of blockers) {
+		const applies =
+			family === null
+				? isAccountWideUsageCeilingAxis(blocker.axis)
+				: blocker.family === family;
+		if (!applies) continue;
+		if (blocker.reason === "usage_unknown" || blocker.resetAtMs === null) {
+			unknown = true;
+		} else {
+			holds.push({
+				windowKind: ceilingHoldWindowKind(blocker),
+				untilMs: blocker.resetAtMs,
+			});
+		}
+	}
+	return {
+		...(holds.length > 0 ? { ceilingHolds: holds } : {}),
+		...(unknown ? { ceilingUsageUnknown: true } : {}),
+	};
+}
+
+/** The runway window a blocker's dead span is attributed to. */
+function ceilingHoldWindowKind(blocker: UsageCeilingBlocker): string {
+	switch (blocker.axis) {
+		case "five_hour":
+			return "five_hour";
+		case "weekly":
+			return "seven_day";
+		case "weekly_oauth_apps":
+			return "seven_day_oauth_apps";
+		case "weekly_scoped":
+			return blocker.family
+				? scopedWeeklyWindowKind(blocker.family)
+				: "weekly_scoped";
+	}
+}
+
+function mergeCeilingConstraints(
+	a: CeilingConstraints,
+	b: CeilingConstraints,
+): CeilingConstraints {
+	const holds = [...(a.ceilingHolds ?? []), ...(b.ceilingHolds ?? [])];
+	return {
+		...(holds.length > 0 ? { ceilingHolds: holds } : {}),
+		...(a.ceilingUsageUnknown || b.ceilingUsageUnknown
+			? { ceilingUsageUnknown: true }
+			: {}),
+	};
+}
+
 function windowInput(
 	windowKind: "five_hour" | "seven_day" | "daily",
 	extracted: ExtractedValue | null,
@@ -432,7 +528,12 @@ export function toRunwayAccountInput(
 	const hasSevenDay = SEVEN_DAY_ELIGIBLE_PROVIDERS.has(account.provider);
 	const hasDaily = DAILY_ELIGIBLE_PROVIDERS.has(account.provider);
 	if (!hasFiveHour && !hasSevenDay && !hasDaily) {
-		return { accountId: account.id, unmetered: true, windows: [] };
+		return {
+			accountId: account.id,
+			unmetered: true,
+			windows: [],
+			...ceilingConstraints(account, null),
+		};
 	}
 
 	// A live payload always wins; the pre-extracted readings are a FALLBACK for
@@ -499,6 +600,7 @@ export function toRunwayAccountInput(
 		unmetered: false,
 		windows,
 		codexResetCredits: account.codexResetCredits ?? null,
+		...ceilingConstraints(account, null),
 	};
 }
 
@@ -535,7 +637,11 @@ export function toScopedFamilyRunwayInput(
 		accountWideResetMs,
 	);
 	if (scoped === null) return null;
-	return { ...base, windows: [...base.windows, scoped] };
+	return {
+		...base,
+		windows: [...base.windows, scoped],
+		...mergeCeilingConstraints(base, ceilingConstraints(account, family)),
+	};
 }
 
 function runwayFor(

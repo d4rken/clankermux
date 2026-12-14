@@ -36,6 +36,7 @@ const window = (
 	utilizationPct: 60,
 	observedAtMs: NOW,
 	resetsAtMs: NOW + 5 * 86400000,
+	targetPct: 100,
 	prediction: null,
 	forecast: {
 		state: "projected",
@@ -54,6 +55,7 @@ const account = (
 	pauseReason: null,
 	cause: "ok",
 	availableAtMs: null,
+	usageCeilingHold: null,
 	credentialState: "valid",
 	credentialExpiresAtMs: null,
 	measurementState: "fresh",
@@ -88,6 +90,7 @@ describe("replacement public contract", () => {
 			reason: null,
 			exhaustsAt: new Date(NOW + 86400000).toISOString(),
 			reassessAt: null,
+			targetPct: 100,
 		});
 		expect(dto.accounts[0]?.windows[0]).not.toHaveProperty("prediction");
 		assertPublicSchema("accounts", dto);
@@ -189,6 +192,7 @@ describe("replacement public contract", () => {
 				reason: "other",
 				exhaustsAt: null,
 				reassessAt: null,
+				targetPct: 100,
 			},
 		});
 		assertPublicSchema("accounts", dto);
@@ -207,6 +211,170 @@ describe("replacement public contract", () => {
 			quality: "unavailable",
 			reason: "stale",
 			exhaustsAt: null,
+		});
+	});
+	describe("a window under a usage ceiling", () => {
+		it("reads a reading at the ceiling as spent, not as exhausting now", () => {
+			const dto = toPublicWindowForecastDto(
+				window({
+					utilizationPct: 60,
+					targetPct: 60,
+					forecast: {
+						state: "projected",
+						exhaustsAtMs: NOW,
+						lowConfidence: false,
+					},
+				}),
+				NOW,
+			);
+			expect(dto).toMatchObject({ outcome: "exhausted", targetPct: 60 });
+		});
+
+		it("reads a reading past the ceiling as spent, not at risk", () => {
+			const dto = toPublicWindowForecastDto(
+				window({ utilizationPct: 65, targetPct: 60 }),
+				NOW,
+			);
+			expect(dto).toMatchObject({ outcome: "exhausted", targetPct: 60 });
+		});
+
+		it("projects a reading under the ceiling as before", () => {
+			expect(
+				toPublicWindowForecastDto(
+					window({ utilizationPct: 50, targetPct: 60 }),
+					NOW,
+				),
+			).toMatchObject({ outcome: "exhausts_before_reset", targetPct: 60 });
+		});
+
+		it.each([
+			["projected", account({ windows: [window({ targetPct: 60 })] })],
+			[
+				"missing evidence",
+				account({ windows: [window({ targetPct: 60, forecast: null })] }),
+			],
+			[
+				"learning",
+				account({
+					windows: [
+						window({
+							targetPct: 60,
+							forecast: {
+								state: "learning",
+								reason: "short-history",
+								readyAtMs: NOW + 3600000,
+							},
+						}),
+					],
+				}),
+			],
+			[
+				"reset elapsed",
+				account({ windows: [window({ targetPct: 60, resetsAtMs: NOW })] }),
+			],
+			[
+				"stale",
+				account({
+					measurementState: "stale",
+					windows: [window({ targetPct: 60 })],
+				}),
+			],
+			[
+				"paused",
+				account({
+					paused: true,
+					pauseReason: "manual",
+					windows: [window({ targetPct: 60 })],
+				}),
+			],
+		])("states the target on every forecast: %s", (_, a) => {
+			const dto = toPublicAccountsDto(snapshot(a));
+			expect(dto.accounts[0]?.windows[0]?.forecast.targetPct).toBe(60);
+			assertPublicSchema("accounts", dto);
+		});
+	});
+	describe("availability under an account-wide usage ceiling", () => {
+		const availability = (over: Partial<PublicAccountSnapshot>) => {
+			const dto = toPublicAccountsDto(snapshot(account(over)));
+			assertPublicSchema("accounts", dto);
+			return dto.accounts[0]?.availability;
+		};
+		const at = (ms: number) => new Date(ms).toISOString();
+
+		it("blocks an otherwise available account until the hold lifts", () => {
+			expect(
+				availability({
+					cause: "allowed",
+					// A soft status's stored reset binds nothing.
+					availableAtMs: NOW + 86400000,
+					usageCeilingHold: { recoveryAtMs: NOW + 3600000 },
+				}),
+			).toEqual({
+				state: "blocked",
+				reason: "usage_ceiling",
+				availableAt: at(NOW + 3600000),
+			});
+		});
+
+		it("dates no lift for a hold on unknown usage", () => {
+			expect(
+				availability({ usageCeilingHold: { recoveryAtMs: null } }),
+			).toEqual({
+				state: "blocked",
+				reason: "usage_ceiling",
+				availableAt: null,
+			});
+		});
+
+		it("keeps a pause ahead of the hold", () => {
+			expect(
+				availability({
+					paused: true,
+					pauseReason: "manual",
+					usageCeilingHold: { recoveryAtMs: NOW + 3600000 },
+				}),
+			).toEqual({ state: "paused", reason: "manual", availableAt: null });
+		});
+
+		it("keeps the provider's state and lifts at the later of the two", () => {
+			expect(
+				availability({
+					cause: "rate_limited",
+					availableAtMs: NOW + 600000,
+					usageCeilingHold: { recoveryAtMs: NOW + 3600000 },
+				}),
+			).toEqual({
+				state: "rate_limited",
+				reason: null,
+				availableAt: at(NOW + 3600000),
+			});
+			expect(
+				availability({
+					cause: "usage_exhausted",
+					availableAtMs: NOW + 7200000,
+					usageCeilingHold: { recoveryAtMs: NOW + 3600000 },
+				}),
+			).toMatchObject({
+				state: "usage_exhausted",
+				availableAt: at(NOW + 7200000),
+			});
+		});
+
+		it("dates no lift when the provider's block or the hold is undated", () => {
+			expect(
+				availability({
+					cause: "usage_exhausted",
+					availableAtMs: NOW + 7200000,
+					usageCeilingHold: { recoveryAtMs: null },
+				}),
+			).toMatchObject({ state: "usage_exhausted", availableAt: null });
+			expect(
+				availability({
+					cause: "usage_exhausted",
+					availableAtMs: null,
+					usageCeilingHold: { recoveryAtMs: NOW + 3600000 },
+				}),
+			).toMatchObject({ state: "usage_exhausted", availableAt: null });
 		});
 	});
 	it("separates ready service from account capacity", () => {

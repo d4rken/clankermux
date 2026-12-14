@@ -30,7 +30,8 @@
             "quality": "supported",
             "reason": null,
             "exhaustsAt": null,
-            "reassessAt": null
+            "reassessAt": null,
+            "targetPct": 100
           }
         },
         {
@@ -45,7 +46,8 @@
             "quality": "supported",
             "reason": null,
             "exhaustsAt": null,
-            "reassessAt": null
+            "reassessAt": null,
+            "targetPct": 100
           }
         }
       ]

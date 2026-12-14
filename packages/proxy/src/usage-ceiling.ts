@@ -123,6 +123,20 @@ export function resolveUsageCeiling(
 	);
 }
 
+/**
+ * The evidence routing judges the account's ceilings on, or empty when the
+ * account has no ceiling.
+ */
+export function usageCeilingEvidence(
+	account: UsageCeilingAccount,
+	now: number = Date.now(),
+): UsageAxisEvidence[] {
+	const ceilings = usageCeilingsOf(account);
+	return hasUsageCeiling(ceilings)
+		? ceilingEvidence(account, ceilings, now)
+		: [];
+}
+
 /** The account's ceiling evidence, unknown on every ceilinged axis without a path. */
 function ceilingEvidence(
 	account: UsageCeilingAccount,

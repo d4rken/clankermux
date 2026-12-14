@@ -215,7 +215,7 @@ export interface WorkloadHeadroomRow {
 	learningAccountIds: string[];
 	/**
 	 * Of the eligible ones, those already at or past the target (100%, or the
-	 * usage ceiling) on any pooled window.
+	 * usage ceiling) on any pooled window, or held at a usage ceiling now.
 	 */
 	spentAccountIds: string[];
 }
@@ -255,12 +255,14 @@ function spentAccountIds(
 		consumedFor.has(input.accountId) &&
 		input.codexResetCredits?.onWeeklyLimitEnabled === true;
 	return inputs
-		.filter((input) =>
-			input.windows.some(
-				(window) =>
-					window.utilizationPct >= windowTargetPct(window.targetPct) &&
-					!(window.windowKind === "seven_day" && revivedNow(input)),
-			),
+		.filter(
+			(input) =>
+				(input.ceilingHolds?.length ?? 0) > 0 ||
+				input.windows.some(
+					(window) =>
+						window.utilizationPct >= windowTargetPct(window.targetPct) &&
+						!(window.windowKind === "seven_day" && revivedNow(input)),
+				),
 		)
 		.map((input) => input.accountId);
 }

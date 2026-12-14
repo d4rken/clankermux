@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { UsagePrediction } from "@clankermux/types";
+import type { UsageCeilings, UsagePrediction } from "@clankermux/types";
 import {
+	type RunwayAccountSource,
 	toRunwayAccountInput,
 	toScopedFamilyRunwayInput,
 } from "../api-key-runway";
@@ -12,7 +13,9 @@ import {
 	weeklyTimeToFull,
 } from "../capacity-runway";
 import { computeExpectedPct, computeThrottleResumeAt } from "../throttle-utils";
+import type { UsageAxisEvidence } from "../usage-ceilings";
 import { computeUsagePrediction } from "../usage-prediction";
+import { computeWeeklyWorkloads } from "../weekly-workloads";
 import { computeWorkloadHeadroom } from "../workload-headroom";
 
 const NOW = Date.UTC(2026, 11, 14, 12, 0, 0);
@@ -408,4 +411,250 @@ describe("computeWorkloadHeadroom with a ceilinged account", () => {
 		);
 		expect(row?.spentAccountIds).toEqual([]);
 	});
+});
+
+describe("computeWeeklyWorkloads with a ceilinged account", () => {
+	function risk(weeklyPct: number, weeklyCeilingPct: number | null) {
+		const [workload] = computeWeeklyWorkloads(
+			[
+				{
+					id: "c1",
+					name: "c1",
+					provider: "anthropic",
+					usageData: null,
+					usageObservedAtMs: NOW,
+					windowObservations: {
+						fiveHour: null,
+						sevenDay: { pct: weeklyPct, resetMs: NOW + 2 * DAY },
+					},
+					usageCeilings: { fiveHourPct: null, weeklyPct: weeklyCeilingPct },
+				},
+			],
+			NOW,
+		);
+		return workload?.risk;
+	}
+
+	it("counts a reading at the ceiling as spent", () => {
+		expect(risk(60, 60)).toMatchObject({ spentAccounts: 1, atRiskAccounts: 0 });
+	});
+
+	it("counts a reading past the ceiling as spent, not at risk", () => {
+		expect(risk(65, 60)).toMatchObject({ spentAccounts: 1, atRiskAccounts: 0 });
+	});
+
+	it("does not count the same reading as spent without a ceiling", () => {
+		expect(risk(65, null)).toMatchObject({ spentAccounts: 0 });
+	});
+});
+
+describe("the runway with the ceiling evidence routing reads", () => {
+	const fiveHourReset = NOW + 2 * HOUR;
+	const weeklyReset = NOW + 3 * DAY;
+	function axis(
+		over: Partial<UsageAxisEvidence> & Pick<UsageAxisEvidence, "axis">,
+	): UsageAxisEvidence {
+		return {
+			state: "observed",
+			utilization: 10,
+			resetAtMs: over.axis === "five_hour" ? fiveHourReset : weeklyReset,
+			observedAtMs: NOW,
+			channel: "header",
+			freshForMs: 10 * MIN,
+			...over,
+		};
+	}
+	function source(
+		axes: UsageAxisEvidence[],
+		usageCeilings: UsageCeilings = { fiveHourPct: 60, weeklyPct: 60 },
+		id = "a",
+	): RunwayAccountSource {
+		return {
+			id,
+			name: id,
+			provider: "anthropic",
+			usageData: {
+				five_hour: {
+					utilization: 40,
+					resets_at: new Date(fiveHourReset).toISOString(),
+				},
+				seven_day: {
+					utilization: 30,
+					resets_at: new Date(weeklyReset).toISOString(),
+				},
+				limits: [
+					{
+						kind: "weekly_scoped",
+						group: "weekly",
+						percent: 20,
+						resets_at: new Date(weeklyReset).toISOString(),
+						scope: { model: { id: "fable", display_name: "Fable" } },
+						is_active: true,
+					},
+				],
+			} as never,
+			usageObservedAtMs: NOW - 5 * MIN,
+			usageCeilings,
+			usageCeilingEvidence: { atMs: NOW, axes },
+		};
+	}
+	const fresh = [axis({ axis: "five_hour" }), axis({ axis: "weekly" })];
+	const run = (...sources: RunwayAccountSource[]) =>
+		computeCapacityRunway(sources.map(toRunwayAccountInput), NOW, 2 * DAY, {
+			probePaceMargin: false,
+		});
+
+	it("adds nothing while every ceilinged window is under its ceiling", () => {
+		const input = toRunwayAccountInput(source(fresh));
+		expect(input.ceilingHolds).toBeUndefined();
+		expect(input.ceilingUsageUnknown).toBeUndefined();
+	});
+
+	it("holds the account dead until a fresher reading's window resets", () => {
+		// The windows read 40% of the 5h; the header behind them reads 62%.
+		const held = source([
+			axis({ axis: "five_hour", utilization: 62 }),
+			axis({ axis: "weekly" }),
+		]);
+		expect(toRunwayAccountInput(held).ceilingHolds).toEqual([
+			{ windowKind: "five_hour", untilMs: fiveHourReset },
+		]);
+		const outcome = run(held);
+		expect(outcome.kind).toBe("out-now");
+		if (outcome.kind !== "out-now") return;
+		expect(outcome.causes).toEqual([
+			expect.objectContaining({ accountId: "a", windowKind: "five_hour" }),
+		]);
+		expect(outcome.unprojectableAccountIds).toEqual([]);
+	});
+
+	it("holds on the OAuth-apps window, which no runway window reads", () => {
+		const input = toRunwayAccountInput(
+			source([...fresh, axis({ axis: "weekly_oauth_apps", utilization: 61 })]),
+		);
+		expect(input.ceilingHolds).toEqual([
+			{ windowKind: "seven_day_oauth_apps", untilMs: weeklyReset },
+		]);
+	});
+
+	it("keeps a held account in the pool: the others carry it", () => {
+		const held = source(
+			[axis({ axis: "five_hour", utilization: 62 }), axis({ axis: "weekly" })],
+			undefined,
+			"held",
+		);
+		const outcome = run(held, source(fresh, undefined, "free"));
+		expect(outcome.kind).not.toBe("out-now");
+		expect(
+			"unprojectableAccountIds" in outcome
+				? outcome.unprojectableAccountIds
+				: null,
+		).toEqual([]);
+	});
+
+	it.each([
+		["unknown usage", [axis({ axis: "five_hour" }), unknownAxis("weekly")]],
+		[
+			"a stale reading",
+			[
+				axis({ axis: "five_hour" }),
+				axis({ axis: "weekly", observedAtMs: NOW - HOUR }),
+			],
+		],
+		[
+			"a reading at the ceiling with no reset",
+			[
+				axis({ axis: "five_hour" }),
+				axis({ axis: "weekly", utilization: 70, resetAtMs: null }),
+			],
+		],
+	])("makes the account unprojectable on %s", (_, axes) => {
+		const input = toRunwayAccountInput(source(axes as UsageAxisEvidence[]));
+		expect(input.ceilingUsageUnknown).toBe(true);
+		expect(run(source(axes as UsageAxisEvidence[])).kind).toBe("unknown");
+		const pooled = run(
+			source(axes as UsageAxisEvidence[], undefined, "blind"),
+			source(fresh, undefined, "seen"),
+		);
+		expect(
+			"unprojectableAccountIds" in pooled
+				? pooled.unprojectableAccountIds
+				: null,
+		).toEqual(["blind"]);
+	});
+
+	it("holds a family's scoped window only for that family", () => {
+		const held = source([
+			...fresh,
+			axis({ axis: "weekly_scoped", family: "fable", utilization: 70 }),
+		]);
+		expect(toRunwayAccountInput(held).ceilingHolds).toBeUndefined();
+		expect(toScopedFamilyRunwayInput(held, "fable", NOW)?.ceilingHolds).toEqual(
+			[{ windowKind: "weekly_scoped:fable", untilMs: weeklyReset }],
+		);
+	});
+
+	it("carries the account-wide holds into a family's view", () => {
+		const held = source([
+			axis({ axis: "five_hour", utilization: 62 }),
+			axis({ axis: "weekly" }),
+			unknownAxis("weekly_scoped", "fable"),
+		]);
+		expect(toScopedFamilyRunwayInput(held, "fable", NOW)).toMatchObject({
+			ceilingHolds: [{ windowKind: "five_hour", untilMs: fiveHourReset }],
+			ceilingUsageUnknown: true,
+		});
+	});
+
+	it("reads nothing without a ceiling", () => {
+		const input = toRunwayAccountInput(
+			source([unknownAxis("weekly")], { fiveHourPct: null, weeklyPct: null }),
+		);
+		expect(input.ceilingUsageUnknown).toBeUndefined();
+	});
+
+	it("leaves a 5h hold out of the weekly budget", () => {
+		const [workload] = computeWeeklyWorkloads(
+			[
+				source([
+					axis({ axis: "five_hour", utilization: 62 }),
+					axis({ axis: "weekly" }),
+				]),
+			],
+			NOW,
+		);
+		expect(workload?.risk.spentAccounts).toBe(0);
+	});
+
+	it("counts a weekly hold as spent in the weekly budget", () => {
+		const [workload] = computeWeeklyWorkloads(
+			[
+				source([
+					axis({ axis: "five_hour" }),
+					axis({ axis: "weekly", utilization: 61 }),
+				]),
+			],
+			NOW,
+		);
+		expect(workload?.risk).toMatchObject({
+			spentAccounts: 1,
+			atRiskAccounts: 0,
+		});
+	});
+
+	function unknownAxis(
+		which: UsageAxisEvidence["axis"],
+		family?: UsageAxisEvidence["family"],
+	): UsageAxisEvidence {
+		return {
+			axis: which,
+			...(family ? { family } : {}),
+			state: "unknown",
+			utilization: null,
+			resetAtMs: null,
+			observedAtMs: null,
+			channel: "poll",
+			freshForMs: 10 * MIN,
+		};
+	}
 });

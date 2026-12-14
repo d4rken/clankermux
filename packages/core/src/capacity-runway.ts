@@ -671,6 +671,23 @@ export interface RunwayAccountInput {
 	 * today's behaviour).
 	 */
 	codexResetCredits?: RunwayResetCreditBank | null;
+	/**
+	 * Windows a usage ceiling holds the account on now, each dead from now
+	 * until `untilMs`, on top of whatever the windows themselves project: the
+	 * account is unavailable until then and contributes again after.
+	 */
+	ceilingHolds?: readonly RunwayCeilingHold[];
+	/**
+	 * A usage ceiling holds the account on evidence nothing dates (unknown
+	 * usage). Unprojectable: neither available now nor known to stay out.
+	 */
+	ceilingUsageUnknown?: boolean;
+}
+
+/** One window a usage ceiling holds the account on. */
+export interface RunwayCeilingHold {
+	windowKind: string;
+	untilMs: number;
 }
 
 /** A half-open [startMs, endMs) span during which something has no quota. */
@@ -1367,6 +1384,10 @@ function buildPool(
 	const assumedCredits: RunwayAssumedCredits[] = [];
 
 	for (const account of accounts) {
+		if (account.ceilingUsageUnknown) {
+			unprojectableAccountIds.push(account.accountId);
+			continue;
+		}
 		if (account.unmetered) {
 			// No account-wide quota window exists, so this account never runs out on
 			// quota grounds. Positively known to be alive, NOT unknown.
@@ -1446,6 +1467,18 @@ function buildPool(
 				);
 			} else {
 				windowIntervals.push(...intervals);
+			}
+		}
+		// A hold is a fact about now, so it reads and it is never paced.
+		for (const hold of account.ceilingHolds ?? []) {
+			readable = true;
+			const endMs = Math.min(hold.untilMs, horizonEndMs);
+			if (endMs > now) {
+				windowIntervals.push({
+					windowKind: hold.windowKind,
+					startMs: now,
+					endMs,
+				});
 			}
 		}
 

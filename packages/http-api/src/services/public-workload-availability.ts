@@ -13,6 +13,7 @@ import {
 	usageCeilingRequestFamily,
 } from "@clankermux/proxy";
 import type { Account } from "@clankermux/types";
+import { resolvePublicAvailability } from "../handlers/public/dto";
 import type { PublicAccountSnapshot } from "./public-snapshot";
 
 export interface WorkloadAvailability {
@@ -86,10 +87,13 @@ export function buildWorkloadAvailability(
 				continue;
 			}
 			let eligible = candidateIds.includes(a.id);
-			let recovery = eligible ? null : a.availableAtMs;
-			// Out of the candidates with nothing in the snapshot dating it.
-			let undated = !eligible && recovery === null;
-			let unscheduled = false;
+			// When the account's own holds lift, as its availability publishes it:
+			// an account-wide ceiling included, a soft status's reset not.
+			let recovery = eligible
+				? null
+				: resolvePublicAvailability(a).availableAtMs;
+			// Out of the candidates with nothing dating it.
+			let unscheduled = !eligible && recovery === null;
 			const model = group.family;
 			const overload = model
 				? inspectProviderOverload(a.provider, model, now)
@@ -141,20 +145,10 @@ export function buildWorkloadAvailability(
 				if (ceiling.recoveryAtMs === null) unscheduled = true;
 				else recovery = Math.max(recovery ?? 0, ceiling.recoveryAtMs);
 			}
-			// The snapshot's date leaves out the ceiling, so an unpaused account a
-			// dated account-wide hold keeps out of the candidates is back then.
-			if (undated && !a.paused) {
-				const accountWide =
-					model === null
-						? ceiling
-						: resolveUsageCeiling(routingAccount, null, now);
-				if (accountWide && !accountWide.eligible && accountWide.recoveryAtMs)
-					undated = false;
-			}
 			if (eligible) result.availableAccounts++;
 			else {
 				result.constrainedAccounts++;
-				if (!unscheduled && !undated && recovery && recovery > now)
+				if (!unscheduled && recovery && recovery > now)
 					result.nextRecoveryAtMs =
 						result.nextRecoveryAtMs === null
 							? recovery

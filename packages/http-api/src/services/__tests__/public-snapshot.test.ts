@@ -1768,6 +1768,7 @@ describe("per-window forecasts", () => {
 				reason: "other",
 				exhaustsAt: null,
 				reassessAt: null,
+				targetPct: 100,
 			});
 
 		db.run("UPDATE accounts SET paused = 0, pause_reason = NULL WHERE id = ?", [
@@ -1849,6 +1850,7 @@ describe("per-window forecasts", () => {
 			utilizationPct: 60,
 			observedAtMs: NOW,
 			resetsAtMs: NOW + 5 * 86_400_000,
+			targetPct: 100,
 			prediction: null,
 			forecast: null,
 			...over,
@@ -2040,4 +2042,103 @@ it("omits disabled accounts from public inventory, counts, and provider discover
 	expect(snapshot.pool.configured).toBe(1);
 	expect(snapshot.pool.paused).toBe(0);
 	expect(snapshot.providers.map((p) => p.provider)).toEqual(["codex"]);
+});
+
+describe("usage ceilings", () => {
+	const at = Date.now();
+	const weeklyResetMs = at + 3 * 86_400_000;
+	function ceilinged(fiveHourPct: number | null, weeklyPct: number | null) {
+		insertAccount();
+		db.run(
+			"UPDATE accounts SET usage_ceiling_5h_pct = ?, usage_ceiling_weekly_pct = ? WHERE id = ?",
+			[fiveHourPct, weeklyPct, "acct-1"],
+		);
+	}
+	function usage(weekly: number, fable = 10): AnthropicUsageData {
+		return {
+			five_hour: {
+				utilization: 20,
+				resets_at: new Date(at + 3_600_000).toISOString(),
+			},
+			seven_day: {
+				utilization: weekly,
+				resets_at: new Date(weeklyResetMs).toISOString(),
+			},
+			limits: [
+				{
+					kind: "weekly_scoped",
+					group: "7d",
+					percent: fable,
+					resets_at: new Date(weeklyResetMs).toISOString(),
+					scope: { model: { id: "fable", display_name: "Fable" } },
+					is_active: true,
+				},
+			],
+		} as AnthropicUsageData;
+	}
+
+	it("targets each window at the ceiling that covers it", async () => {
+		ceilinged(50, 60);
+		usageCache.set("acct-1", usage(30));
+		const snapshot = await read(fakeStrategy(), fakeConfig, at);
+		const targets = Object.fromEntries(
+			(snapshot.accounts[0]?.windows ?? []).map((w) => [
+				w.scopeId ?? w.kind,
+				w.targetPct,
+			]),
+		);
+		expect(targets).toEqual({ five_hour: 50, seven_day: 60, fable: 60 });
+		expect(
+			toPublicAccountsDto(snapshot).accounts[0]?.windows.map(
+				(w) => w.forecast.targetPct,
+			),
+		).toEqual([50, 60, 60]);
+	});
+
+	it("targets 100 without a ceiling", async () => {
+		insertAccount();
+		usageCache.set("acct-1", usage(30));
+		const snapshot = await read(fakeStrategy(), fakeConfig, at);
+		expect(
+			snapshot.accounts[0]?.windows.every((w) => w.targetPct === 100),
+		).toBe(true);
+	});
+
+	it("blocks an account an account-wide ceiling holds", async () => {
+		ceilinged(null, 60);
+		usageCache.set("acct-1", usage(65));
+		const snapshot = await read(fakeStrategy(), fakeConfig, at);
+		expect(snapshot.accounts[0]?.usageCeilingHold).toEqual({
+			recoveryAtMs: weeklyResetMs,
+		});
+		expect(toPublicAccountsDto(snapshot).accounts[0]?.availability).toEqual({
+			state: "blocked",
+			reason: "usage_ceiling",
+			availableAt: new Date(weeklyResetMs).toISOString(),
+		});
+		expect(snapshot.pool.defaultRoutable).toBe(0);
+	});
+
+	it("dates no lift for a ceiling on unknown usage", async () => {
+		ceilinged(null, 60);
+		const snapshot = await read(fakeStrategy(), fakeConfig, at);
+		expect(snapshot.accounts[0]?.usageCeilingHold).toEqual({
+			recoveryAtMs: null,
+		});
+		expect(toPublicAccountsDto(snapshot).accounts[0]?.availability).toEqual({
+			state: "blocked",
+			reason: "usage_ceiling",
+			availableAt: null,
+		});
+	});
+
+	it("leaves the account available when only a family is held", async () => {
+		ceilinged(null, 60);
+		usageCache.set("acct-1", usage(30, 70));
+		const snapshot = await read(fakeStrategy(), fakeConfig, at);
+		expect(snapshot.accounts[0]?.usageCeilingHold).toBeNull();
+		expect(toPublicAccountsDto(snapshot).accounts[0]?.availability.state).toBe(
+			"available",
+		);
+	});
 });
