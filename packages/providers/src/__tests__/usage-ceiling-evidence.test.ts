@@ -613,8 +613,8 @@ describe("through the usage cache", () => {
 		it("is the one its poll armed after it, kept when traffic moves the account to active", () => {
 			const id = freshId("idle-to-active");
 			register(id);
-			const poll = usageCache.beginPollRead(id);
-			usageCache.setWithAgeForTests(id, reading(), 8 * MIN);
+			const poll = Symbol("poll read");
+			usageCache.setWithAgeForTests(id, reading(), 8 * MIN, undefined, poll);
 			usageCache.notePollCadence(id, 9 * MIN, poll);
 			usageCache.notePollCadence(id, 90_000);
 			expect(usageCache.pollCadenceMs(id)).toBe(90_000);
@@ -626,8 +626,8 @@ describe("through the usage cache", () => {
 		it("does not grow when a later arm goes idle without a new reading", () => {
 			const id = freshId("active-to-idle");
 			register(id);
-			const poll = usageCache.beginPollRead(id);
-			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
+			const poll = Symbol("poll read");
+			usageCache.setWithAgeForTests(id, reading(), 6 * MIN, undefined, poll);
 			usageCache.notePollCadence(id, 90_000, poll);
 			usageCache.notePollCadence(id, 9 * MIN);
 			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
@@ -638,8 +638,8 @@ describe("through the usage cache", () => {
 			const id = freshId("pending");
 			register(id);
 			usageCache.notePollCadence(id, 90_000);
-			const poll = usageCache.beginPollRead(id);
-			usageCache.set(id, reading());
+			const poll = Symbol("poll read");
+			usageCache.set(id, reading(), poll);
 			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
 			usageCache.notePollCadence(id, 9 * MIN, poll);
 			expect(usageCache.observationCadenceMs(id)).toBe(9 * MIN);
@@ -675,9 +675,14 @@ describe("through the usage cache", () => {
 			const id = freshId("other-poll");
 			register(id);
 			usageCache.notePollCadence(id, 90_000);
-			usageCache.beginPollRead(id);
-			usageCache.setWithAgeForTests(id, reading(), 6 * MIN);
-			const later = usageCache.beginPollRead(id);
+			usageCache.setWithAgeForTests(
+				id,
+				reading(),
+				6 * MIN,
+				undefined,
+				Symbol("earlier poll read"),
+			);
+			const later = Symbol("later poll read");
 			usageCache.notePollCadence(id, 9 * MIN, later);
 			expect(usageCache.observationCadenceMs(id)).toBe(90_000);
 			expect(eligible(id)).toBe(false);
@@ -708,11 +713,18 @@ describe("through the usage cache", () => {
 
 		it("is the Codex poller's for a Codex reading", () => {
 			const id = freshId("codex");
-			const poll = usageCache.beginPollRead(id);
-			usageCache.set(id, {
-				five_hour: null,
-				seven_day: { utilization: 20, resets_at: iso(Date.now() + 90 * HOUR) },
-			} as UsageData);
+			const poll = Symbol("poll read");
+			usageCache.set(
+				id,
+				{
+					five_hour: null,
+					seven_day: {
+						utilization: 20,
+						resets_at: iso(Date.now() + 90 * HOUR),
+					},
+				} as UsageData,
+				poll,
+			);
 			usageCache.notePollCadence(id, 9 * MIN, poll);
 			expect(pick(read(id, "codex"), "weekly")?.freshForMs).toBe(18 * MIN);
 		});

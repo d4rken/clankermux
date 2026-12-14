@@ -137,6 +137,11 @@ export interface CodexSpendCoordinatorDeps {
 	getProvider?: typeof getProvider;
 }
 
+/** The scheduled poll read a free read in flight belongs to, if any. */
+interface UsageReadOrigin {
+	pollRead: symbol | null;
+}
+
 /**
  * The single authority for Codex usage acquisition. Two distinct transports:
  *
@@ -183,7 +188,7 @@ export class CodexSpendCoordinator {
 	 */
 	private readonly readInflight = new Map<
 		string,
-		Promise<CodexUsageRefreshOutcome>
+		{ promise: Promise<CodexUsageRefreshOutcome>; origin: UsageReadOrigin }
 	>();
 	/**
 	 * Per-account monotonic ISSUE counter for the cross-transport application
@@ -824,15 +829,27 @@ export class CodexSpendCoordinator {
 	 * usage cache. Concurrent callers for the same account share ONE physical GET
 	 * via {@link readInflight} (a SEPARATE map from the spend dedup — a read can
 	 * never join or authorize a native-ping spend). Never spends quota.
+	 *
+	 * `pollRead` names a scheduled poll's read; the reading this read writes
+	 * carries it to the usage cache. A poll that joins an unnamed read in
+	 * flight names it: the poll re-arms after it.
 	 */
-	async readUsageStatus(accountId: string): Promise<CodexUsageRefreshOutcome> {
+	async readUsageStatus(
+		accountId: string,
+		pollRead: symbol | null = null,
+	): Promise<CodexUsageRefreshOutcome> {
 		const existing = this.readInflight.get(accountId);
-		if (existing) return existing;
+		if (existing) {
+			if (pollRead !== null && existing.origin.pollRead === null)
+				existing.origin.pollRead = pollRead;
+			return existing.promise;
+		}
 
-		const promise = this.runUsageStatusRead(accountId);
-		this.readInflight.set(accountId, promise);
+		const origin: UsageReadOrigin = { pollRead };
+		const promise = this.runUsageStatusRead(accountId, origin);
+		this.readInflight.set(accountId, { promise, origin });
 		this.settleInflight(promise, () => {
-			if (this.readInflight.get(accountId) === promise) {
+			if (this.readInflight.get(accountId)?.promise === promise) {
 				this.readInflight.delete(accountId);
 			}
 		});
@@ -841,6 +858,7 @@ export class CodexSpendCoordinator {
 
 	private async runUsageStatusRead(
 		accountId: string,
+		origin: UsageReadOrigin,
 	): Promise<CodexUsageRefreshOutcome> {
 		const account = await this.ctx.dbOps.getAccount(accountId);
 		if (!account || account.disabled) {
@@ -1033,6 +1051,7 @@ export class CodexSpendCoordinator {
 		const observation = this.applyCodexUsageStatus(account, status, this.ctx, {
 			requestAccounting: "none",
 			observationStartedAtMs: issuedAtMs,
+			pollRead: origin.pollRead,
 		});
 
 		// Strictly additive metadata, on the credentials this read just proved

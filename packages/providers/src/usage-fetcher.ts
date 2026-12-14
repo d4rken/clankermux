@@ -1489,8 +1489,6 @@ class UsageCache {
 	// The healthy cadence the account was last armed on (see pollCadenceMs).
 	// Kept while a backoff timer runs, since a backoff is not a cadence.
 	private pollCadences = new Map<string, number>();
-	// The read a poller outside this cache has open (see beginPollRead).
-	private externalPollReads = new Map<string, symbol>();
 	private anthropicReadStore: AnthropicUsageReadStore | null = null;
 	// Kept across stopPolling: restarting an account's poller must not reopen
 	// its read gap.
@@ -1977,41 +1975,27 @@ class UsageCache {
 	/**
 	 * The healthy cadence (ms, before jitter) the account's poller was last
 	 * armed on, or null before its first healthy arm or without a poller. A
-	 * failure backoff leaves it at the cadence the backoff interrupted.
+	 * failure backoff leaves it at the cadence the backoff interrupted, idle
+	 * or active, and a reading taken during the backoff is bound by that one:
+	 * the cadence in force when it was acquired.
 	 */
 	pollCadenceMs(accountId: string): number | null {
 		return this.pollCadences.get(accountId) ?? null;
 	}
 
 	/**
-	 * A poller outside this cache (the Codex one) is about to read the account.
-	 * Readings written until its next read begins are that read's, settled by
-	 * {@link notePollCadence} with the returned token.
-	 */
-	beginPollRead(accountId: string): symbol {
-		const pollRead = Symbol("external poll read");
-		this.externalPollReads.set(accountId, pollRead);
-		return pollRead;
-	}
-
-	/**
-	 * A poller outside this cache armed the account's next healthy read on
-	 * `cadenceMs`, or holds no schedule for it (null). `pollRead`, from
-	 * {@link beginPollRead}, is the read this arm follows.
+	 * A poller outside this cache (the Codex one) armed the account's next
+	 * healthy read on `cadenceMs`, or holds no schedule for it (null).
+	 * `pollRead` is the read this arm follows, the token that read passed to
+	 * {@link set} with its own reading.
 	 */
 	notePollCadence(
 		accountId: string,
 		cadenceMs: number | null,
 		pollRead: symbol | null = null,
 	): void {
-		if (cadenceMs === null) {
-			this.pollCadences.delete(accountId);
-			this.externalPollReads.delete(accountId);
-			return;
-		}
-		this.recordPollCadence(accountId, cadenceMs, pollRead);
-		if (pollRead !== null && this.externalPollReads.get(accountId) === pollRead)
-			this.externalPollReads.delete(accountId);
+		if (cadenceMs === null) this.pollCadences.delete(accountId);
+		else this.recordPollCadence(accountId, cadenceMs, pollRead);
 	}
 
 	/**
@@ -3276,13 +3260,17 @@ class UsageCache {
 	 * would stamp reconstructed data with the insertion instant and hand every
 	 * later reader a confident, wrong observation time. Use
 	 * {@link UsageCache.setUntimed}.
+	 *
+	 * `pollRead` names the scheduled read of a poller outside this cache that
+	 * took the reading (see {@link notePollCadence}); null for traffic and any
+	 * other writer.
 	 */
-	set(accountId: string, data: AnyUsageData): void {
-		this.writeFetchedEntry(
-			accountId,
-			data,
-			this.externalPollReads.get(accountId) ?? null,
-		);
+	set(
+		accountId: string,
+		data: AnyUsageData,
+		pollRead: symbol | null = null,
+	): void {
+		this.writeFetchedEntry(accountId, data, pollRead);
 
 		// Periodic cleanup of stale entries to prevent memory bloat
 		// Run cleanup every 100 sets to balance performance and memory
@@ -3334,6 +3322,8 @@ class UsageCache {
 		ageMs: number,
 		/** The cadence it is bound by; omitted, as {@link set} would bind it. */
 		cadenceMs?: number | null,
+		/** As {@link set} takes it, when `cadenceMs` is omitted. */
+		pollRead: symbol | null = null,
 	): void {
 		// A live fetch that happened `ageMs` ago: both instants move back together,
 		// because that is what the entry this constructs stands in for.
@@ -3343,10 +3333,7 @@ class UsageCache {
 			timestamp: writtenAt,
 			observedAtMs: writtenAt,
 			...(cadenceMs === undefined
-				? this.acquisitionCadence(
-						accountId,
-						this.externalPollReads.get(accountId) ?? null,
-					)
+				? this.acquisitionCadence(accountId, pollRead)
 				: { cadenceMs }),
 		});
 	}
@@ -3683,7 +3670,6 @@ class UsageCache {
 		this.quotaUseInFlight.clear();
 		this.lastQuotaUseAt.clear();
 		this.resolvedLastActivityAt.clear();
-		this.externalPollReads.clear();
 		this.anthropicReadBudget.clear();
 		log.info("Cleared all usage cache and stopped polling");
 	}

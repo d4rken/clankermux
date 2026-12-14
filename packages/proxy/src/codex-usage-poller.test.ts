@@ -594,18 +594,28 @@ describe("CodexUsagePoller — the cadence a reading is bound by", () => {
 		ids.push(account.id);
 		let nowMs = T0;
 		let readSucceeds = true;
+		// Traffic lands while the read is out; the read then keeps it rather
+		// than applying its own, as the coordinator does.
+		let readSuperseded = false;
 		const observedAt = new Map<string, number>();
+		const traffic = () => {
+			usageCache.set(account.id, reading);
+			observedAt.set(account.id, nowMs);
+		};
 		const poller = new CodexUsagePoller({
 			listCodexAccounts: async () => [account],
-			readUsage: async (accountId) => {
+			readUsage: async (accountId, pollRead) => {
 				if (!readSucceeds) return { success: false, message: "down" };
-				usageCache.set(accountId, reading);
+				if (readSuperseded) {
+					traffic();
+					return { success: true, message: "superseded" };
+				}
+				usageCache.set(accountId, reading, pollRead);
 				observedAt.set(accountId, nowMs);
 				return { success: true, message: "ok" };
 			},
 			peekObservedAtMs: (accountId) => observedAt.get(accountId) ?? null,
 			activeIntervalMs: () => ACTIVE_MS,
-			beginPollRead: (accountId) => usageCache.beginPollRead(accountId),
 			notePollCadence: (accountId, cadenceMs, read) =>
 				usageCache.notePollCadence(accountId, cadenceMs, read),
 			now: () => nowMs,
@@ -620,13 +630,41 @@ describe("CodexUsagePoller — the cadence a reading is bound by", () => {
 			setReadSucceeds: (value: boolean) => {
 				readSucceeds = value;
 			},
-			/** A reading written outside the poller's read: traffic or a manual refresh. */
-			traffic: () => {
-				usageCache.set(account.id, reading);
-				observedAt.set(account.id, nowMs);
+			setReadSuperseded: (value: boolean) => {
+				readSuperseded = value;
 			},
+			/** A reading written outside the poller's read: traffic or a manual refresh. */
+			traffic,
 		};
 	}
+
+	it("a traffic reading written while a read is out keeps the cadence it was taken under", async () => {
+		const w = wired("superseded");
+		w.account.last_used = T0;
+		await w.poller.tick();
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+		// Due again 20 minutes on: the account's last request makes the next
+		// arm idle, and traffic answers while the read is out.
+		w.setNow(T0 + 20 * 60_000);
+		w.setReadSuperseded(true);
+		await w.poller.tick();
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(IDLE_MS);
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(ACTIVE_MS);
+	});
+
+	it("a reading taken during a backoff keeps the idle cadence the backoff interrupted", async () => {
+		const w = wired("backoff-idle");
+		await w.poller.tick();
+		expect(usageCache.pollCadenceMs(w.account.id)).toBe(IDLE_MS);
+		w.setReadSucceeds(false);
+		w.setNow(T0 + IDLE_MS);
+		await w.poller.tick();
+		// Mid-backoff, a manual refresh lands; the conversion back to a healthy
+		// schedule waits for the next beat.
+		w.setNow(T0 + IDLE_MS + 60_000);
+		w.traffic();
+		expect(usageCache.observationCadenceMs(w.account.id)).toBe(IDLE_MS);
+	});
 
 	it("a polled reading takes the cadence armed after its read", async () => {
 		const w = wired("polled");

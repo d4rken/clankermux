@@ -294,13 +294,15 @@ describe("resolveUsageCeiling", () => {
 			usage_ceiling_weekly_pct: 80,
 		});
 		seeded.add(account.id);
-		const poll = usageCache.beginPollRead(account.id);
+		const poll = Symbol("poll read");
 		usageCache.setWithAgeForTests(
 			account.id,
 			{
 				seven_day: { utilization: 20, resets_at: iso(Date.now() + 90 * HOUR) },
 			} as never,
 			10 * MIN,
+			undefined,
+			poll,
 		);
 		try {
 			// No cadence recorded: the active one applies, 2 x 90 s.

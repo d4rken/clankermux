@@ -65,9 +65,14 @@ export interface CodexUsagePollerDeps {
 	 * Perform one zero-cost usage read (`GET /wham/usage`) and apply it through
 	 * the shared codex bookkeeping. The coordinator's own in-flight dedup,
 	 * 401-recovery and supersession guards all apply — this poller only decides
-	 * WHEN to call it.
+	 * WHEN to call it. `pollRead` names this read: the reading it writes, and
+	 * only that one, carries it to the cache, where {@link notePollCadence}
+	 * settles it.
 	 */
-	readUsage(accountId: string): Promise<{ success: boolean; message: string }>;
+	readUsage(
+		accountId: string,
+		pollRead: symbol,
+	): Promise<{ success: boolean; message: string }>;
 	/**
 	 * Observation time (ms since epoch) of the account's current usage-cache
 	 * entry, or null when there is no entry or it is UNTIMED (a post-restart
@@ -76,11 +81,6 @@ export interface CodexUsagePollerDeps {
 	peekObservedAtMs(accountId: string): number | null;
 	/** The configured active poll cadence (shared with the Anthropic poller). */
 	activeIntervalMs(): number;
-	/**
-	 * A read of the account is about to go out; `usageCache.beginPollRead`.
-	 * The token names it to {@link notePollCadence}.
-	 */
-	beginPollRead?(accountId: string): symbol;
 	/**
 	 * The account's next healthy read was armed on `cadenceMs`, or the poller
 	 * holds no schedule for it (null); `usageCache.notePollCadence`. Not called
@@ -214,8 +214,8 @@ export class CodexUsagePoller {
 	/**
 	 * The cadence (ms, before jitter) the account is read on, or null while the
 	 * poller holds no schedule for it: not yet seen, no credentials, or an
-	 * endpoint the free read cannot serve. A failure backoff reports the active
-	 * cadence.
+	 * endpoint the free read cannot serve. Reported to the cache only for a
+	 * healthy schedule (see noteHealthySchedule).
 	 */
 	pollCadenceMs(accountId: string): number | null {
 		const state = this.state.get(accountId);
@@ -442,8 +442,8 @@ export class CodexUsagePoller {
 			state.failures = 0;
 			state.lastReadFailed = false;
 		} else {
-			pollRead = this.deps.beginPollRead?.(account.id);
-			const outcome = await this.deps.readUsage(account.id);
+			pollRead = Symbol("codex poll read");
+			const outcome = await this.deps.readUsage(account.id, pollRead);
 			if (this.stopped) return;
 			if (outcome.success) {
 				if (state.lastReadFailed) {

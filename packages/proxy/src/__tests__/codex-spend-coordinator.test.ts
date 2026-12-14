@@ -2004,6 +2004,39 @@ describe("CodexSpendCoordinator.readUsageStatus — in-flight isolation", () => 
 		expect(mockGetValidAccessToken).toHaveBeenCalledTimes(1);
 	});
 
+	it("names a scheduled poll's read on the reading it applies, and no other read", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(makeCodexAccount({ id: "a" }));
+		const pollRead = Symbol("poll read");
+
+		await coordinator.readUsageStatus("a", pollRead);
+		await coordinator.readUsageStatus("a");
+
+		expect(applyStatusCalls.map((c) => c.opts.pollRead)).toEqual([
+			pollRead,
+			null,
+		]);
+	});
+
+	it("a poll that joins a read in flight names the reading it applies", async () => {
+		const { coordinator, setAccount } = makeCoordinator();
+		setAccount(makeCodexAccount({ id: "a" }));
+		let release: () => void = () => {};
+		tokenImpl = () =>
+			new Promise<string>((resolve) => {
+				release = () => resolve("token");
+			});
+		const pollRead = Symbol("poll read");
+
+		const manual = coordinator.readUsageStatus("a");
+		const polled = coordinator.readUsageStatus("a", pollRead);
+		await flush();
+		release();
+		await Promise.all([manual, polled]);
+
+		expect(applyStatusCalls.map((c) => c.opts.pollRead)).toEqual([pollRead]);
+	});
+
 	it("clears the read in-flight entry after settling so a later read re-issues", async () => {
 		const { coordinator, setAccount } = makeCoordinator();
 		setAccount(makeCodexAccount({ id: "a" }));

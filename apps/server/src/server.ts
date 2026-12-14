@@ -1457,11 +1457,11 @@ export default async function startServer(options?: {
 				.query<PolledCodexAccount>(
 					"SELECT id, name, access_token, refresh_token, last_used, custom_endpoint FROM accounts WHERE disabled = 0 AND provider = 'codex'",
 				),
-		readUsage: (accountId) => codexSpendCoordinator.readUsageStatus(accountId),
+		readUsage: (accountId, pollRead) =>
+			codexSpendCoordinator.readUsageStatus(accountId, pollRead),
 		peekObservedAtMs: (accountId) =>
 			usageCache.peekWithAge(accountId)?.observedAtMs ?? null,
 		activeIntervalMs: () => config.getUsagePollIntervalMs(),
-		beginPollRead: (accountId) => usageCache.beginPollRead(accountId),
 		notePollCadence: (accountId, cadenceMs, pollRead) =>
 			usageCache.notePollCadence(accountId, cadenceMs, pollRead),
 	});
