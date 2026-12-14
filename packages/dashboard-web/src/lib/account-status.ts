@@ -61,6 +61,62 @@ export function formatResetTime(iso: string): string {
 	});
 }
 
+function shouldShowResetDate(window: string | null): boolean {
+	return (
+		window === "seven_day" ||
+		window === "seven_day_opus" ||
+		window === "seven_day_sonnet" ||
+		window === "seven_day_scoped" ||
+		window === "weekly" ||
+		window === "monthly" ||
+		window === "time_limit" ||
+		window === "tokens_limit" ||
+		window === "tokens_limit_weekly"
+	);
+}
+
+export function isSameLocalDay(a: Date, b: Date): boolean {
+	return (
+		a.getFullYear() === b.getFullYear() &&
+		a.getMonth() === b.getMonth() &&
+		a.getDate() === b.getDate()
+	);
+}
+
+/**
+ * A window's reset moment as the usage bars show it, with no leading verb:
+ * "Aug 27, 08:59", or "08:59" for a same-day reset of a window whose stamp
+ * omits the date. Callers prefix "Resets " or place it where a verb would not
+ * fit (the compact caption puts the countdown first).
+ */
+export function formatResetStamp(
+	resetTime: string,
+	window: string | null,
+	now: number,
+): string {
+	const resetDate = new Date(resetTime);
+	// A bare time-of-day is misleading for any reset that isn't today (e.g. the
+	// fallback "Rate limit window" can carry a weekly reset days away), so the
+	// date is included whenever the reset falls on a different local day.
+	if (
+		shouldShowResetDate(window) ||
+		!isSameLocalDay(resetDate, new Date(now))
+	) {
+		return resetDate.toLocaleString(undefined, {
+			month: "short",
+			day: "numeric",
+			hour: "2-digit",
+			minute: "2-digit",
+			hour12: false,
+		});
+	}
+	return resetDate.toLocaleTimeString(undefined, {
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
+	});
+}
+
 /**
  * Display-ready status flags derived from an account. This is the single source
  * of truth for the per-account status chips shown on both the Accounts page
@@ -147,27 +203,22 @@ export interface AccountStatus {
 	 */
 	showThrottled: boolean;
 	/**
-	 * The account is held at its usage ceiling on an account-wide window:
-	 * `at_ceiling` until `untilMs` (the latest reset, since every held window
-	 * must clear; null when one is undated), or `usage_unknown` when a
-	 * ceilinged window has no usable reading. Null when not held, and when the
-	 * only held readings are at 100%, where the rate-limit chip already states
-	 * the provider's own exhaustion.
+	 * The account is held at its usage ceiling on an account-wide window, as
+	 * {@link UsageCeilingHoldSummary}. Null when not held, and when the only
+	 * held readings are at 100%, where the rate-limit chip already states the
+	 * provider's own exhaustion.
 	 */
-	usageCeilingHold: {
-		reason: "at_ceiling" | "usage_unknown";
-		untilMs: number | null;
-	} | null;
+	usageCeilingHold: UsageCeilingHoldSummary | null;
 	/**
 	 * Model families held at the weekly usage ceiling while other families keep
-	 * routing, by family key. Omits families whose weekly-exhausted chip already
-	 * shows, and is empty while an account-wide hold shows.
+	 * routing, one per family key. Omits families whose weekly-exhausted chip
+	 * already shows, and is empty while an account-wide hold shows.
 	 */
-	usageCeilingFamilyHolds: Array<{
-		family: string;
-		reason: "at_ceiling" | "usage_unknown";
-		untilMs: number | null;
-	}>;
+	usageCeilingFamilyHolds: Array<
+		UsageCeilingHoldSummary & {
+			family: string;
+		}
+	>;
 	/** Provider-wide overload cooldown end (ms epoch) if active, else null. */
 	providerOverloadedUntil: number | null;
 	/** Whole minutes left on the provider-wide overload cooldown (min 1), else null. */
@@ -260,14 +311,54 @@ export interface AccountStatus {
 }
 
 /**
- * The account-wide hold the chip states, from the server's blockers. Every
- * blocker must clear before the account serves again, so the hold lasts until
- * the latest reset, and has no date when any blocker is undated. E.g. a 5h hold
- * resetting at 14:00 and a weekly one on Friday read "until Friday".
+ * Blockers that hold together, as the one hold a chip states: `at_ceiling`
+ * until `untilMs`, or `usage_unknown` when a ceilinged window has no usable
+ * reading. `untilLabel` stamps `untilMs` as the usage bars stamp that window's
+ * reset; both are null when the hold has no date.
  */
+export interface UsageCeilingHoldSummary {
+	reason: "at_ceiling" | "usage_unknown";
+	untilMs: number | null;
+	untilLabel: string | null;
+}
+
+/**
+ * Every blocker must clear before the account, or the family, serves again,
+ * so the hold lasts until the latest reset, and has no date when any blocker
+ * is undated. E.g. a 5h hold resetting at 14:00 and a weekly one on Friday
+ * read "until Friday".
+ */
+function combineUsageCeilingHolds(
+	holds: readonly UsageCeilingHold[],
+	now: number,
+): UsageCeilingHoldSummary {
+	if (holds.some((hold) => hold.reason === "usage_unknown")) {
+		return { reason: "usage_unknown", untilMs: null, untilLabel: null };
+	}
+	let latest: { resetAt: number; axis: UsageCeilingHold["axis"] } | null = null;
+	for (const { resetAt, axis } of holds) {
+		if (resetAt === null)
+			return { reason: "at_ceiling", untilMs: null, untilLabel: null };
+		if (latest === null || resetAt > latest.resetAt) latest = { resetAt, axis };
+	}
+	if (latest === null)
+		return { reason: "at_ceiling", untilMs: null, untilLabel: null };
+	return {
+		reason: "at_ceiling",
+		untilMs: latest.resetAt,
+		untilLabel: formatResetStamp(
+			new Date(latest.resetAt).toISOString(),
+			latest.axis === "five_hour" ? "five_hour" : "seven_day",
+			now,
+		),
+	};
+}
+
+/** The account-wide hold the chip states, from the server's blockers. */
 function deriveUsageCeilingHold(
 	holds: readonly UsageCeilingHold[],
 	isUsageExhausted: boolean,
+	now: number,
 ): AccountStatus["usageCeilingHold"] {
 	if (holds.length === 0) return null;
 	if (
@@ -278,15 +369,7 @@ function deriveUsageCeilingHold(
 	) {
 		return null;
 	}
-	if (holds.some((hold) => hold.reason === "usage_unknown")) {
-		return { reason: "usage_unknown", untilMs: null };
-	}
-	let untilMs: number | null = null;
-	for (const hold of holds) {
-		if (hold.resetAt === null) return { reason: "at_ceiling", untilMs: null };
-		untilMs = untilMs === null ? hold.resetAt : Math.max(untilMs, hold.resetAt);
-	}
-	return { reason: "at_ceiling", untilMs };
+	return combineUsageCeilingHolds(holds, now);
 }
 
 /**
@@ -408,6 +491,7 @@ export function deriveAccountStatus(
 	const usageCeilingHold = deriveUsageCeilingHold(
 		accountWideCeilingHolds,
 		isUsageExhausted,
+		now,
 	);
 
 	// Family-weekly exhaustion chips. Suppressed while the account-wide
@@ -429,15 +513,19 @@ export function deriveAccountStatus(
 	);
 	const usageCeilingFamilyHolds: AccountStatus["usageCeilingFamilyHolds"] = [];
 	if (accountWideCeilingHolds.length === 0) {
+		// Several scoped windows can map to one family; each is a blocker.
+		const holdsByFamily = new Map<string, UsageCeilingHold[]>();
 		for (const hold of ceilingHolds) {
 			if (hold.axis !== "weekly_scoped" || hold.family === null) continue;
 			if (exhaustedFamilyKeys.has(hold.family)) continue;
-			if (usageCeilingFamilyHolds.some((h) => h.family === hold.family))
-				continue;
+			const familyHolds = holdsByFamily.get(hold.family);
+			if (familyHolds) familyHolds.push(hold);
+			else holdsByFamily.set(hold.family, [hold]);
+		}
+		for (const [family, holds] of holdsByFamily) {
 			usageCeilingFamilyHolds.push({
-				family: hold.family,
-				reason: hold.reason,
-				untilMs: hold.resetAt,
+				family,
+				...combineUsageCeilingHolds(holds, now),
 			});
 		}
 		usageCeilingFamilyHolds.sort((a, b) => a.family.localeCompare(b.family));

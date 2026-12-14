@@ -2,12 +2,14 @@ import { extractFiveHour, extractSevenDay } from "@clankermux/core";
 import {
 	USAGE_CEILING_MAX_PCT,
 	USAGE_CEILING_MIN_PCT,
+	type UsageCeilingCapabilities,
+	type UsageCeilingHold,
 	type UsageCeilings,
 } from "@clankermux/types";
 import { useEffect, useState } from "react";
 import type { Account } from "../../api";
 import { useApiError } from "../../hooks/useApiError";
-import { formatResetTime } from "../../lib/account-status";
+import { formatResetStamp } from "../../lib/account-status";
 import {
 	accountUsageCeilings,
 	hasAnyUsageCeiling,
@@ -36,38 +38,85 @@ interface AccountUsageCeilingDialogProps {
 
 type Axis = "fiveHour" | "weekly";
 
-const AXES: ReadonlyArray<{
+interface AxisSpec {
 	axis: Axis;
 	field: keyof UsageCeilings;
 	label: string;
+	windowName: string;
+	/** The usage window whose reset stamp this axis shows. */
+	window: string;
 	inputId: string;
-}> = [
+}
+
+const AXES: ReadonlyArray<AxisSpec> = [
 	{
 		axis: "fiveHour",
 		field: "fiveHourPct",
 		label: "5h ceiling",
+		windowName: "5-hour",
+		window: "five_hour",
 		inputId: "usage-ceiling-five-hour",
 	},
 	{
 		axis: "weekly",
 		field: "weeklyPct",
 		label: "Weekly ceiling",
+		windowName: "weekly",
+		window: "seven_day",
 		inputId: "usage-ceiling-weekly",
 	},
 ];
 
 /**
- * A draft field as a ceiling: null when empty, `invalid` unless it is a whole
- * number in range.
+ * A draft field as a ceiling: null only when empty, `invalid` unless it is a
+ * whole number in range as typed. " " and " 50" are invalid, not a clear.
  */
 function parseDraft(draft: string): number | null | "invalid" {
-	const trimmed = draft.trim();
-	if (trimmed === "") return null;
-	if (!/^\d+$/.test(trimmed)) return "invalid";
-	const value = Number(trimmed);
+	if (draft === "") return null;
+	if (!/^\d+$/.test(draft)) return "invalid";
+	const value = Number(draft);
 	return value >= USAGE_CEILING_MIN_PCT && value <= USAGE_CEILING_MAX_PCT
 		? value
 		: "invalid";
+}
+
+/** The server's current hold on one axis; null when that axis holds nothing. */
+function holdOn(
+	holds: readonly UsageCeilingHold[],
+	axis: Axis,
+): UsageCeilingHold | null {
+	return (
+		holds.find((hold) =>
+			axis === "fiveHour"
+				? hold.axis === "five_hour"
+				: hold.axis !== "five_hour",
+		) ?? null
+	);
+}
+
+/**
+ * What a ceiling the account can no longer take does now: the server's
+ * current hold on that axis says whether it holds the account, and
+ * `usageTracked` says why the axis cannot take a ceiling.
+ */
+function obsoleteCeilingText(
+	spec: AxisSpec,
+	pct: number,
+	capabilities: UsageCeilingCapabilities,
+	hold: UsageCeilingHold | null,
+): string {
+	const lead = `${spec.label} ${pct}%`;
+	if (hold === null) {
+		return capabilities.usageTracked
+			? `${lead} no longer applies: this account has no ${spec.windowName} window.`
+			: `${lead} isn't enforced: nothing reads this account's usage.`;
+	}
+	if (hold.reason === "at_ceiling") {
+		return `${lead} holds this account from new work until the window resets or the ceiling is cleared.`;
+	}
+	return capabilities.usageTracked
+		? `${lead} holds this account from new work: this window has no current reading. The hold lasts until the ceiling is cleared or a reading arrives.`
+		: `${lead} holds this account from new work: nothing reads its usage, so the ceiling can't be checked. The hold lasts until the ceiling is cleared or the usage can be read again.`;
 }
 
 function draftsOf(ceilings: UsageCeilings): Record<Axis, string> {
@@ -118,7 +167,9 @@ export function AccountUsageCeilingDialog({
 	const capabilities = account.usageCeilingCapabilities ?? {
 		fiveHour: false,
 		weekly: false,
+		usageTracked: false,
 	};
+	const holds = account.usageCeilingHolds ?? [];
 	const parsed: Record<Axis, number | null | "invalid"> = {
 		fiveHour: parseDraft(drafts.fiveHour),
 		weekly: parseDraft(drafts.weekly),
@@ -198,10 +249,17 @@ export function AccountUsageCeilingDialog({
 					</DialogDescription>
 				</DialogHeader>
 				<div className="grid gap-group py-item">
-					{AXES.map(({ axis, field, label, inputId }) => {
+					{AXES.map((spec) => {
+						const { axis, field, label, inputId } = spec;
 						if (!capabilities[axis]) {
 							const obsolete = persisted[field];
 							if (obsolete === null) return null;
+							// Save sends both fields, so it clears this one too.
+							const other = AXES.find((o) => o.axis !== axis);
+							const clearsOnSave =
+								other && capabilities[other.axis]
+									? `Saving clears it, even if you only change the ${other.label.toLowerCase()}.`
+									: "Saving clears it.";
 							return (
 								<div
 									key={axis}
@@ -209,8 +267,13 @@ export function AccountUsageCeilingDialog({
 									data-testid={`usage-ceiling-obsolete-${axis}`}
 								>
 									<p className="text-warning-strong">
-										{label} {obsolete}% no longer applies: this account's usage
-										cannot enforce it. Saving clears it.
+										{obsoleteCeilingText(
+											spec,
+											obsolete,
+											capabilities,
+											holdOn(holds, axis),
+										)}{" "}
+										{clearsOnSave}
 									</p>
 									<Button
 										type="button"
@@ -241,11 +304,9 @@ export function AccountUsageCeilingDialog({
 									<div className="flex items-center gap-item">
 										<Input
 											id={inputId}
-											type="number"
+											type="text"
 											inputMode="numeric"
-											min={USAGE_CEILING_MIN_PCT}
-											max={USAGE_CEILING_MAX_PCT}
-											step={1}
+											autoComplete="off"
 											placeholder="None"
 											value={drafts[axis]}
 											aria-invalid={value === "invalid"}
@@ -275,8 +336,10 @@ export function AccountUsageCeilingDialog({
 										<p className="text-xs text-warning-strong">
 											Takes effect now; held until{" "}
 											{reading?.resetMs != null
-												? formatResetTime(
+												? formatResetStamp(
 														new Date(reading.resetMs).toISOString(),
+														spec.window,
+														Date.now(),
 													)
 												: "the window resets"}
 										</p>

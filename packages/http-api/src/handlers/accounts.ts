@@ -1789,7 +1789,7 @@ export function createAccountUsageCeilingUpdateHandler(
 			if (ceilings.fiveHourPct !== null && !capabilities.fiveHour) {
 				return errorResponse(
 					BadRequest(
-						capabilities.weekly
+						capabilities.usageTracked
 							? "This account has no 5-hour window to cap"
 							: "This account's usage is not tracked, so it cannot have a ceiling",
 					),
@@ -1798,7 +1798,7 @@ export function createAccountUsageCeilingUpdateHandler(
 			if (ceilings.weeklyPct !== null && !capabilities.weekly) {
 				return errorResponse(
 					BadRequest(
-						capabilities.fiveHour
+						capabilities.usageTracked
 							? "This account has no weekly window to cap"
 							: "This account's usage is not tracked, so it cannot have a ceiling",
 					),

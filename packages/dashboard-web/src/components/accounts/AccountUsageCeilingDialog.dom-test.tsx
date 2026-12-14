@@ -22,7 +22,11 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		name: "lent",
 		provider: "anthropic",
 		usageCeilings: { fiveHourPct: null, weeklyPct: 60 },
-		usageCeilingCapabilities: { fiveHour: true, weekly: true },
+		usageCeilingCapabilities: {
+			fiveHour: true,
+			weekly: true,
+			usageTracked: true,
+		},
 		usageData: {
 			five_hour: {
 				utilization: 30,
@@ -157,6 +161,33 @@ describe("AccountUsageCeilingDialog", () => {
 		expect(button("Save Ceiling").hasAttribute("disabled")).toBe(false);
 	});
 
+	it("takes the raw text, so a partial or padded entry is refused, not cleared", async () => {
+		const onSave = mock<Save>(async () => {});
+		await render(
+			makeAccount({ usageCeilings: { fiveHourPct: 50, weeklyPct: 60 } }),
+			onSave,
+		);
+
+		expect(input(FIVE)?.type).toBe("text");
+		expect(input(FIVE)?.inputMode).toBe("numeric");
+		for (const bad of ["-", "1e", "+5", " 50", "50 ", " "]) {
+			await type(FIVE, bad);
+			expect(input(FIVE)?.value).toBe(bad);
+			expect(dialogText()).toContain("Enter a whole number from 1 to 99.");
+			expect(button("Save Ceiling").hasAttribute("disabled")).toBe(true);
+		}
+		await click("Save Ceiling");
+		expect(onSave).not.toHaveBeenCalled();
+
+		await type(FIVE, "");
+		expect(dialogText()).not.toContain("Enter a whole number");
+		await click("Save Ceiling");
+		expect(onSave).toHaveBeenCalledWith("a1", {
+			fiveHourPct: null,
+			weeklyPct: 60,
+		});
+	});
+
 	it("warns that a ceiling at or below the reading holds the account now", async () => {
 		await render(makeAccount(), async () => {});
 
@@ -210,13 +241,19 @@ describe("AccountUsageCeilingDialog", () => {
 			makeAccount({
 				provider: "codex",
 				usageCeilings: { fiveHourPct: 40, weeklyPct: 60 },
-				usageCeilingCapabilities: { fiveHour: false, weekly: true },
+				usageCeilingCapabilities: {
+					fiveHour: false,
+					weekly: true,
+					usageTracked: true,
+				},
 			}),
 			onSave,
 		);
 
 		expect(input(FIVE)).toBeNull();
-		expect(dialogText()).toContain("5h ceiling 40% no longer applies");
+		expect(dialogText()).toContain(
+			"5h ceiling 40% no longer applies: this account has no 5-hour window. Saving clears it, even if you only change the weekly ceiling.",
+		);
 		expect(dialogText()).toContain(
 			"does not cover Codex per-model weekly limits",
 		);
@@ -235,7 +272,11 @@ describe("AccountUsageCeilingDialog", () => {
 			makeAccount({
 				provider: "codex",
 				usageCeilings: { fiveHourPct: 40, weeklyPct: 60 },
-				usageCeilingCapabilities: { fiveHour: false, weekly: true },
+				usageCeilingCapabilities: {
+					fiveHour: false,
+					weekly: true,
+					usageTracked: true,
+				},
 			}),
 			onSave,
 		);
@@ -246,6 +287,92 @@ describe("AccountUsageCeilingDialog", () => {
 		expect(onSave).toHaveBeenCalledWith("a1", {
 			fiveHourPct: null,
 			weeklyPct: 55,
+		});
+	});
+	it("says a lacking window that still holds the account lasts until a reading", async () => {
+		await render(
+			makeAccount({
+				usageCeilings: { fiveHourPct: 40, weeklyPct: 60 },
+				usageCeilingCapabilities: {
+					fiveHour: false,
+					weekly: true,
+					usageTracked: true,
+				},
+				usageCeilingHolds: [
+					{
+						axis: "five_hour",
+						family: null,
+						reason: "usage_unknown",
+						ceilingPct: 40,
+						utilizationPct: null,
+						resetAt: null,
+					},
+				],
+			}),
+			async () => {},
+		);
+
+		expect(dialogText()).toContain(
+			"5h ceiling 40% holds this account from new work: this window has no current reading. The hold lasts until the ceiling is cleared or a reading arrives. Saving clears it, even if you only change the weekly ceiling.",
+		);
+	});
+
+	describe("an account whose usage nothing reads", () => {
+		const untracked = (holds: Account["usageCeilingHolds"]) =>
+			makeAccount({
+				provider: "codex",
+				usageCeilings: { fiveHourPct: 40, weeklyPct: 60 },
+				usageCeilingCapabilities: {
+					fiveHour: false,
+					weekly: false,
+					usageTracked: false,
+				},
+				usageCeilingHolds: holds,
+			});
+
+		it("says a ceiling holding it lasts until cleared or the usage is readable", async () => {
+			await render(
+				untracked([
+					{
+						axis: "weekly",
+						family: null,
+						reason: "usage_unknown",
+						ceilingPct: 60,
+						utilizationPct: null,
+						resetAt: null,
+					},
+				]),
+				async () => {},
+			);
+
+			expect(input(WEEKLY)).toBeNull();
+			expect(dialogText()).toContain(
+				"Weekly ceiling 60% holds this account from new work: nothing reads its usage, so the ceiling can't be checked. The hold lasts until the ceiling is cleared or the usage can be read again. Saving clears it.",
+			);
+			expect(dialogText()).not.toContain(
+				"Weekly ceiling 60% no longer applies",
+			);
+		});
+
+		it("says a ceiling holding nothing is not enforced", async () => {
+			await render(untracked([]), async () => {});
+
+			expect(dialogText()).toContain(
+				"5h ceiling 40% isn't enforced: nothing reads this account's usage. Saving clears it.",
+			);
+			expect(dialogText()).not.toContain("no longer applies");
+		});
+
+		it("clears both on save", async () => {
+			const onSave = mock<Save>(async () => {});
+			await render(untracked([]), onSave);
+
+			await click("Save Ceiling");
+
+			expect(onSave).toHaveBeenCalledWith("a1", {
+				fiveHourPct: null,
+				weeklyPct: null,
+			});
 		});
 	});
 });

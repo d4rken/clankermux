@@ -424,7 +424,7 @@ it("words the auto-apply copy in one vocabulary for both providers", () => {
 });
 
 describe("deriveAccountPolicies — usage ceiling", () => {
-	const capable = { fiveHour: true, weekly: true };
+	const capable = { fiveHour: true, weekly: true, usageTracked: true };
 
 	it("lists the ceiling last, off, where the account can take one", () => {
 		const policies = deriveAccountPolicies(
@@ -470,7 +470,11 @@ describe("deriveAccountPolicies — usage ceiling", () => {
 			policyOf(
 				makeAccount({
 					provider: "codex",
-					usageCeilingCapabilities: { fiveHour: false, weekly: false },
+					usageCeilingCapabilities: {
+						fiveHour: false,
+						weekly: false,
+						usageTracked: false,
+					},
 					usageCeilings: { fiveHourPct: 40, weeklyPct: null },
 				}),
 				"usageCeiling",
@@ -483,7 +487,11 @@ describe("deriveAccountPolicies — usage ceiling", () => {
 		expect(
 			deriveAccountPolicies(
 				makeAccount({
-					usageCeilingCapabilities: { fiveHour: false, weekly: false },
+					usageCeilingCapabilities: {
+						fiveHour: false,
+						weekly: false,
+						usageTracked: false,
+					},
 				}),
 			).map((p) => p.key),
 		).not.toContain("usageCeiling");

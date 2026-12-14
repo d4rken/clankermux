@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { AccountResponse } from "@clankermux/types";
 import {
 	deriveAccountStatus,
+	formatResetStamp,
 	RESET_CREDIT_IMMINENT_THRESHOLD_MS,
 	RESET_CREDIT_SOON_THRESHOLD_MS,
 	resetCreditUrgencyFor,
@@ -1386,4 +1387,126 @@ it("does not offer a quota reset for an organization access restriction", () => 
 	);
 	expect(status.showForceReset).toBe(false);
 	expect(status.staleLockDetected).toBe(false);
+});
+
+describe("deriveAccountStatus: usage-ceiling holds", () => {
+	const HOUR = 3_600_000;
+	type Hold = NonNullable<AccountResponse["usageCeilingHolds"]>[number];
+	const hold = (overrides: Partial<Hold> = {}): Hold => ({
+		axis: "weekly",
+		family: null,
+		reason: "at_ceiling",
+		ceilingPct: 60,
+		utilizationPct: 61,
+		resetAt: NOW + 30 * HOUR,
+		...overrides,
+	});
+	const scoped = (family: string, overrides: Partial<Hold> = {}): Hold =>
+		hold({ axis: "weekly_scoped", family, ...overrides });
+	const unknown = {
+		reason: "usage_unknown",
+		utilizationPct: null,
+		resetAt: null,
+	} as const;
+	const stamp = (ms: number, window: string) =>
+		formatResetStamp(new Date(ms).toISOString(), window, NOW);
+	const statusOf = (holds: Hold[]) =>
+		deriveAccountStatus(
+			makeAccount({ provider: "anthropic", usageCeilingHolds: holds }),
+			NOW,
+		);
+
+	it("holds a family until its latest blocker resets", () => {
+		const status = statusOf([
+			scoped("fable", { resetAt: NOW + 50 * HOUR }),
+			scoped("fable", { resetAt: NOW + 20 * HOUR }),
+		]);
+		expect(status.usageCeilingFamilyHolds).toEqual([
+			{
+				family: "fable",
+				reason: "at_ceiling",
+				untilMs: NOW + 50 * HOUR,
+				untilLabel: stamp(NOW + 50 * HOUR, "seven_day"),
+			},
+		]);
+	});
+
+	it("holds a family with no date when any of its blockers has no reading", () => {
+		for (const holds of [
+			[scoped("fable"), scoped("fable", unknown)],
+			[scoped("fable", unknown), scoped("fable")],
+		]) {
+			expect(statusOf(holds).usageCeilingFamilyHolds).toEqual([
+				{
+					family: "fable",
+					reason: "usage_unknown",
+					untilMs: null,
+					untilLabel: null,
+				},
+			]);
+		}
+	});
+
+	it("holds a family with no date when any of its blockers is undated", () => {
+		expect(
+			statusOf([scoped("fable"), scoped("fable", { resetAt: null })])
+				.usageCeilingFamilyHolds,
+		).toEqual([
+			{
+				family: "fable",
+				reason: "at_ceiling",
+				untilMs: null,
+				untilLabel: null,
+			},
+		]);
+	});
+
+	it("keeps each family's hold separate", () => {
+		const status = statusOf([
+			scoped("opus", { resetAt: NOW + 10 * HOUR }),
+			scoped("fable", unknown),
+		]);
+		expect(
+			status.usageCeilingFamilyHolds.map((h) => [
+				h.family,
+				h.reason,
+				h.untilMs,
+			]),
+		).toEqual([
+			["fable", "usage_unknown", null],
+			["opus", "at_ceiling", NOW + 10 * HOUR],
+		]);
+	});
+
+	it("holds the account until the latest account-wide reset, stamped as the bars stamp it", () => {
+		const status = statusOf([
+			hold({ axis: "five_hour", resetAt: NOW + 2 * HOUR }),
+			hold({ resetAt: NOW + 30 * HOUR }),
+		]);
+		expect(status.usageCeilingHold).toEqual({
+			reason: "at_ceiling",
+			untilMs: NOW + 30 * HOUR,
+			untilLabel: stamp(NOW + 30 * HOUR, "seven_day"),
+		});
+		expect(status.usageCeilingFamilyHolds).toEqual([]);
+	});
+
+	it("stamps a 5h hold as the 5h bar does, in 24-hour form", () => {
+		const resetAt = NOW + 2 * HOUR;
+		const label = statusOf([hold({ axis: "five_hour", resetAt })])
+			.usageCeilingHold?.untilLabel;
+		expect(label).toBe(stamp(resetAt, "five_hour"));
+		expect(label).not.toMatch(/AM|PM/i);
+	});
+
+	it("holds the account with no date when any account-wide blocker is unknown or undated", () => {
+		expect(
+			statusOf([hold(), hold({ axis: "five_hour", ...unknown })])
+				.usageCeilingHold,
+		).toEqual({ reason: "usage_unknown", untilMs: null, untilLabel: null });
+		expect(
+			statusOf([hold(), hold({ axis: "weekly_oauth_apps", resetAt: null })])
+				.usageCeilingHold,
+		).toEqual({ reason: "at_ceiling", untilMs: null, untilLabel: null });
+	});
 });

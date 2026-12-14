@@ -1364,12 +1364,14 @@ describe("AccountStatusChips — usage ceiling holds", () => {
 		resetAt: NOW + 30 * HOUR,
 		...overrides,
 	});
+	// As the weekly usage bar stamps its reset.
 	const until = (ms: number) =>
 		new Date(ms).toLocaleString(undefined, {
 			month: "short",
 			day: "numeric",
 			hour: "2-digit",
 			minute: "2-digit",
+			hour12: false,
 		});
 
 	it("states an account-wide hold with the latest reset, on both pages", () => {
@@ -1459,5 +1461,27 @@ describe("AccountStatusChips — usage ceiling holds", () => {
 		);
 		expect(text(html)).toContain("Held at ceiling");
 		expect(html).not.toContain("Fable held");
+	});
+
+	it("states one family hold for several blockers, until the latest reset", () => {
+		const html = render(
+			makeAccount({
+				provider: "anthropic",
+				usageCeilingHolds: [
+					hold({
+						axis: "weekly_scoped",
+						family: "fable",
+						resetAt: NOW + 50 * HOUR,
+					}),
+					hold({
+						axis: "weekly_scoped",
+						family: "fable",
+						resetAt: NOW + 20 * HOUR,
+					}),
+				],
+			}),
+		);
+		expect(text(html).match(/Fable held at ceiling/g)).toHaveLength(1);
+		expect(html).toContain(`until it resets on ${until(NOW + 50 * HOUR)}`);
 	});
 });

@@ -23,6 +23,7 @@ import type {
 } from "@clankermux/types";
 import { isUsablePrediction } from "@clankermux/types";
 import { type ReactNode, useEffect, useId, useState } from "react";
+import { formatResetStamp, isSameLocalDay } from "../../lib/account-status";
 import {
 	earlyExhaustionTone,
 	exhaustionVerb,
@@ -456,61 +457,6 @@ function isSecondaryWindow(window: string | null, label?: string): boolean {
 	);
 }
 
-function shouldShowResetDate(window: string | null): boolean {
-	return (
-		window === "seven_day" ||
-		window === "seven_day_opus" ||
-		window === "seven_day_sonnet" ||
-		window === "seven_day_scoped" ||
-		window === "weekly" ||
-		window === "monthly" ||
-		window === "time_limit" ||
-		window === "tokens_limit" ||
-		window === "tokens_limit_weekly"
-	);
-}
-
-function isSameLocalDay(a: Date, b: Date): boolean {
-	return (
-		a.getFullYear() === b.getFullYear() &&
-		a.getMonth() === b.getMonth() &&
-		a.getDate() === b.getDate()
-	);
-}
-
-/**
- * The reset moment alone — "Aug 27, 08:59" or "08:59" — with no leading verb,
- * so callers can either prefix "Resets " or place the stamp somewhere a verb
- * would not fit (the compact caption puts the countdown first).
- */
-function formatResetStamp(
-	resetTime: string,
-	window: string | null,
-	now: number,
-): string {
-	const resetDate = new Date(resetTime);
-	// A bare time-of-day is misleading for any reset that isn't today (e.g. the
-	// fallback "Rate limit window" can carry a weekly reset days away), so the
-	// date is included whenever the reset falls on a different local day.
-	if (
-		shouldShowResetDate(window) ||
-		!isSameLocalDay(resetDate, new Date(now))
-	) {
-		return resetDate.toLocaleString(undefined, {
-			month: "short",
-			day: "numeric",
-			hour: "2-digit",
-			minute: "2-digit",
-			hour12: false,
-		});
-	}
-	return resetDate.toLocaleTimeString(undefined, {
-		hour: "2-digit",
-		minute: "2-digit",
-		hour12: false,
-	});
-}
-
 function formatResetText(
 	resetTime: string,
 	window: string | null,
@@ -841,14 +787,14 @@ export function RateLimitProgress({
 					);
 				}
 
+				// The ceiling on this window, which the pace tick, the throttle
+				// countdown and the projection all target instead of 100%.
+				const ceilingPct = usageCeilingForWindow(usageCeilings, usage.window);
 				// expectedPct positions the time-linear "pace" tick mark on the bar;
 				// it is intentionally NOT used to color the projection line — that is
 				// driven by the projection's own tone (safe/danger) so a reassuring
 				// "Resets … before exhaustion" never shows up red just for being ahead
 				// of a flat pace.
-				// The ceiling on this window, which the pace tick, the throttle
-				// countdown and the projection all target instead of 100%.
-				const ceilingPct = usageCeilingForWindow(usageCeilings, usage.window);
 				const expectedPct = computeExpectedPct(
 					usage.resetTime,
 					usage.window,

@@ -240,7 +240,11 @@ describe("AccountPolicyChips — usage ceiling", () => {
 		const html = render(
 			makeAccount({
 				autoPauseOnOverageEnabled: true,
-				usageCeilingCapabilities: { fiveHour: true, weekly: true },
+				usageCeilingCapabilities: {
+					fiveHour: true,
+					weekly: true,
+					usageTracked: true,
+				},
 				usageCeilings: { fiveHourPct: 50, weeklyPct: 60 },
 			}),
 		);
@@ -255,7 +259,11 @@ describe("AccountPolicyChips — usage ceiling", () => {
 			render(
 				makeAccount({
 					autoPauseOnOverageEnabled: true,
-					usageCeilingCapabilities: { fiveHour: true, weekly: true },
+					usageCeilingCapabilities: {
+						fiveHour: true,
+						weekly: true,
+						usageTracked: true,
+					},
 					usageCeilings: { fiveHourPct: null, weeklyPct: null },
 				}),
 			),

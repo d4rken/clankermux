@@ -147,7 +147,11 @@ describe("account usage ceilings", () => {
 		expect(await response.json()).toEqual({
 			success: true,
 			usageCeilings: { fiveHourPct: 80, weeklyPct: 60 },
-			usageCeilingCapabilities: { fiveHour: true, weekly: true },
+			usageCeilingCapabilities: {
+				fiveHour: true,
+				weekly: true,
+				usageTracked: true,
+			},
 		});
 		expect(await stored("claude")).toEqual({ five: 80, weekly: 60 });
 		const account = await loaded("claude");
@@ -214,12 +218,16 @@ describe("account usage ceilings", () => {
 
 		it("refuses any ceiling where nothing reads the account's usage", async () => {
 			for (const id of ["codex-custom", "openrouter"]) {
-				expect(
-					(await post(id, { fiveHourPct: null, weeklyPct: 50 })).status,
-				).toBe(400);
-				expect(
-					(await post(id, { fiveHourPct: 50, weeklyPct: null })).status,
-				).toBe(400);
+				for (const body of [
+					{ fiveHourPct: null, weeklyPct: 50 },
+					{ fiveHourPct: 50, weeklyPct: null },
+				]) {
+					const response = await post(id, body);
+					expect(response.status).toBe(400);
+					expect(
+						((await response.json()) as { error: string }).error,
+					).toContain("usage is not tracked");
+				}
 				expect(await stored(id)).toEqual({ five: null, weekly: null });
 			}
 		});
@@ -275,31 +283,31 @@ describe("account usage ceilings", () => {
 		expect(byId).toEqual({
 			claude: [
 				{ fiveHourPct: 85, weeklyPct: null },
-				{ fiveHour: true, weekly: true },
+				{ fiveHour: true, weekly: true, usageTracked: true },
 			],
 			ultra: [
 				{ fiveHourPct: null, weeklyPct: 75 },
-				{ fiveHour: false, weekly: true },
+				{ fiveHour: false, weekly: true, usageTracked: true },
 			],
 			codex: [
 				{ fiveHourPct: null, weeklyPct: null },
-				{ fiveHour: false, weekly: true },
+				{ fiveHour: false, weekly: true, usageTracked: true },
 			],
 			"codex-custom": [
 				{ fiveHourPct: null, weeklyPct: null },
-				{ fiveHour: false, weekly: false },
+				{ fiveHour: false, weekly: false, usageTracked: false },
 			],
 			zai: [
 				{ fiveHourPct: null, weeklyPct: null },
-				{ fiveHour: true, weekly: true },
+				{ fiveHour: true, weekly: true, usageTracked: true },
 			],
 			grok: [
 				{ fiveHourPct: null, weeklyPct: null },
-				{ fiveHour: false, weekly: true },
+				{ fiveHour: false, weekly: true, usageTracked: true },
 			],
 			openrouter: [
 				{ fiveHourPct: null, weeklyPct: null },
-				{ fiveHour: false, weekly: false },
+				{ fiveHour: false, weekly: false, usageTracked: false },
 			],
 		});
 	});
@@ -369,5 +377,35 @@ describe("account usage ceilings", () => {
 		} finally {
 			usageCache.delete("claude");
 		}
+	});
+	it("holds an untracked account on a ceiling left behind, but not on a window it lacks", async () => {
+		await db.setAccountUsageCeilings("codex-custom", {
+			fiveHourPct: 40,
+			weeklyPct: 40,
+		});
+		const config = {
+			getUsageThrottlingFiveHourEnabled: () => false,
+			getUsageThrottlingWeeklyEnabled: () => false,
+			getPayloadRetentionMs: () => 24 * HOUR,
+		} as unknown as Config;
+		const list = (await (
+			await createAccountsListHandler(db, config)()
+		).json()) as AccountResponse[];
+		const account = list.find((a) => a.id === "codex-custom");
+		expect(account?.usageCeilingCapabilities).toEqual({
+			fiveHour: false,
+			weekly: false,
+			usageTracked: false,
+		});
+		expect(account?.usageCeilingHolds).toEqual([
+			{
+				axis: "weekly",
+				family: null,
+				reason: "usage_unknown",
+				ceilingPct: 40,
+				utilizationPct: null,
+				resetAt: null,
+			},
+		]);
 	});
 });

@@ -18,7 +18,6 @@ import { api } from "../../api";
 import {
 	type AccountStatus,
 	deriveAccountStatus,
-	formatResetTime,
 } from "../../lib/account-status";
 import { randomUUID } from "../../lib/uuid";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
@@ -401,10 +400,7 @@ function UsageCeilingHoldChip({
 			</StatusChip>
 		);
 	}
-	const until =
-		hold.untilMs === null
-			? null
-			: formatResetTime(new Date(hold.untilMs).toISOString());
+	const until = hold.untilLabel;
 	return (
 		<StatusChip
 			className="bg-warning/15 text-warning-strong"
@@ -633,8 +629,8 @@ export function AccountStatusChips({
 						hold.reason === "usage_unknown"
 							? `The ${formatFamilyLabel(hold.family)} weekly window has a usage ceiling and no usable reading, so ${formatFamilyLabel(hold.family)} requests are held until one arrives.`
 							: `The ${formatFamilyLabel(hold.family)} weekly window reached this account's usage ceiling${
-									hold.untilMs !== null
-										? `; ${formatFamilyLabel(hold.family)} requests are held until it resets on ${formatResetTime(new Date(hold.untilMs).toISOString())}`
+									hold.untilLabel !== null
+										? `; ${formatFamilyLabel(hold.family)} requests are held until it resets on ${hold.untilLabel}`
 										: ""
 								}.`
 					} Other model families keep routing to this account.`}
