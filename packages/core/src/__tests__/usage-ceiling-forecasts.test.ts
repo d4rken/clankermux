@@ -642,6 +642,63 @@ describe("the runway with the ceiling evidence routing reads", () => {
 		});
 	});
 
+	/** {@link source} whose poll reads `fiveHourPct` and `weeklyPct`. */
+	function polled(
+		axes: UsageAxisEvidence[],
+		fiveHourPct: number,
+		weeklyPct: number,
+	): RunwayAccountSource {
+		const base = source(axes);
+		return {
+			...base,
+			usageData: {
+				...(base.usageData as object),
+				five_hour: {
+					utilization: fiveHourPct,
+					resets_at: new Date(fiveHourReset).toISOString(),
+				},
+				seven_day: {
+					utilization: weeklyPct,
+					resets_at: new Date(weeklyReset).toISOString(),
+				},
+			} as never,
+		};
+	}
+
+	it("names a window once when the poll and the ceiling both find it spent", () => {
+		const held = polled(
+			[axis({ axis: "five_hour" }), axis({ axis: "weekly", utilization: 65 })],
+			40,
+			65,
+		);
+		const outcome = run(held);
+		expect(outcome.kind).toBe("out-now");
+		if (outcome.kind !== "out-now") return;
+		expect(outcome.causes).toEqual([
+			{ accountId: "a", windowKind: "seven_day" },
+		]);
+	});
+
+	it("keeps a dated hold while another window is still learning", () => {
+		const held = polled(
+			[
+				axis({ axis: "five_hour", utilization: 0 }),
+				axis({ axis: "weekly" }),
+				axis({ axis: "weekly_oauth_apps", utilization: 61 }),
+			],
+			0,
+			30,
+		);
+		const outcome = run(held);
+		expect(outcome.kind).toBe("out-now");
+		if (outcome.kind !== "out-now") return;
+		expect(outcome.causes).toEqual([
+			{ accountId: "a", windowKind: "seven_day_oauth_apps" },
+		]);
+		expect(outcome.learningAccountIds).toEqual(["a"]);
+		expect(outcome.unprojectableAccountIds).toEqual(["a"]);
+	});
+
 	function unknownAxis(
 		which: UsageAxisEvidence["axis"],
 		family?: UsageAxisEvidence["family"],
@@ -657,4 +714,86 @@ describe("the runway with the ceiling evidence routing reads", () => {
 			freshForMs: 10 * MIN,
 		};
 	}
+});
+
+describe("a ceiling hold on an account with a learning window", () => {
+	const learningHeld = (untilMs: number): RunwayAccountInput => ({
+		accountId: "held",
+		unmetered: false,
+		windows: [
+			{
+				windowKind: "five_hour",
+				utilizationPct: 0,
+				resetsAtMs: NOW + 4 * HOUR,
+				windowStartMs: NOW - HOUR,
+				prediction: null,
+			},
+		],
+		ceilingHolds: [{ windowKind: "seven_day_oauth_apps", untilMs }],
+	});
+	// 5h at 45% resetting in 30 minutes, filling at 20 %/h to a 60% target:
+	// the next cycle reaches it at NOW+3.5h and is dead until NOW+5.5h.
+	const projecting: RunwayAccountInput = {
+		accountId: "projecting",
+		unmetered: false,
+		windows: [
+			{
+				windowKind: "five_hour",
+				utilizationPct: 45,
+				resetsAtMs: NOW + 30 * MIN,
+				windowStartMs: NOW - 4.5 * HOUR,
+				prediction: prediction({
+					slopePerHour: 20,
+					etaExhaustMs: NOW + 2.75 * HOUR,
+					resetsAtMs: NOW + 30 * MIN,
+				}),
+				targetPct: 60,
+			},
+		],
+	};
+	const run = (accounts: RunwayAccountInput[], now = NOW) =>
+		computeCapacityRunway(accounts, now, 2 * DAY, { probePaceMargin: false });
+
+	it("projects nothing for the account once the hold ends", () => {
+		const outcome = run([learningHeld(NOW + 2 * HOUR), projecting]);
+		expect(outcome.kind).toBe("runway");
+		if (outcome.kind !== "runway") return;
+		expect(outcome.exhaustsAtMs).toBe(NOW + 3.5 * HOUR);
+		expect(outcome.causes).toEqual([
+			{ accountId: "projecting", windowKind: "five_hour" },
+		]);
+		expect(outcome.learningAccountIds).toEqual(["held"]);
+	});
+
+	it("names the hold while it still covers the run-out", () => {
+		const outcome = run([learningHeld(NOW + 4 * HOUR), projecting]);
+		expect(outcome.kind).toBe("runway");
+		if (outcome.kind !== "runway") return;
+		expect(outcome.causes).toEqual([
+			{ accountId: "held", windowKind: "seven_day_oauth_apps" },
+			{ accountId: "projecting", windowKind: "five_hour" },
+		]);
+	});
+
+	it("is unknown again after the hold has passed", () => {
+		const outcome = run([learningHeld(NOW + 2 * HOUR)], NOW + 3 * HOUR);
+		expect(outcome).toEqual({ kind: "unknown", learningAccountIds: ["held"] });
+	});
+
+	it("reads no window from a hold alone", () => {
+		const unread: RunwayAccountInput = {
+			accountId: "held",
+			unmetered: false,
+			windows: [],
+			ceilingHolds: [{ windowKind: "five_hour", untilMs: NOW + 2 * HOUR }],
+		};
+		const now = run([unread]);
+		expect(now.kind).toBe("out-now");
+		if (now.kind !== "out-now") return;
+		expect(now.causes).toEqual([
+			{ accountId: "held", windowKind: "five_hour" },
+		]);
+		expect(now.unprojectableAccountIds).toEqual(["held"]);
+		expect(run([unread], NOW + 3 * HOUR)).toEqual({ kind: "unknown" });
+	});
 });

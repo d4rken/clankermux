@@ -675,7 +675,9 @@ export interface RunwayAccountInput {
 	/**
 	 * Windows a usage ceiling holds the account on now, each dead from now
 	 * until `untilMs`, on top of whatever the windows themselves project: the
-	 * account is unavailable until then and contributes again after.
+	 * account is unavailable until then and contributes again after, as far as
+	 * its windows project. With a window unreadable or learning it stays
+	 * unprojectable, held until then and unknown after.
 	 */
 	ceilingHolds?: readonly RunwayCeilingHold[];
 	/**
@@ -1470,12 +1472,13 @@ function buildPool(
 				windowIntervals.push(...intervals);
 			}
 		}
-		// A hold is a fact about now, so it reads and it is never paced.
+		// A hold is a fact about now, so it is never paced. It says nothing about
+		// the account once it ends.
+		const holdIntervals: WindowDeadInterval[] = [];
 		for (const hold of account.ceilingHolds ?? []) {
-			readable = true;
 			const endMs = Math.min(hold.untilMs, horizonEndMs);
 			if (endMs > now) {
-				windowIntervals.push({
+				holdIntervals.push({
 					windowKind: hold.windowKind,
 					startMs: now,
 					endMs,
@@ -1483,18 +1486,23 @@ function buildPool(
 			}
 		}
 
-		if (!readable) {
-			unprojectableAccountIds.push(account.accountId);
-			continue;
-		}
-
 		// The intervals collected from this account's CONFIDENT windows are
 		// discarded along with it — a partial constraint set is not a bound.
-		if (learning) {
+		if (!readable || learning) {
 			unprojectableAccountIds.push(account.accountId);
-			learningAccountIds.push(account.accountId);
+			if (learning) learningAccountIds.push(account.accountId);
+			// Held now and unprojectable after: dead for the whole horizon, as an
+			// excluded account is, but naming only the holds as causes.
+			if (holdIntervals.length > 0) {
+				pooled.push({
+					accountId: account.accountId,
+					windowIntervals: holdIntervals,
+					union: [{ startMs: now, endMs: horizonEndMs }],
+				});
+			}
 			continue;
 		}
+		windowIntervals.push(...holdIntervals);
 
 		if (bank !== null && weeklyIntervals.length > 0) {
 			const applied = applyResetCreditsToWeeklyIntervals(
@@ -1560,8 +1568,12 @@ function firstAllOut(
 
 		const causes: RunwayCause[] = [];
 		for (const account of pooled) {
+			// A window projected spent and held at its ceiling is one cause.
+			const named = new Set<string>();
 			for (const interval of account.windowIntervals) {
+				if (named.has(interval.windowKind)) continue;
 				if (interval.startMs <= t && t < interval.endMs) {
+					named.add(interval.windowKind);
 					causes.push({
 						accountId: account.accountId,
 						windowKind: interval.windowKind,
