@@ -167,6 +167,19 @@ function resolvePaceEndMs(
 }
 
 /**
+ * The utilization a window is projected or paced to: a usage ceiling in
+ * (0, 100], else 100.
+ */
+export function windowTargetPct(targetPct: number | null | undefined): number {
+	return targetPct != null &&
+		Number.isFinite(targetPct) &&
+		targetPct > 0 &&
+		targetPct <= 100
+		? targetPct
+		: 100;
+}
+
+/**
  * Where a window's utilization would sit (0-100) if it were burned perfectly
  * evenly — pure clock arithmetic, no forecasting. This positions the pace tick
  * on dashboard usage bars and is the pace baseline the proactive usage
@@ -175,7 +188,8 @@ function resolvePaceEndMs(
  * has no known duration.
  *
  * `budgetEndMs` moves the 100% point earlier for weekly-paced windows; see
- * {@link resolvePaceEndMs}.
+ * {@link resolvePaceEndMs}. `targetPct` is where the line ends instead of 100:
+ * the account's usage ceiling.
  */
 export function computeExpectedPct(
 	resetMs: number,
@@ -183,6 +197,7 @@ export function computeExpectedPct(
 	now: number,
 	windowDurationMs?: number,
 	budgetEndMs?: number | null,
+	targetPct?: number | null,
 ): number | null {
 	if (!Number.isFinite(resetMs)) return null;
 	const startMs = computeWindowStartMs(resetMs, window, windowDurationMs);
@@ -191,7 +206,8 @@ export function computeExpectedPct(
 	const durationMs = endMs - startMs;
 	if (durationMs <= 0) return null;
 	const elapsedMs = now - startMs;
-	return Math.min(100, Math.max(0, (elapsedMs / durationMs) * 100));
+	const target = windowTargetPct(targetPct);
+	return Math.min(target, Math.max(0, (elapsedMs / durationMs) * target));
 }
 
 /**
@@ -207,6 +223,7 @@ export function computeExpectedPct(
  * report one per reading; see {@link computeWindowStartMs}. `budgetEndMs`
  * paces a weekly-paced window to an earlier budget end, and then caps the
  * resume at that end rather than the reset; see {@link resolvePaceEndMs}.
+ * `targetPct` paces to a usage ceiling instead of 100.
  */
 export function computeThrottleResumeAt(
 	resetMs: number,
@@ -215,6 +232,7 @@ export function computeThrottleResumeAt(
 	now: number,
 	windowDurationMs?: number,
 	budgetEndMs?: number | null,
+	targetPct?: number | null,
 ): number | null {
 	if (!Number.isFinite(resetMs) || resetMs <= now) return null;
 	const startMs = computeWindowStartMs(resetMs, window, windowDurationMs);
@@ -227,13 +245,14 @@ export function computeThrottleResumeAt(
 		now,
 		windowDurationMs,
 		budgetEndMs,
+		targetPct,
 	);
 	if (expectedPct === null || utilizationPct <= expectedPct) return null;
 
 	const endMs = resolvePaceEndMs(resetMs, window, startMs, now, budgetEndMs);
 	const durationMs = endMs - startMs;
 	const resumeAt = Math.min(
-		startMs + (utilizationPct / 100) * durationMs,
+		startMs + (utilizationPct / windowTargetPct(targetPct)) * durationMs,
 		endMs,
 	);
 	return resumeAt > now ? resumeAt : null;

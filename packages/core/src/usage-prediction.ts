@@ -1,4 +1,5 @@
 import type { PredictionPoint, UsagePrediction } from "@clankermux/types";
+import { windowTargetPct } from "./throttle-utils";
 
 const HOUR_MS = 3_600_000;
 const MIN_POINTS = 3;
@@ -99,10 +100,15 @@ export function splitSeries(
  * gating. It is provider-agnostic: callers pass a normalized
  * `PredictionPoint[]` (epoch-ms `t`, 0-100 `utilization`, nullable `resetsAt`)
  * regardless of the underlying provider or window.
+ *
+ * `targetPct` projects to a usage ceiling instead of 100; the result states it
+ * as `targetPct`. `predictedAtReset` stays a utilization either way.
  */
 export function computeUsagePrediction(
 	points: PredictionPoint[],
+	targetPct: number = LIMIT,
 ): UsagePrediction {
+	const target = windowTargetPct(targetPct);
 	const sorted = [...points].sort((a, b) => a.t - b.t);
 	const latest = sorted.length ? sorted[sorted.length - 1] : null;
 	const resetsAtMs = latest ? latest.resetsAt : null;
@@ -113,13 +119,14 @@ export function computeUsagePrediction(
 		resetsAtMs,
 		willExhaustBeforeReset: false,
 		lowConfidence: false,
+		...(target < LIMIT ? { targetPct: target } : {}),
 	};
-	// Already at/over the cap (overage). No forward extrapolation.
-	if (latest && latest.utilization >= LIMIT) {
+	// Already at/over the target (overage). No forward extrapolation.
+	if (latest && latest.utilization >= target) {
 		return {
 			...base,
 			etaExhaustMs: latest.t,
-			predictedAtReset: LIMIT,
+			predictedAtReset: Math.min(LIMIT, latest.utilization),
 			willExhaustBeforeReset: true,
 			state: "exhausted",
 		};
@@ -169,7 +176,7 @@ export function computeUsagePrediction(
 	const predictedAtReset =
 		!lowConfidence && rawAtReset != null ? clamp(rawAtReset, 0, LIMIT) : null;
 	const willExhaustBeforeReset =
-		!lowConfidence && rawAtReset != null && rawAtReset >= LIMIT;
+		!lowConfidence && rawAtReset != null && rawAtReset >= target;
 	if (a <= 0) {
 		return {
 			...base,
@@ -182,7 +189,7 @@ export function computeUsagePrediction(
 	}
 	const etaExhaustMs = lowConfidence
 		? null
-		: Math.round(last.t + ((LIMIT - currentUsage) / a) * HOUR_MS);
+		: Math.round(last.t + ((target - currentUsage) / a) * HOUR_MS);
 	return {
 		...base,
 		slopePerHour,

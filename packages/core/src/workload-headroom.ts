@@ -24,6 +24,7 @@ import {
 import type { ModelFamily } from "./model-mappings";
 import { compareServableClasses, servableClassFor } from "./pool-classes";
 import { classifyScopedFamilyEvidence } from "./scoped-family-evidence";
+import { windowTargetPct } from "./throttle-utils";
 
 /**
  * "Can I add another agent of THIS kind of work?", answered per workload rather
@@ -212,12 +213,12 @@ export interface WorkloadHeadroomRow {
 	 * their own as the window accumulates evidence.
 	 */
 	learningAccountIds: string[];
-	/** Of the eligible ones, those already at or past 100% on any pooled window. */
+	/**
+	 * Of the eligible ones, those already at or past the target (100%, or the
+	 * usage ceiling) on any pooled window.
+	 */
 	spentAccountIds: string[];
 }
-
-/** Utilization at or above which a window counts as already spent. */
-const SPENT_THRESHOLD_PCT = 100;
 
 /**
  * Accounts that cannot serve this workload right now, over ANY of the windows
@@ -257,7 +258,7 @@ function spentAccountIds(
 		.filter((input) =>
 			input.windows.some(
 				(window) =>
-					window.utilizationPct >= SPENT_THRESHOLD_PCT &&
+					window.utilizationPct >= windowTargetPct(window.targetPct) &&
 					!(window.windowKind === "seven_day" && revivedNow(input)),
 			),
 		)
@@ -303,6 +304,7 @@ export function projectionBasisFor(
 				lifetimeConfidence: window.lifetimeConfidence,
 				observedAtMs: window.observedAtMs,
 				anchor: window.anchor,
+				targetPct: window.targetPct,
 			},
 			now,
 		);

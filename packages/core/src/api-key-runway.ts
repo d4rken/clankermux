@@ -6,6 +6,7 @@ import type {
 	RunwayKeyEntry,
 	RunwayOutcome,
 	UsageBurnAnchor,
+	UsageCeilings,
 } from "@clankermux/types";
 import { isAccountAllowedByPin, type RoutingPin } from "./api-key-pin";
 import {
@@ -113,6 +114,11 @@ export interface RunwayAccountSource {
 	 * cache and the account's auto-apply opt-ins; absent → no credits modeled.
 	 */
 	codexResetCredits?: RunwayResetCreditBank | null;
+	/**
+	 * The account's usage ceilings. A ceilinged window is projected to its
+	 * ceiling rather than to 100%: past it the account serves nothing.
+	 */
+	usageCeilings?: UsageCeilings | null;
 }
 
 /**
@@ -363,7 +369,15 @@ function scopedWeeklyWindowFor(
 		lifetimeConfidence: undefined,
 		observedAtMs: account.usageObservedAtMs ?? null,
 		anchor: null,
+		...targetFor(account.usageCeilings?.weeklyPct),
 	};
+}
+
+/** A window's `targetPct` for a ceiling, or nothing without one. */
+function targetFor(
+	ceilingPct: number | null | undefined,
+): Pick<RunwayWindowInput, "targetPct"> {
+	return ceilingPct != null ? { targetPct: ceilingPct } : {};
 }
 
 function windowInput(
@@ -438,7 +452,11 @@ export function toRunwayAccountInput(
 			observedAtMs,
 			account.burnAnchors?.fiveHour ?? null,
 		);
-		if (window) windows.push(window);
+		if (window)
+			windows.push({
+				...window,
+				...targetFor(account.usageCeilings?.fiveHourPct),
+			});
 	}
 	if (hasSevenDay) {
 		const window = windowInput(
@@ -454,7 +472,11 @@ export function toRunwayAccountInput(
 			// degrades back to the amber-capped now-anchored estimate.
 			"full",
 		);
-		if (window) windows.push(window);
+		if (window)
+			windows.push({
+				...window,
+				...targetFor(account.usageCeilings?.weeklyPct),
+			});
 	}
 	if (hasDaily) {
 		// No prediction and no anchor: the daily window is not recorded into

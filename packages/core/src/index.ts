@@ -366,6 +366,7 @@ export {
 	FIXED_WINDOW_DURATION_MS,
 	isWeeklyPacedWindow,
 	type SupportedWindow,
+	windowTargetPct,
 } from "./throttle-utils";
 export {
 	type AccountTier,
