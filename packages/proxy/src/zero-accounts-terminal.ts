@@ -628,9 +628,19 @@ export async function resolveZeroAccountsOutcome(
 			// gate. If it could hold this request once the ceiling lifts, the
 			// request is not too large for the pool and the size 400 must not
 			// answer for it. Read now: the hold and the relaxation can add one.
-			const ceilingHeldCouldFit = gates.usageCeilingExcludedAccounts.some(
-				({ account }) => gates.fitsContextUnmargined(account),
-			);
+			// Selection may have dropped one for a cooldown before any gate
+			// saw its ceiling; the precedence below decides which of the two
+			// it waits on.
+			const ceilingHeldCouldFit =
+				gates.usageCeilingExcludedAccounts.some(({ account }) =>
+					gates.fitsContextUnmargined(account),
+				) ||
+				selectionDropsFor(requestMeta).some(
+					({ account, reason }) =>
+						reason === "cooldown" &&
+						gates.fitsContextUnmargined(account) &&
+						gates.isUsageCeilingHeld(account),
+				);
 			if (relaxCandidates.length === 0 && !ceilingHeldCouldFit) {
 				// Assigned rather than returned: the recorder call below must run
 				// after this block's `finally` has stopped the idle re-arm.

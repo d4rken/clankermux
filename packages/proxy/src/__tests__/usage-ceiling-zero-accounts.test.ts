@@ -232,6 +232,26 @@ describe("the usage-ceiling 429 among the zero-accounts terminals", () => {
 		expect(labels(ctx)).toEqual(["context_window_exceeded"]);
 	});
 
+	it("answers the ceiling 429, not the size 400, when the fitting sibling was cooling and held from the start", async () => {
+		const codex = makeAccount({ name: "Codex", provider: "codex" });
+		const opus = makeAccount({
+			name: "Opus",
+			rate_limited_until: Date.now() + 10 * 60_000,
+			usage_ceiling_5h_pct: 60,
+		});
+		seedAnthropic(opus.id, 70);
+		const ctx = makeContext([codex, opus]);
+
+		const response = await callHandleProxy(sizedRequest(TOO_LARGE), ctx);
+
+		expect(sends).toEqual([]);
+		// Its ceiling lifts two hours from now, after the cooldown.
+		expect(isUsageCeilingResponse(response)).toBe(true);
+		const body = (await response.json()) as CeilingBody;
+		expect(body.error.excluded_accounts.map((e) => e.name)).toEqual(["Opus"]);
+		expect(labels(ctx)).toEqual(["usage_ceiling"]);
+	});
+
 	it("answers the ceiling 429 when every account the hold and the relaxation would try reached its ceiling meanwhile", async () => {
 		// The relaxation could send the request to the Codex account in full; the
 		// hold waits for Opus's short cooldown. Both reach their ceilings while
