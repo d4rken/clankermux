@@ -139,6 +139,24 @@ describe("CodexUsagePoller", () => {
 		expect(h.readCalls).toHaveLength(2);
 	});
 
+	it("reports the cadence an account is read on", async () => {
+		expect(h.poller.pollCadenceMs("acct-1")).toBeNull();
+		await h.poller.tick();
+		expect(h.poller.pollCadenceMs("acct-1")).toBe(IDLE_MS);
+		h.accounts[0].last_used = T0;
+		h.setNow(T0 + IDLE_MS);
+		await h.poller.tick();
+		expect(h.poller.pollCadenceMs("acct-1")).toBe(ACTIVE_MS);
+	});
+
+	it("reports no cadence for an account it skips for its endpoint", async () => {
+		const skipped = makeHarness([
+			makeAccount({ custom_endpoint: "https://example.test/v1/responses" }),
+		]);
+		await skipped.poller.tick();
+		expect(skipped.poller.pollCadenceMs("acct-1")).toBeNull();
+	});
+
 	it("skips the network read when real traffic already produced a fresh timed reading", async () => {
 		h.accounts[0].last_used = h.now() - 5_000;
 		h.setObservedAt("acct-1", h.now() - 10_000);

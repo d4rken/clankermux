@@ -1,0 +1,245 @@
+/**
+ * `PollingPolicy.prefersActiveCadence`: a per-account hook that holds a
+ * demand-aware poller on the active cadence (usage ceilings use it for a
+ * poll-only window near its ceiling), and `pollCadenceMs`, the cadence the
+ * poller is on. The global fetch is stubbed; nothing leaves the process.
+ */
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { mockFetch } from "@clankermux/test-support";
+import {
+	computeDemandAwareInterval,
+	computePollDelay,
+	IDLE_REFRESH_LEAD_MS,
+	type PollingPolicy,
+	USAGE_CACHE_TTL_MS,
+	usageCache,
+} from "../usage-fetcher";
+import { openUsageReadGapForEachTest } from "./open-usage-read-gap";
+
+openUsageReadGapForEachTest();
+
+const ACTIVE = 90_000;
+const NOW = 1_800_000_000_000;
+const IDLE_CAP = USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS;
+
+describe("holdActive in the pure cadence decision", () => {
+	it("outranks a cold account and fresh headers", () => {
+		expect(
+			computeDemandAwareInterval(
+				{ demandAware: true },
+				null,
+				ACTIVE,
+				NOW,
+				true,
+				true,
+			),
+		).toEqual({ intervalMs: ACTIVE, isIdle: false });
+	});
+
+	it("leaves failure backoff and retry-after in charge", () => {
+		const base = {
+			demandAware: true,
+			activeIntervalMs: ACTIVE,
+			lastActivityMs: null,
+			holdActive: true,
+			now: NOW,
+			jitterFraction: 0,
+		};
+		expect(
+			computePollDelay({ ...base, failures: 2, retryAfterMs: null }),
+		).toEqual({
+			delayMs: ACTIVE * 4,
+			isIdle: false,
+		});
+		expect(computePollDelay({ ...base, failures: 0, retryAfterMs: 7 })).toEqual(
+			{
+				delayMs: 7,
+				isIdle: false,
+			},
+		);
+		expect(
+			computePollDelay({ ...base, failures: 0, retryAfterMs: null }),
+		).toEqual({
+			delayMs: ACTIVE,
+			isIdle: false,
+		});
+	});
+
+	it("without it a cold account stays idle", () => {
+		expect(
+			computePollDelay({
+				demandAware: true,
+				activeIntervalMs: ACTIVE,
+				lastActivityMs: null,
+				failures: 0,
+				retryAfterMs: null,
+				now: NOW,
+				jitterFraction: 0,
+			}),
+		).toEqual({ delayMs: IDLE_CAP, isIdle: true });
+	});
+});
+
+describe("prefersActiveCadence on a live poller", () => {
+	const ids: string[] = [];
+	let fetchCalls = 0;
+	let fetchSpy: ReturnType<typeof spyOn>;
+	const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+	beforeEach(() => {
+		fetchCalls = 0;
+		fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+			mockFetch(async (input) => {
+				fetchCalls++;
+				if (
+					String(input instanceof Request ? input.url : input).includes("z.ai")
+				)
+					return Response.json({ success: true, data: { limits: [] } });
+				return new Response(
+					JSON.stringify({
+						five_hour: { utilization: 10, resets_at: null },
+						seven_day: { utilization: 20, resets_at: null },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}),
+		);
+	});
+	afterEach(() => {
+		for (const id of ids.splice(0)) usageCache.stopPolling(id);
+		fetchSpy.mockRestore();
+	});
+
+	const schedule = (id: string) =>
+		(
+			usageCache as unknown as {
+				pollSchedule: Map<string, { isIdle: boolean; wakeAt: number }>;
+			}
+		).pollSchedule.get(id);
+
+	function start(
+		label: string,
+		policy: Partial<PollingPolicy>,
+		provider = "anthropic",
+		activeMs = 40,
+	): string {
+		const id = `active-hook-${label}-${Date.now()}-${ids.length}`;
+		ids.push(id);
+		usageCache.startPolling(
+			id,
+			async () => "fake-token",
+			provider,
+			activeMs,
+			null,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			provider === "anthropic"
+				? { demandAware: true, idleIntervalMs: 100_000, ...policy }
+				: policy,
+		);
+		return id;
+	}
+
+	it("holds a cold account on the active cadence while the hook says so", async () => {
+		const asked: string[] = [];
+		const id = start("hold", {
+			prefersActiveCadence: (accountId) => {
+				asked.push(accountId);
+				return true;
+			},
+		});
+		await wait(200);
+		expect(fetchCalls).toBeGreaterThan(2);
+		expect(asked.every((a) => a === id)).toBe(true);
+		expect(usageCache.pollCadenceMs(id)).toBe(40);
+		expect(schedule(id)?.isIdle).toBe(false);
+	});
+
+	it("is asked again before every arm, so the account returns to idle", async () => {
+		let hold = true;
+		const id = start("release", { prefersActiveCadence: async () => hold });
+		await wait(100);
+		const whileHeld = fetchCalls;
+		expect(whileHeld).toBeGreaterThan(1);
+		hold = false;
+		await wait(100);
+		const afterRelease = fetchCalls;
+		await wait(150);
+		expect(fetchCalls).toBe(afterRelease);
+		expect(schedule(id)?.isIdle).toBe(true);
+		expect(usageCache.pollCadenceMs(id)).toBe(Math.min(100_000, IDLE_CAP));
+	});
+
+	it("a hook that throws or rejects holds nothing", async () => {
+		const thrown = start("throws", {
+			prefersActiveCadence: () => {
+				throw new Error("db down");
+			},
+		});
+		const rejected = start("rejects", {
+			prefersActiveCadence: () => Promise.reject(new Error("db down")),
+		});
+		await wait(150);
+		expect(fetchCalls).toBe(2);
+		expect(schedule(thrown)?.isIdle).toBe(true);
+		expect(schedule(rejected)?.isIdle).toBe(true);
+	});
+
+	describe("reconsiderPollCadence", () => {
+		it("moves a sleeping idle account onto the active cadence when the hook now says so", async () => {
+			let hold = false;
+			const id = start("reconsider", { prefersActiveCadence: () => hold });
+			await wait(60);
+			expect(fetchCalls).toBe(1);
+			expect(schedule(id)?.isIdle).toBe(true);
+
+			hold = true;
+			await usageCache.reconsiderPollCadence(id);
+			expect(schedule(id)?.isIdle).toBe(false);
+			await wait(150);
+			expect(fetchCalls).toBeGreaterThan(1);
+		});
+
+		it("leaves the idle timer alone when the hook still says idle", async () => {
+			const id = start("still-idle", { prefersActiveCadence: () => false });
+			await wait(60);
+			const before = schedule(id);
+			await usageCache.reconsiderPollCadence(id);
+			expect(schedule(id)).toBe(before);
+		});
+
+		it("does nothing without a hook or a poller", async () => {
+			const id = start("no-hook", {});
+			await wait(60);
+			const before = schedule(id);
+			await usageCache.reconsiderPollCadence(id);
+			expect(schedule(id)).toBe(before);
+			await usageCache.reconsiderPollCadence("never-polled");
+		});
+	});
+
+	describe("pollCadenceMs", () => {
+		it("a fixed-cadence poller reports its configured cadence", async () => {
+			const id = start("fixed", {}, "zai", 50);
+			await wait(30);
+			expect(usageCache.pollCadenceMs(id)).toBe(50);
+		});
+
+		it("a cold demand-aware account reports the clamped idle cadence", async () => {
+			const id = start("idle", { idleIntervalMs: 30 * 60_000 });
+			await wait(30);
+			expect(usageCache.pollCadenceMs(id)).toBe(IDLE_CAP);
+		});
+
+		it("is null once polling stops", async () => {
+			const id = start("stopped", {});
+			await wait(30);
+			expect(usageCache.pollCadenceMs(id)).not.toBeNull();
+			usageCache.stopPolling(id);
+			expect(usageCache.pollCadenceMs(id)).toBeNull();
+		});
+	});
+});

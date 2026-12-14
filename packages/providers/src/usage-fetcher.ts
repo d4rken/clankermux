@@ -225,6 +225,13 @@ export interface PollingPolicy {
 	) => Promise<void>;
 	/** An Anthropic reading shows a window at its limit that the last one did not. */
 	onAnthropicLimitReached?: (accountId: string) => void;
+	/**
+	 * Asked before each healthy poll is armed: true holds the account on the
+	 * active cadence whatever its activity or header freshness. A rejection
+	 * counts as false. See {@link UsageCache.reconsiderPollCadence} for a
+	 * change that should take effect before the next poll.
+	 */
+	prefersActiveCadence?: (accountId: string) => boolean | Promise<boolean>;
 }
 
 /**
@@ -245,7 +252,8 @@ export interface PollingPolicy {
  * faster than active" rule still holds while the schedule stays inside the TTL.
  *
  * `headerFresh` selects the idle cadence whatever the activity, marked
- * `headerFed` so the schedule can tell it from a cold account.
+ * `headerFed` so the schedule can tell it from a cold account. `holdActive`
+ * (`PollingPolicy.prefersActiveCadence`) outranks both.
  */
 export function computeDemandAwareInterval(
 	opts: Pick<
@@ -256,8 +264,10 @@ export function computeDemandAwareInterval(
 	activeIntervalMs: number,
 	now: number,
 	headerFresh = false,
+	holdActive = false,
 ): { intervalMs: number; isIdle: boolean; headerFed?: true } {
-	if (!opts.demandAware) return { intervalMs: activeIntervalMs, isIdle: false };
+	if (!opts.demandAware || holdActive)
+		return { intervalMs: activeIntervalMs, isIdle: false };
 	const idleIntervalMs = Math.max(
 		activeIntervalMs,
 		Math.min(
@@ -310,6 +320,8 @@ export function computePollDelay(params: {
 	lastActivityMs: number | null;
 	/** The account's routing view is being kept fresh by response headers. */
 	headerFresh?: boolean;
+	/** `PollingPolicy.prefersActiveCadence` answered true. */
+	holdActive?: boolean;
 	failures: number;
 	retryAfterMs: number | null;
 	now: number;
@@ -332,6 +344,7 @@ export function computePollDelay(params: {
 		params.activeIntervalMs,
 		params.now,
 		params.headerFresh,
+		params.holdActive,
 	);
 	const fraction = isIdle
 		? idleJitterFraction(params.jitterFraction)
@@ -1455,6 +1468,9 @@ class UsageCache {
 			headerFed?: true;
 		}
 	>();
+	// The healthy cadence the account was last armed on (see pollCadenceMs).
+	// Kept while a backoff timer runs, since a backoff is not a cadence.
+	private pollCadences = new Map<string, number>();
 	private anthropicReadStore: AnthropicUsageReadStore | null = null;
 	// Kept across stopPolling: restarting an account's poller must not reopen
 	// its read gap.
@@ -1539,7 +1555,10 @@ class UsageCache {
 		// observed yet (cold start, e.g. just after a restart) do we consult the
 		// injected live resolver — async, so guarded before arming.
 		const mapActivity = this.lastActivityAt.get(accountId);
-		if (mapActivity !== undefined || !policy?.getLastActivityMs) {
+		const resolveActivity =
+			mapActivity === undefined ? policy?.getLastActivityMs : undefined;
+		const prefersActiveCadence = policy?.prefersActiveCadence;
+		if (!resolveActivity && !prefersActiveCadence) {
 			this.armNextPoll(
 				accountId,
 				tokenProvider,
@@ -1552,8 +1571,21 @@ class UsageCache {
 			);
 			return;
 		}
-		Promise.resolve(policy.getLastActivityMs(accountId))
-			.then((resolved) =>
+		// Resolver failure → treat as unknown activity → idle cadence (safe:
+		// reduces pressure on the shared bucket). A failed cadence hook holds
+		// nothing.
+		const activity = resolveActivity
+			? Promise.resolve()
+					.then(() => resolveActivity(accountId))
+					.catch(() => null)
+			: Promise.resolve(null);
+		const holdActive = prefersActiveCadence
+			? Promise.resolve()
+					.then(() => prefersActiveCadence(accountId))
+					.catch(() => false)
+			: Promise.resolve(false);
+		Promise.all([activity, holdActive])
+			.then(([resolved, hold]) =>
 				this.armAfterResolve(
 					accountId,
 					tokenProvider,
@@ -1562,31 +1594,25 @@ class UsageCache {
 					provider,
 					customEndpoint,
 					resolved ?? null,
+					hold === true,
 				),
 			)
-			.catch(() =>
-				// Resolver failure → treat as unknown activity → idle cadence (safe:
-				// reduces pressure on the shared bucket).
-				this.armAfterResolve(
-					accountId,
-					tokenProvider,
-					generation,
-					baseIntervalMs,
-					provider,
-					customEndpoint,
-					null,
+			.catch((error) =>
+				log.error(
+					`Failed to arm the next usage poll for account ${accountId}`,
+					error,
 				),
 			);
 	}
 
 	/**
 	 * Arm the next poll after the (possibly async) cold-start activity resolver
-	 * settled. Generation-guarded: a stopPolling()/restart during the await bumps
-	 * (or clears) the generation, so a superseded resolver bails even if the caller
-	 * reused the same tokenProvider reference (which would defeat the identity
-	 * guard). The tokenProvider identity guard and the pollTimeouts presence check
-	 * remain as belt-and-suspenders (the latter avoids double-arming if a timer was
-	 * armed during the await).
+	 * and cadence hook settled. Generation-guarded: a stopPolling()/restart
+	 * during the await bumps (or clears) the generation, so a superseded resolver
+	 * bails even if the caller reused the same tokenProvider reference (which
+	 * would defeat the identity guard). The tokenProvider identity guard and the
+	 * pollTimeouts presence check remain as belt-and-suspenders (the latter
+	 * avoids double-arming if a timer was armed during the await).
 	 */
 	private armAfterResolve(
 		accountId: string,
@@ -1596,6 +1622,7 @@ class UsageCache {
 		provider: string | undefined,
 		customEndpoint: string | null | undefined,
 		resolved: number | null,
+		holdActive: boolean,
 	) {
 		if (this.pollGenerations.get(accountId) !== generation) return;
 		if (this.tokenProviders.get(accountId) !== tokenProvider) return;
@@ -1612,6 +1639,7 @@ class UsageCache {
 			customEndpoint,
 			null,
 			observed ?? resolved,
+			holdActive,
 		);
 	}
 
@@ -1630,6 +1658,7 @@ class UsageCache {
 		customEndpoint: string | null | undefined,
 		retryAfterMs: number | null,
 		lastActivityMs: number | null,
+		holdActive = false,
 	) {
 		// Generation guard: never arm a timer for a superseded poll loop.
 		if (this.pollGenerations.get(accountId) !== generation) return;
@@ -1641,19 +1670,37 @@ class UsageCache {
 		// refresh-before-expiry cap).
 		const jitterFraction = (Math.random() - 0.5) * 0.4;
 		const now = Date.now();
+		const headerFresh =
+			!!policy?.demandAware && this.isHeaderFed(accountId, activeBaseMs, now);
 		const { delayMs, isIdle, headerFed } = computePollDelay({
 			demandAware: policy?.demandAware,
 			idleIntervalMs: policy?.idleIntervalMs,
 			activityRecencyMs: policy?.activityRecencyMs,
 			activeIntervalMs: activeBaseMs,
 			lastActivityMs,
-			headerFresh:
-				!!policy?.demandAware && this.isHeaderFed(accountId, activeBaseMs, now),
+			headerFresh,
+			holdActive,
 			failures,
 			retryAfterMs,
 			now,
 			jitterFraction,
 		});
+		if (failures === 0 && retryAfterMs == null) {
+			const { intervalMs } = computeDemandAwareInterval(
+				policy ?? {},
+				lastActivityMs,
+				activeBaseMs,
+				now,
+				headerFresh,
+				holdActive,
+			);
+			this.pollCadences.set(
+				accountId,
+				policy?.demandAware
+					? Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS)
+					: intervalMs,
+			);
+		}
 
 		if (failures > 0) {
 			log.info(
@@ -1843,6 +1890,57 @@ class UsageCache {
 	}
 
 	/**
+	 * Ask the policy's `prefersActiveCadence` hook again now, rather than at the
+	 * next arm, and move an account sleeping on an idle timer onto the active
+	 * cadence if it says so. For a change the hook reads that the poll did not
+	 * make, such as a newly set usage ceiling. A pending wake sooner than one
+	 * active interval is kept, and an idle answer never pushes a wake out.
+	 */
+	async reconsiderPollCadence(
+		accountId: string,
+		now: number = Date.now(),
+	): Promise<void> {
+		const hook = this.pollingPolicies.get(accountId)?.prefersActiveCadence;
+		const sched = this.pollSchedule.get(accountId);
+		if (!hook || !sched?.isIdle) return;
+		if (sched.wakeAt - now <= sched.activeBaseMs * 1.2) return;
+		const generation = this.pollGenerations.get(accountId);
+		const tokenProvider = this.tokenProviders.get(accountId);
+		if (generation === undefined || !tokenProvider) return;
+		const hold = await Promise.resolve()
+			.then(() => hook(accountId))
+			.catch(() => false);
+		if (hold !== true) return;
+		// Only the timer this decision was about may be replaced.
+		if (this.pollGenerations.get(accountId) !== generation) return;
+		if (this.pollSchedule.get(accountId) !== sched) return;
+		const existing = this.pollTimeouts.get(accountId);
+		if (existing) clearTimeout(existing);
+		this.pollTimeouts.delete(accountId);
+		this.pollSchedule.delete(accountId);
+		this.armNextPoll(
+			accountId,
+			tokenProvider,
+			generation,
+			sched.activeBaseMs,
+			this.providerTypes.get(accountId),
+			this.customEndpoints.get(accountId),
+			null,
+			this.lastActivityAt.get(accountId) ?? null,
+			true,
+		);
+	}
+
+	/**
+	 * The healthy cadence (ms, before jitter) the account's poller was last
+	 * armed on, or null before its first healthy arm or without a poller. A
+	 * failure backoff leaves it at the cadence the backoff interrupted.
+	 */
+	pollCadenceMs(accountId: string): number | null {
+		return this.pollCadences.get(accountId) ?? null;
+	}
+
+	/**
 	 * An account-wide quota cooldown was just applied. Its header readings stop
 	 * counting: they are cleared and the epoch is reissued, so the headers of the
 	 * 429 that caused the cooldown (recorded when it is forwarded, under the
@@ -2007,6 +2105,7 @@ class UsageCache {
 		this.lastActivityAt.delete(accountId);
 		this.resolvedLastActivityAt.delete(accountId);
 		this.pollSchedule.delete(accountId);
+		this.pollCadences.delete(accountId);
 
 		// Default to 90s if not provided
 		const baseIntervalMs = intervalMs ?? 90000;
@@ -2318,6 +2417,7 @@ class UsageCache {
 			this.lastActivityAt.delete(accountId);
 			this.resolvedLastActivityAt.delete(accountId);
 			this.pollSchedule.delete(accountId);
+			this.pollCadences.delete(accountId);
 			// Drop the generation so any pending async resolver from this poller
 			// bails on the generation guard (and doesn't leak an entry).
 			this.pollGenerations.delete(accountId);

@@ -194,6 +194,25 @@ export class CodexUsagePoller {
 		}
 	}
 
+	/**
+	 * The cadence (ms, before jitter) the account is read on, or null while the
+	 * poller holds no schedule for it: not yet seen, no credentials, or an
+	 * endpoint the free read cannot serve. A failure backoff reports the active
+	 * cadence.
+	 */
+	pollCadenceMs(accountId: string): number | null {
+		const state = this.state.get(accountId);
+		if (!state) return null;
+		const now = this.now();
+		const { intervalMs } = computeDemandAwareInterval(
+			{ demandAware: true },
+			state.isIdle ? null : now,
+			this.deps.activeIntervalMs(),
+			now,
+		);
+		return Math.min(intervalMs, USAGE_CACHE_TTL_MS - IDLE_REFRESH_LEAD_MS);
+	}
+
 	private now(): number {
 		return this.deps.now?.() ?? Date.now();
 	}
