@@ -1705,8 +1705,7 @@ export const ADDITIVE_COLUMNS: ReadonlyArray<{
 		ddl: "ALTER TABLE requests ADD COLUMN cost_is_byok INTEGER",
 	},
 	// Which attribution tier produced the row's `project` (see
-	// ProjectAttributionSource): header / wd_primary / wd_plain / codex_cwd /
-	// session_inherited / session_ambiguous / none. NULL means something
+	// ProjectAttributionSource). NULL means something
 	// different from 'none': the row predates this column, or the request was
 	// never eligible for project attribution. Deliberately NOT backfilled — a
 	// guessed source would defeat the point of measuring attribution quality.

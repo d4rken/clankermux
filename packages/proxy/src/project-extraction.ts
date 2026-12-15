@@ -31,9 +31,11 @@ import type { SessionProjectCache } from "./session-project-cache";
  *   4. The operator-configured project roots applied to the working directory,
  *      which comes from an anchored label in the system prompt ("Primary
  *      working directory:" wins over plain "Working directory:" or Pi's
- *      "Current working directory:") or from a Codex-style `<cwd>…</cwd>` tag
- *      in the FIRST user message only. The
- *      recorded source says which of those supplied the path.
+ *      "Current working directory:"), then from a Codex-style `<cwd>` tag in
+ *      the FIRST user message only, and only when neither yields a usable
+ *      path, from a `<cwd>` block on its own lines in the top-level system
+ *      field (pi 1.8). The recorded source says which of those supplied the
+ *      path.
  *   5. Session inheritance: requests with no anchored signal (Claude Code
  *      sidechains, title generation, count_tokens) inherit the project last
  *      anchored by the same Claude Code session (`metadata.user_id` →
@@ -63,6 +65,13 @@ const WORKING_DIR_RE =
 
 // Codex environment context: <cwd>/path/to/project</cwd>
 const CODEX_CWD_RE = /<cwd>([^<]+)<\/cwd>/;
+
+// pi 1.8 renders the working directory as three lines of its own:
+//   <cwd>
+//   /home/u/projects/widget
+//   </cwd>
+const CWD_BLOCK_RE = /^<cwd>\r?\n([^<\r\n]+)\r?\n<\/cwd>$/m;
+const CWD_LINE_OPEN_RE = /^<cwd>/gm;
 
 // Per-chunk scan budget for the tier-3 user-message search.
 const CWD_SCAN_MAX_CHARS = 4096;
@@ -293,6 +302,7 @@ export type BodyProjectSource = Extract<
 	| "repo_root"
 	| "wd_primary"
 	| "wd_plain"
+	| "system_cwd"
 	| "codex_cwd"
 	| "none"
 >;
@@ -305,7 +315,7 @@ const NO_BODY_PROJECT = { project: null, source: "none" } as const;
 /** Which signal produced a candidate working directory. */
 type WorkingDirSource = Extract<
 	ProjectAttributionSource,
-	"wd_primary" | "wd_plain" | "codex_cwd"
+	"wd_primary" | "wd_plain" | "system_cwd" | "codex_cwd"
 >;
 
 interface WorkingDirCandidate {
@@ -350,7 +360,25 @@ function collectWorkingDirCandidates(
 		}
 	}
 
+	// Only when nothing else yielded a path, so a stray block in a Claude Code
+	// or Codex prompt can never outrank their own signals in any tier.
+	if (candidates.length === 0) {
+		const path = systemCwdBlock(body);
+		if (path) candidates.push({ path, source: "system_cwd" });
+	}
+
 	return candidates;
+}
+
+/**
+ * The path in the one `<cwd>` block of the top-level system field, or null.
+ * An inline mention (`Example: <cwd>/x</cwd>`) is prose and never counts; a
+ * second line-start tag, or one that is not a well-formed block, gives null.
+ */
+function systemCwdBlock(body: RequestJsonBody): string | null {
+	const text = collectTextContent(body.system).join("\n");
+	if ((text.match(CWD_LINE_OPEN_RE) ?? []).length !== 1) return null;
+	return pathFromCapture(text.match(CWD_BLOCK_RE)?.[1]);
 }
 
 /**
@@ -560,6 +588,7 @@ export type AnchoredProjectSource = Extract<
 	| "repo_root"
 	| "wd_primary"
 	| "wd_plain"
+	| "system_cwd"
 	| "codex_cwd"
 >;
 
@@ -569,6 +598,7 @@ const ANCHORED_SOURCES: ReadonlySet<string> = new Set<AnchoredProjectSource>([
 	"repo_root",
 	"wd_primary",
 	"wd_plain",
+	"system_cwd",
 	"codex_cwd",
 ]);
 

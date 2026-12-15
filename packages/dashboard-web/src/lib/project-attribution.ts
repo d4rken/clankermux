@@ -15,6 +15,7 @@ const SOURCE_LABELS: Record<ProjectAttributionSource, string> = {
 	repo_root: "repository root",
 	wd_primary: "primary working directory",
 	wd_plain: "working directory",
+	system_cwd: "system prompt <cwd> tag",
 	codex_cwd: "Codex working directory",
 	session_inherited: "inherited from session",
 	session_ambiguous: "ambiguous session",

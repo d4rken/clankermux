@@ -31,6 +31,7 @@ describe("projectAttributionChip", () => {
 			"wd_primary",
 			"wd_plain",
 			"codex_cwd",
+			"system_cwd",
 			"none",
 		] as const) {
 			expect(projectAttributionChip(source)).toBeNull();
@@ -48,6 +49,9 @@ describe("projectAttributionLabel", () => {
 		expect(projectAttributionLabel("wd_plain")).toBe("working directory");
 		expect(projectAttributionLabel("codex_cwd")).toBe(
 			"Codex working directory",
+		);
+		expect(projectAttributionLabel("system_cwd")).toBe(
+			"system prompt <cwd> tag",
 		);
 		expect(projectAttributionLabel("session_inherited")).toBe(
 			"inherited from session",
