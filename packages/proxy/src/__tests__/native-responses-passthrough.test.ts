@@ -192,6 +192,8 @@ const rawCodexSse = [
 	"",
 ].join("\n");
 
+const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+
 describe("native Codex stream failure routing", () => {
 	let originalFetch: typeof globalThis.fetch;
 	beforeEach(() => {
@@ -206,6 +208,16 @@ describe("native Codex stream failure routing", () => {
 		setCodexTransientHoldOverrideForTests(null);
 	});
 
+	// Hands `upstream` only the Codex backend's requests. Any other fetch the
+	// process makes mid-request gets a 404 and is neither counted nor sent.
+	function mockCodexUpstream(upstream: (auth: string) => Response) {
+		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+			if (!(input instanceof Request) || input.url !== CODEX_RESPONSES_URL)
+				return new Response(null, { status: 404 });
+			return upstream(input.headers.get("authorization") ?? "");
+		}) as never;
+	}
+
 	it("remembers an HTTP 503 after failing over within the request", async () => {
 		const first = makeCodexAccount({
 			id: crypto.randomUUID(),
@@ -217,8 +229,7 @@ describe("native Codex stream failure routing", () => {
 		});
 		const ctx = makeContext([first, second]);
 		const calls: string[] = [];
-		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-			const auth = (input as Request).headers.get("authorization") ?? "";
+		mockCodexUpstream((auth) => {
 			calls.push(auth);
 			return auth === "Bearer first"
 				? Response.json(
@@ -226,7 +237,7 @@ describe("native Codex stream failure routing", () => {
 						{ status: 503 },
 					)
 				: new Response(rawCodexSse);
-		}) as never;
+		});
 		for (let i = 0; i < 2; i++) {
 			const req = makeTranslatedRequest(makeNativeContext());
 			const res = await callHandleProxy(req, new URL(req.url), ctx);
@@ -278,11 +289,10 @@ describe("native Codex stream failure routing", () => {
 			const failedSse =
 				'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial output"}\n\n' +
 				`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-			globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-				const auth = (input as Request).headers.get("authorization") ?? "";
+			mockCodexUpstream((auth) => {
 				calls.push(auth);
 				return new Response(auth === "Bearer first" ? failedSse : rawCodexSse);
-			}) as never;
+			});
 
 			const req = makeTranslatedRequest(makeNativeContext());
 			const res = await callHandleProxy(req, new URL(req.url), ctx);
@@ -302,14 +312,14 @@ describe("native Codex stream failure routing", () => {
 		const account = makeCodexAccount({ id: crypto.randomUUID() });
 		const ctx = makeContext([account]);
 		let calls = 0;
-		globalThis.fetch = mock(async () => {
+		mockCodexUpstream(() => {
 			calls++;
 			return new Response(
 				calls === 1
 					? 'event: error\ndata: {"type":"error","error":{"type":"server_error"}}\n\n'
 					: rawCodexSse,
 			);
-		}) as never;
+		});
 		for (let i = 0; i < 2; i++) {
 			const req = makeTranslatedRequest(makeNativeContext());
 			const res = await callHandleProxy(req, new URL(req.url), ctx);
@@ -346,10 +356,10 @@ describe("native Codex stream failure routing", () => {
 			});
 			const ctx = makeContext([first, second]);
 			const calls: string[] = [];
-			globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-				calls.push((input as Request).headers.get("authorization") ?? "");
+			mockCodexUpstream((auth) => {
+				calls.push(auth);
 				return new Response(calls.length === 1 ? body : rawCodexSse);
-			}) as never;
+			});
 			for (let i = 0; i < 2; i++) {
 				const req = makeTranslatedRequest(makeNativeContext());
 				const res = await callHandleProxy(req, new URL(req.url), ctx);

@@ -99,6 +99,15 @@ function parseOutput(output: string) {
 	return { files, testsByFile, passes, failures, failedTests, problems };
 }
 
+// Bun 1.4.4 prints only failures when CLAUDECODE, AGENT or REPL_ID is set,
+// which would leave parseOutput no `(pass)` lines to collect.
+const {
+	CLAUDECODE: _claudeCode,
+	AGENT: _agent,
+	REPL_ID: _replId,
+	...CHILD_ENV
+} = process.env;
+
 function runCase(testCase: (typeof CASES)[number]) {
 	let proc: Bun.ReadableSyncSubprocess | undefined;
 	let spawnError: unknown;
@@ -111,7 +120,7 @@ function runCase(testCase: (typeof CASES)[number]) {
 				stderr: "pipe",
 				timeout: PROCESS_TIMEOUT_MS,
 				killSignal: "SIGKILL",
-				env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+				env: { ...CHILD_ENV, NO_COLOR: "1", FORCE_COLOR: "0" },
 			},
 		);
 	} catch (error) {
