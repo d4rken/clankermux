@@ -99,9 +99,14 @@ function parseOutput(output: string) {
 	return { files, testsByFile, passes, failures, failedTests, problems };
 }
 
-// Bun 1.4.4 prints only failures under CLAUDECODE=1, which would leave
-// parseOutput no `(pass)` lines to collect.
-const { CLAUDECODE: _agentMarker, ...CHILD_ENV } = process.env;
+// Bun 1.4.4 prints only failures when CLAUDECODE, AGENT or REPL_ID is set,
+// which would leave parseOutput no `(pass)` lines to collect.
+const {
+	CLAUDECODE: _claudeCode,
+	AGENT: _agent,
+	REPL_ID: _replId,
+	...CHILD_ENV
+} = process.env;
 
 function runCase(testCase: (typeof CASES)[number]) {
 	let proc: Bun.ReadableSyncSubprocess | undefined;
