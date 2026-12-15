@@ -99,6 +99,10 @@ function parseOutput(output: string) {
 	return { files, testsByFile, passes, failures, failedTests, problems };
 }
 
+// Bun 1.4.4 prints only failures under CLAUDECODE=1, which would leave
+// parseOutput no `(pass)` lines to collect.
+const { CLAUDECODE: _agentMarker, ...CHILD_ENV } = process.env;
+
 function runCase(testCase: (typeof CASES)[number]) {
 	let proc: Bun.ReadableSyncSubprocess | undefined;
 	let spawnError: unknown;
@@ -111,7 +115,7 @@ function runCase(testCase: (typeof CASES)[number]) {
 				stderr: "pipe",
 				timeout: PROCESS_TIMEOUT_MS,
 				killSignal: "SIGKILL",
-				env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+				env: { ...CHILD_ENV, NO_COLOR: "1", FORCE_COLOR: "0" },
 			},
 		);
 	} catch (error) {
