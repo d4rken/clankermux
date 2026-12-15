@@ -15,10 +15,13 @@ import { type CostSource, resolveCostSource } from "./request-cost";
  *  - `wd_plain`          — "Working directory:" or Pi's
  *                          "Current working directory:" system-prompt label
  *  - `codex_cwd`         — Codex `<cwd>…</cwd>` tag in the first user message
+ *  - `system_cwd`        — `<cwd>` block on its own lines in the top-level
+ *                          system field (pi 1.8), used only when no other
+ *                          working-directory signal yields a usable path
  *
- * The three path-derived labels above (`wd_primary`, `wd_plain`, `codex_cwd`)
- * say which SIGNAL supplied the working directory; the configured project
- * roots then decided which segment of it was the project.
+ * The path-derived labels above (`wd_primary`, `wd_plain`, `system_cwd`,
+ * `codex_cwd`) say which SIGNAL supplied the working directory; the configured
+ * project roots then decided which segment of it was the project.
  *
  *  - `session_inherited` — inherited from the session cache
  *  - `session_ambiguous` — the session seeded conflicting projects, so nothing
@@ -34,6 +37,7 @@ export type ProjectAttributionSource =
 	| "repo_root"
 	| "wd_primary"
 	| "wd_plain"
+	| "system_cwd"
 	| "codex_cwd"
 	| "session_inherited"
 	| "session_ambiguous"

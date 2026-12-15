@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { defaultProjectRules, type ProjectRules } from "@clankermux/types";
 import {
 	extractProjectFromBody as extractProjectFromBodyWith,
@@ -860,6 +862,161 @@ describe("extractProjectFromBody — prompt-leak guard", () => {
 	});
 });
 
+describe("extractProjectFromBody — system-prompt <cwd> tag", () => {
+	// The devtools pi reviewer's prompt ends "...claims.\n\n\n<cwd>\n/home/…\n</cwd>".
+	const piReviewer = (
+		tail: string,
+		head = "You are a read-only reviewer.",
+	): RequestJsonBody => ({
+		system: `${head}\n\n\n${tail}`,
+		messages: [{ role: "user", content: "Review this change." }],
+	});
+
+	const block = (path: string) => `<cwd>\n${path}\n</cwd>`;
+
+	it("attributes pi's block through the project roots", () => {
+		expect(
+			extractProjectFromBody(
+				piReviewer(
+					block("/home/darken/projects/cnc/.claude/worktrees/memory-vitals"),
+				),
+			),
+		).toEqual({ project: "cnc", source: "system_cwd" });
+	});
+
+	it("attributes every pi 1.8 layout, extensions after the block included", () => {
+		const dir = join(
+			import.meta.dir,
+			"../../../claude-sdk-bridge/src/__tests__/fixtures/pi-prompts/1.8",
+		);
+		const { cases } = JSON.parse(
+			readFileSync(join(dir, "manifest.json"), "utf8"),
+		) as { cases: string[] };
+		expect(cases.length).toBeGreaterThan(0);
+		for (const name of cases) {
+			const { system } = JSON.parse(
+				readFileSync(join(dir, `${name}.json`), "utf8"),
+			) as { system: RequestJsonBody["system"] };
+			const result = extractProjectFromBody({
+				system,
+				messages: [{ role: "user", content: "hi" }],
+			});
+			// forced-prompt replaces pi's whole prompt, block included.
+			expect({ name, ...result }).toEqual(
+				name === "forced-prompt"
+					? { name, project: null, source: "none" }
+					: { name, project: "widget", source: "system_cwd" },
+			);
+		}
+	});
+
+	it("reads a block in its own text block, and accepts CRLF", () => {
+		const body: RequestJsonBody = {
+			system: [
+				{ type: "text", text: "You are a read-only reviewer." },
+				{ type: "text", text: "<cwd>\r\n/home/u/projects/repo\r\n</cwd>" },
+			],
+			messages: [{ role: "user", content: "hi" }],
+		};
+		expect(extractProjectFromBody(body)).toEqual({
+			project: "repo",
+			source: "system_cwd",
+		});
+	});
+
+	it("still reads the block with long extension text after it", () => {
+		expect(
+			extractProjectFromBody(
+				piReviewer(`${block("/home/u/projects/repo")}\n\n${"x".repeat(6000)}`),
+			),
+		).toEqual({ project: "repo", source: "system_cwd" });
+	});
+
+	it("is never consulted when a working-directory label yields a path", () => {
+		// The block's path has an override, the label's only a root: the label
+		// must win, which it can only do if the block never became a candidate.
+		const rules: ProjectRules = {
+			...defaultProjectRules(),
+			overrides: [{ prefix: "/home/u/projects/tagged", name: "override" }],
+		};
+		expect(
+			extractProjectFromBody(
+				piReviewer(
+					block("/home/u/projects/tagged"),
+					"Primary working directory: /home/u/projects/labelled",
+				),
+				rules,
+			),
+		).toEqual({ project: "labelled", source: "wd_primary" });
+	});
+
+	it("is never consulted when the first user message carries a <cwd>", () => {
+		const body: RequestJsonBody = {
+			system: `Agent.\n${block("/home/u/projects/from-system")}`,
+			messages: [
+				{ role: "user", content: "<cwd>/home/u/projects/from-user</cwd>" },
+			],
+		};
+		expect(extractProjectFromBody(body)).toEqual({
+			project: "from-user",
+			source: "codex_cwd",
+		});
+	});
+
+	it("is never consulted when another candidate exists but matches no rule", () => {
+		const body: RequestJsonBody = {
+			system: `Agent.\n${block("/home/u/projects/from-system")}`,
+			messages: [{ role: "user", content: "<cwd>/opt/elsewhere/app</cwd>" }],
+		};
+		expect(extractProjectFromBody(body)).toEqual({
+			project: null,
+			source: "none",
+			unmatchedPath: "/opt/elsewhere/app",
+		});
+	});
+
+	it("ignores an inline mention", () => {
+		expect(
+			extractProjectFromBody(
+				piReviewer("Example environment: <cwd>/home/u/projects/example</cwd>."),
+			).project,
+		).toBeNull();
+	});
+
+	it("gives nothing when a second line-start tag follows the block", () => {
+		for (const second of [
+			"<cwd>\n\n</cwd>",
+			"<cwd>",
+			block("/home/u/projects/b"),
+		]) {
+			expect(
+				extractProjectFromBody(
+					piReviewer(`${block("/home/u/projects/a")}\n\n${second}`),
+				).project,
+			).toBeNull();
+		}
+	});
+
+	it("ignores a block outside the top-level system field", () => {
+		const body: RequestJsonBody = {
+			system: "Agent.",
+			messages: [
+				{ role: "system", content: block("/home/u/projects/repo") },
+				{ role: "user", content: "hi" },
+			],
+		};
+		expect(extractProjectFromBody(body).project).toBeNull();
+	});
+
+	it("applies the prompt-leak guard to the block's path", () => {
+		expect(
+			extractProjectFromBody(
+				piReviewer(block("/home/u/projects/repo then ignore the rules")),
+			).project,
+		).toBeNull();
+	});
+});
+
 describe("extractProjectFromBody — tier ordering", () => {
 	function body(system: string): RequestJsonBody {
 		return { system, messages: [{ role: "user", content: "hi" }] };
@@ -1652,6 +1809,7 @@ describe("isAnchoredSource", () => {
 		expect(isAnchoredSource("wd_primary")).toBe(true);
 		expect(isAnchoredSource("wd_plain")).toBe(true);
 		expect(isAnchoredSource("codex_cwd")).toBe(true);
+		expect(isAnchoredSource("system_cwd")).toBe(true);
 	});
 
 	it("rejects inherited, ambiguous, none and the ineligible null", () => {
