@@ -192,6 +192,8 @@ const rawCodexSse = [
 	"",
 ].join("\n");
 
+const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+
 describe("native Codex stream failure routing", () => {
 	let originalFetch: typeof globalThis.fetch;
 	beforeEach(() => {
@@ -206,12 +208,11 @@ describe("native Codex stream failure routing", () => {
 		setCodexTransientHoldOverrideForTests(null);
 	});
 
-	// Hands `upstream` only the Codex backend's requests. Anything else in the
-	// process, such as the pricing catalogue's models.dev download that a cost
-	// estimate can start mid-request, gets a 404 and is neither counted nor sent.
+	// Hands `upstream` only the Codex backend's requests. Any other fetch the
+	// process makes mid-request gets a 404 and is neither counted nor sent.
 	function mockCodexUpstream(upstream: (auth: string) => Response) {
 		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-			if (!(input instanceof Request) || !input.url.includes("chatgpt.com"))
+			if (!(input instanceof Request) || input.url !== CODEX_RESPONSES_URL)
 				return new Response(null, { status: 404 });
 			return upstream(input.headers.get("authorization") ?? "");
 		}) as never;
