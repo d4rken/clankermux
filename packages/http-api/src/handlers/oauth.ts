@@ -734,7 +734,7 @@ export function createAnthropicReauthInitHandler(
 				});
 
 				// Store session; use accountName field so callback can look it up by name
-				dbOps.createOAuthSession(
+				await dbOps.createOAuthSession(
 					flowResult.sessionId,
 					account.name,
 					flowResult.pkce.verifier,
@@ -845,7 +845,12 @@ export function createAnthropicReauthCallbackHandler(
 					flowData,
 				);
 
-				dbOps.deleteOAuthSession(sessionId);
+				// The login already succeeded; the session row expires on its own.
+				dbOps
+					.deleteOAuthSession(sessionId)
+					.catch((error) =>
+						log.warn("Failed to delete used OAuth session", error),
+					);
 
 				// Drop any stale refresh backoff/failure state so the just-installed
 				// token is used immediately instead of waiting out the backoff window
@@ -964,7 +969,7 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 
 				// Store custom endpoint and priority in session so the callback
 				// can forward them to oauthFlow.complete() when creating the account.
-				dbOps.createOAuthSession(
+				await dbOps.createOAuthSession(
 					flowResult.sessionId,
 					name,
 					flowResult.pkce.verifier,
@@ -1093,7 +1098,12 @@ export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 				);
 
 				// Clean up OAuth session from database
-				dbOps.deleteOAuthSession(sessionId);
+				// The login already succeeded; the session row expires on its own.
+				dbOps
+					.deleteOAuthSession(sessionId)
+					.catch((error) =>
+						log.warn("Failed to delete used OAuth session", error),
+					);
 
 				log.info(`Successfully added account '${name}' via OAuth`);
 
