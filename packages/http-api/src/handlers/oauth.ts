@@ -105,7 +105,7 @@ export function createQwenDeviceFlowInitHandler(dbOps: DatabaseOperations) {
 			qwenSessions.set(sessionId, { status: "pending", accountName: name });
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await pollQwenForToken(
 						deviceFlow.deviceCode,
@@ -264,7 +264,7 @@ export function createQwenReauthHandler(dbOps: DatabaseOperations) {
 			});
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await pollQwenForToken(
 						deviceFlow.deviceCode,
@@ -399,7 +399,7 @@ export function createCodexDeviceFlowInitHandler(dbOps: DatabaseOperations) {
 			codexSessions.set(sessionId, { status: "pending", accountName: name });
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await pollCodexForToken(
 						deviceFlow.deviceAuthId,
@@ -549,7 +549,7 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 			});
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await pollCodexForToken(
 						deviceFlow.deviceAuthId,
@@ -1266,7 +1266,7 @@ export function createGrokSubscriptionDeviceFlowInitHandler(
 			});
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await deps.poll(deviceFlow);
 
@@ -1431,7 +1431,7 @@ export function createGrokSubscriptionReauthHandler(
 			});
 
 			// Poll in background — do not await
-			(async () => {
+			void (async () => {
 				try {
 					const tokens = await deps.poll(deviceFlow);
 

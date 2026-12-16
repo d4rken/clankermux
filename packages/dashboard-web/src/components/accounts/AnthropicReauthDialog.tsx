@@ -137,7 +137,7 @@ export function AnthropicReauthDialog({
 									onChange={(e) => setCode(e.target.value)}
 									onKeyDown={(e) => {
 										if (e.key === "Enter" && code.trim()) {
-											handleComplete();
+											void handleComplete();
 										}
 									}}
 								/>

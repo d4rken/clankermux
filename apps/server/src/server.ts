@@ -618,7 +618,7 @@ function startUsagePollingWithRefresh(
 					`Retrying usage polling for account ${account.name} (attempt ${retryCount}/${MAX_RETRY_ATTEMPTS})`,
 				);
 				usagePollingRetryTimeouts.delete(account.id);
-				pollWithRefresh();
+				void pollWithRefresh();
 			}, delayMs);
 
 			// Track the timeout for cleanup
@@ -628,7 +628,7 @@ function startUsagePollingWithRefresh(
 
 	// Register the poller NOW; the boot stagger rides in as the policy's
 	// initialDelayMs (first fetch only), never as a registration delay.
-	pollWithRefresh();
+	void pollWithRefresh();
 }
 
 // Export for programmatic use
@@ -1719,7 +1719,7 @@ export default async function startServer(options?: {
 	}
 
 	// Log server startup (async)
-	getVersion().then((version) => {
+	void getVersion().then((version) => {
 		if (!serverInstance) return;
 		const protocol = tlsEnabled ? "https" : "http";
 		const displayHost = hostname === "0.0.0.0" ? "localhost" : hostname;

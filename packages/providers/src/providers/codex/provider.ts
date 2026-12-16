@@ -2141,7 +2141,7 @@ export class CodexProvider extends BaseProvider {
 			}
 		};
 
-		processEvents();
+		void processEvents();
 
 		return new Response(readable, {
 			status: response.status,

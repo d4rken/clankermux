@@ -1795,7 +1795,9 @@ async function forwardToClientInner(
 				);
 			}
 		}
-	})();
+	})().catch((error) =>
+		log.error(`Non-stream usage capture failed for ${requestId}`, error),
+	);
 
 	// Return the sanitized response
 	return clientResponse;

@@ -46,9 +46,9 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastFullSkipReason).toBeNull();
 	});
 
-	it("reflects ok status after recording a quick ok result", () => {
+	it("reflects ok status after recording a quick ok result", async () => {
 		const before = Date.now();
-		dbOps.recordIntegrityResult("quick", "ok");
+		await dbOps.recordIntegrityResult("quick", "ok");
 		const after = Date.now();
 
 		const s = dbOps.getIntegrityStatus();
@@ -59,8 +59,8 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastQuickCheckAt).toBeLessThanOrEqual(after);
 	});
 
-	it("reflects corrupt status with error message after a corrupt result", () => {
-		dbOps.recordIntegrityResult(
+	it("reflects corrupt status with error message after a corrupt result", async () => {
+		await dbOps.recordIntegrityResult(
 			"quick",
 			"corrupt",
 			"Page 42 has wrong btree type",
@@ -72,21 +72,25 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastQuickResult).toBe("corrupt");
 	});
 
-	it("clears corrupt after a quick ok when the corrupt was also a quick result", () => {
-		dbOps.recordIntegrityResult("quick", "corrupt", "some quick error");
-		dbOps.recordIntegrityResult("quick", "ok");
+	it("clears corrupt after a quick ok when the corrupt was also a quick result", async () => {
+		await dbOps.recordIntegrityResult("quick", "corrupt", "some quick error");
+		await dbOps.recordIntegrityResult("quick", "ok");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("ok");
 		expect(s.lastError).toBeNull();
 	});
 
-	it("STICKY: a quick ok does NOT clear a full corrupt", () => {
+	it("STICKY: a quick ok does NOT clear a full corrupt", async () => {
 		// Full check finds index/table inconsistency that quick_check can't see.
-		dbOps.recordIntegrityResult("full", "corrupt", "index has missing entry");
+		await dbOps.recordIntegrityResult(
+			"full",
+			"corrupt",
+			"index has missing entry",
+		);
 		// Six hours later, the quick check passes — that does NOT mean the
 		// full corruption is gone. The collapsed status must stay corrupt.
-		dbOps.recordIntegrityResult("quick", "ok");
+		await dbOps.recordIntegrityResult("quick", "ok");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("corrupt");
@@ -95,9 +99,9 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastError).toBe("index has missing entry");
 	});
 
-	it("a subsequent full ok clears full-check corruption", () => {
-		dbOps.recordIntegrityResult("full", "corrupt", "some error");
-		dbOps.recordIntegrityResult("full", "ok");
+	it("a subsequent full ok clears full-check corruption", async () => {
+		await dbOps.recordIntegrityResult("full", "corrupt", "some error");
+		await dbOps.recordIntegrityResult("full", "ok");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("ok");
@@ -105,16 +109,20 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastError).toBeNull();
 	});
 
-	it("a full ok also clears a lingering quick-corrupt (superset rule)", () => {
+	it("a full ok also clears a lingering quick-corrupt (superset rule)", async () => {
 		// integrity_check is a strict superset of quick_check, so a passing
 		// full check implies the DB is structurally sound. The collapsed
 		// status must not stay "corrupt" on the stale quick result alone —
 		// otherwise the dashboard banner would persist for up to 6 h after
 		// the operator fixed the underlying problem.
-		dbOps.recordIntegrityResult("quick", "corrupt", "page checksum wrong");
+		await dbOps.recordIntegrityResult(
+			"quick",
+			"corrupt",
+			"page checksum wrong",
+		);
 		expect(dbOps.getIntegrityStatus().status).toBe("corrupt");
 
-		dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "ok");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("ok");
@@ -125,7 +133,7 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(s.lastQuickError).toBeNull();
 	});
 
-	it("runningKind reflects the in-flight probe without overwriting collapsed status", () => {
+	it("runningKind reflects the in-flight probe without overwriting collapsed status", async () => {
 		const claimed = dbOps.markIntegrityCheckRunning("full");
 		expect(claimed).toBe(true);
 		const mid = dbOps.getIntegrityStatus();
@@ -135,14 +143,18 @@ describe("DatabaseOperations.getIntegrityStatus / recordIntegrityResult", () => 
 		expect(mid.status).toBe("unchecked");
 		expect(mid.runningKind).toBe("full");
 
-		dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "ok");
 		const done = dbOps.getIntegrityStatus();
 		expect(done.status).toBe("ok");
 		expect(done.runningKind).toBeNull();
 	});
 
-	it("a running recheck does NOT hide an existing corrupt status/banner (Fix C)", () => {
-		dbOps.recordIntegrityResult("full", "corrupt", "disk image is malformed");
+	it("a running recheck does NOT hide an existing corrupt status/banner (Fix C)", async () => {
+		await dbOps.recordIntegrityResult(
+			"full",
+			"corrupt",
+			"disk image is malformed",
+		);
 		expect(dbOps.getIntegrityStatus().status).toBe("corrupt");
 
 		// Starting a recheck must keep the corrupt status visible (the
@@ -185,12 +197,12 @@ describe("DatabaseOperations.recordIntegrityResult skipped outcomes", () => {
 		}
 	});
 
-	it("a full skipped after a full ok preserves the ok verdict and collapses to skipped", () => {
-		dbOps.recordIntegrityResult("full", "ok");
+	it("a full skipped after a full ok preserves the ok verdict and collapses to skipped", async () => {
+		await dbOps.recordIntegrityResult("full", "ok");
 		const okAt = dbOps.getIntegrityStatus().lastFullCheckAt;
 		expect(okAt).not.toBeNull();
 
-		dbOps.recordIntegrityResult(
+		await dbOps.recordIntegrityResult(
 			"full",
 			"skipped",
 			"worker timed out after 600000ms",
@@ -208,9 +220,9 @@ describe("DatabaseOperations.recordIntegrityResult skipped outcomes", () => {
 		expect(s.lastError).toBeNull();
 	});
 
-	it("a full skipped after a full corrupt keeps status corrupt (a skip never clears corruption)", () => {
-		dbOps.recordIntegrityResult("full", "corrupt", "index missing entry");
-		dbOps.recordIntegrityResult("full", "skipped", "worker timed out");
+	it("a full skipped after a full corrupt keeps status corrupt (a skip never clears corruption)", async () => {
+		await dbOps.recordIntegrityResult("full", "corrupt", "index missing entry");
+		await dbOps.recordIntegrityResult("full", "skipped", "worker timed out");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("corrupt");
@@ -220,16 +232,16 @@ describe("DatabaseOperations.recordIntegrityResult skipped outcomes", () => {
 		expect(s.lastFullSkipReason).toBe("worker timed out");
 	});
 
-	it("a fresh full corrupt verdict still sets status corrupt", () => {
-		dbOps.recordIntegrityResult("full", "corrupt", "boom");
+	it("a fresh full corrupt verdict still sets status corrupt", async () => {
+		await dbOps.recordIntegrityResult("full", "corrupt", "boom");
 		expect(dbOps.getIntegrityStatus().status).toBe("corrupt");
 	});
 
-	it("a full ok clears a prior quick skip", () => {
-		dbOps.recordIntegrityResult("quick", "skipped", "worker error");
+	it("a full ok clears a prior quick skip", async () => {
+		await dbOps.recordIntegrityResult("quick", "skipped", "worker error");
 		expect(dbOps.getIntegrityStatus().status).toBe("skipped");
 
-		dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "ok");
 
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("ok");
@@ -238,41 +250,41 @@ describe("DatabaseOperations.recordIntegrityResult skipped outcomes", () => {
 		expect(s.lastError).toBeNull();
 	});
 
-	it("a real verdict clears that kind's own skip reason", () => {
-		dbOps.recordIntegrityResult("full", "skipped", "timed out");
+	it("a real verdict clears that kind's own skip reason", async () => {
+		await dbOps.recordIntegrityResult("full", "skipped", "timed out");
 		expect(dbOps.getIntegrityStatus().lastFullSkipReason).toBe("timed out");
 
-		dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "ok");
 		expect(dbOps.getIntegrityStatus().lastFullSkipReason).toBeNull();
 	});
 
-	it("a skip does not advance lastCheckAt (verified completions only)", () => {
-		dbOps.recordIntegrityResult("full", "ok");
+	it("a skip does not advance lastCheckAt (verified completions only)", async () => {
+		await dbOps.recordIntegrityResult("full", "ok");
 		const checkedAt = dbOps.getIntegrityStatus().lastCheckAt;
 		expect(checkedAt).not.toBeNull();
 
-		dbOps.recordIntegrityResult("full", "skipped", "timed out");
+		await dbOps.recordIntegrityResult("full", "skipped", "timed out");
 		expect(dbOps.getIntegrityStatus().lastCheckAt).toBe(checkedAt);
 	});
 
-	it("defaults the skip reason when none is supplied", () => {
-		dbOps.recordIntegrityResult("quick", "skipped");
+	it("defaults the skip reason when none is supplied", async () => {
+		await dbOps.recordIntegrityResult("quick", "skipped");
 		const s = dbOps.getIntegrityStatus();
 		expect(s.status).toBe("skipped");
 		expect(s.lastQuickSkipReason).toBe("check could not complete");
 	});
 
-	it("a quick ok does NOT clear a lingering full skip; only a full ok does", () => {
+	it("a quick ok does NOT clear a lingering full skip; only a full ok does", async () => {
 		// Mirror of the sticky-corrupt asymmetry: a full skip means the full
 		// check couldn't complete, and a cheaper quick pass says nothing about
 		// the full check's domain (index/table cross-checks, FKs). So a quick
 		// ok must NOT resolve a lingering full skip — the surface stays amber
 		// until a full verdict actually lands.
-		dbOps.recordIntegrityResult("full", "ok");
-		dbOps.recordIntegrityResult("full", "skipped", "worker timed out");
+		await dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "skipped", "worker timed out");
 		expect(dbOps.getIntegrityStatus().status).toBe("skipped");
 
-		dbOps.recordIntegrityResult("quick", "ok");
+		await dbOps.recordIntegrityResult("quick", "ok");
 		const mid = dbOps.getIntegrityStatus();
 		expect(mid.status).toBe("skipped");
 		expect(mid.lastFullSkipReason).toBe("worker timed out");
@@ -280,7 +292,7 @@ describe("DatabaseOperations.recordIntegrityResult skipped outcomes", () => {
 		expect(mid.lastFullResult).toBe("ok");
 
 		// Only a full verdict clears the full skip and returns to green.
-		dbOps.recordIntegrityResult("full", "ok");
+		await dbOps.recordIntegrityResult("full", "ok");
 		const done = dbOps.getIntegrityStatus();
 		expect(done.status).toBe("ok");
 		expect(done.lastFullSkipReason).toBeNull();

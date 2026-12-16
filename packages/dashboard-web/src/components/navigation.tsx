@@ -138,12 +138,12 @@ export function Navigation() {
 	// biome-ignore lint/correctness/useExhaustiveDependencies: checkForUpdates is stable via useCallback
 	useEffect(() => {
 		// Check immediately on mount (when dashboard loads)
-		checkForUpdates();
+		void checkForUpdates();
 
 		// Set up hourly check
 		const intervalId = setInterval(
 			() => {
-				checkForUpdates();
+				void checkForUpdates();
 			},
 			60 * 60 * 1000,
 		); // 1 hour in milliseconds

@@ -2222,33 +2222,40 @@ class UsageCache {
 				provider,
 				customEndpoint,
 				pollRead,
-			).then(({ success, retryAfterMs, superseded, deferred }) => {
-				// A superseded result says nothing about THIS poller, so it must not
-				// seed a failure streak, and neither does a fetch deferred by the
-				// rate-limit deadline. A fenced one still starts the loop below;
-				// a replaced generation fails the guard.
-				if (!success && !superseded && !deferred) {
-					this.failureCounts.set(accountId, 1);
-				}
-				// Generation + identity guards: only start the loop if this generation
-				// is still current (a concurrent restart/replacement may have
-				// superseded it). scheduleNextPoll re-checks the generation too.
-				if (
-					this.pollGenerations.get(accountId) === generation &&
-					this.tokenProviders.get(accountId) === tokenProvider
-				) {
-					this.scheduleNextPoll(
-						accountId,
-						tokenProvider,
-						generation,
-						baseIntervalMs,
-						provider,
-						customEndpoint,
-						retryAfterMs,
-						pollRead,
-					);
-				}
-			});
+			)
+				.then(({ success, retryAfterMs, superseded, deferred }) => {
+					// A superseded result says nothing about THIS poller, so it must not
+					// seed a failure streak, and neither does a fetch deferred by the
+					// rate-limit deadline. A fenced one still starts the loop below;
+					// a replaced generation fails the guard.
+					if (!success && !superseded && !deferred) {
+						this.failureCounts.set(accountId, 1);
+					}
+					// Generation + identity guards: only start the loop if this generation
+					// is still current (a concurrent restart/replacement may have
+					// superseded it). scheduleNextPoll re-checks the generation too.
+					if (
+						this.pollGenerations.get(accountId) === generation &&
+						this.tokenProviders.get(accountId) === tokenProvider
+					) {
+						this.scheduleNextPoll(
+							accountId,
+							tokenProvider,
+							generation,
+							baseIntervalMs,
+							provider,
+							customEndpoint,
+							retryAfterMs,
+							pollRead,
+						);
+					}
+				})
+				.catch((error) =>
+					log.error(
+						`First usage poll threw for account ${accountId}; polling is not armed`,
+						error,
+					),
+				);
 		};
 
 		const initialDelayMs = Math.max(0, policy?.initialDelayMs ?? 0);

@@ -285,7 +285,7 @@ export class AutoRefreshScheduler {
 		});
 
 		// Run immediately on start
-		this.checkAndRefresh();
+		void this.checkAndRefresh();
 	}
 
 	/**

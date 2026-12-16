@@ -79,11 +79,11 @@ export function createTokenHealthService(): TokenHealthService {
 		);
 
 		// Perform initial health check
-		performHealthCheck(getAccounts);
+		void performHealthCheck(getAccounts);
 
 		// Schedule periodic health checks
 		healthCheckInterval = setInterval(() => {
-			performHealthCheck(getAccounts);
+			void performHealthCheck(getAccounts);
 		}, REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS);
 	};
 
