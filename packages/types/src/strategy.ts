@@ -72,7 +72,10 @@ export interface StrategyStore {
 	 * Reset session for an account
 	 * Updates session_start and session_request_count
 	 */
-	resetAccountSession(accountId: string, timestamp: number): void;
+	resetAccountSession(
+		accountId: string,
+		timestamp: number,
+	): void | Promise<void>;
 
 	/**
 	 * Get all accounts (optional method for strategies that need full account list)
@@ -82,7 +85,10 @@ export interface StrategyStore {
 	/**
 	 * Update account request count
 	 */
-	updateAccountRequestCount?(accountId: string, count: number): void;
+	updateAccountRequestCount?(
+		accountId: string,
+		count: number,
+	): void | Promise<void>;
 
 	/**
 	 * Get account by ID
@@ -92,12 +98,12 @@ export interface StrategyStore {
 	/**
 	 * Pause an account
 	 */
-	pauseAccount?(accountId: string): void;
+	pauseAccount?(accountId: string): void | Promise<void>;
 
 	/**
 	 * Resume a paused account
 	 */
-	resumeAccount?(accountId: string): void;
+	resumeAccount?(accountId: string): void | Promise<void>;
 
 	/**
 	 * Get the representative utilization (0–100) for an account based on its

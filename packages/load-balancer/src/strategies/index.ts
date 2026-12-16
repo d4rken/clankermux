@@ -19,6 +19,7 @@ import {
 } from "@clankermux/types";
 import { isSelfHealingPauseReason } from "./pause-reasons";
 import { isAutoUnpauseCandidate, isPeekAvailable } from "./peek-availability";
+import { detachStoreWrite } from "./store-write";
 
 export { LeastUsedStrategy } from "./least-used";
 
@@ -223,7 +224,12 @@ export class SessionStrategy implements LoadBalancingStrategy {
 						? `Session expired for account ${account.name} due to ${resetReason}, starting new session`
 						: `Starting new session for account ${account.name}`,
 				);
-				this.store.resetAccountSession(account.id, now);
+				const store = this.store;
+				detachStoreWrite(
+					() => store.resetAccountSession(account.id, now),
+					this.log,
+					`new session for ${account.name}`,
+				);
 
 				// Update the account object to reflect changes
 				account.session_start = now;
@@ -938,7 +944,12 @@ export class SessionStrategy implements LoadBalancingStrategy {
 					this.log.info(
 						`Unpausing account ${candidate.name} due to auto-fallback reactivation`,
 					);
-					this.store.resumeAccount(candidate.id);
+					const store = this.store;
+					detachStoreWrite(
+						() => store.resumeAccount?.(candidate.id),
+						this.log,
+						`unpause of ${candidate.name}`,
+					);
 					candidate.paused = false;
 					// Invalidate the cache so getCachedAvailability reflects the unpause
 					availabilityCache.delete(candidate.id);
