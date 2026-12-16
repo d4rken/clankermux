@@ -2063,3 +2063,40 @@ describe("transformStreamingResponse — mixed deltas and resumed blocks", () =>
 		});
 	}
 });
+
+describe("transformStreamingResponse — tool-call argument cap", () => {
+	// The cap is 1,000,000 characters of accumulated arguments per tool call.
+	const piece = (fill: string) => `"${fill.repeat(400_000)}`;
+	const argsDelta = (args: string) => ({
+		tool_calls: [{ index: 0, function: { arguments: args } }],
+	});
+
+	it("caps the accumulated arguments, not each chunk, and reports the cut", async () => {
+		const events = await translate([
+			mixedChunk(readToolCall('{"a":')),
+			mixedChunk(argsDelta(piece("x"))),
+			mixedChunk(argsDelta(piece("y"))),
+			mixedChunk(argsDelta(piece("z"))),
+			mixedChunk(argsDelta('"}')),
+			"[DONE]",
+		]);
+
+		// Booleans, so a failure doesn't print a megabyte of JSON.
+		const json = deltasByBlock(events)[0] ?? "";
+		expect(json.startsWith('{"a":"xxx')).toBe(true);
+		expect(json.includes("y")).toBe(true);
+		expect(json.includes("z")).toBe(false);
+		expect(json.length).toBeLessThan(1_000_000);
+		expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("max_tokens");
+	});
+
+	it("keeps stop_reason tool_use when the arguments fit", async () => {
+		const events = await translate([
+			mixedChunk(readToolCall('{"a":')),
+			mixedChunk(argsDelta(`${piece("x")}"}`)),
+			"[DONE]",
+		]);
+
+		expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("tool_use");
+	});
+});

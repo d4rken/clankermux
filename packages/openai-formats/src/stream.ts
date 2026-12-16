@@ -74,10 +74,14 @@ function emitToolCallJson(
 
 /**
  * A reply the output limit cut off says so, whatever block it was cut off in.
+ * So does one whose tool-call arguments outgrew maxToolCallLength.
  */
 function lengthStopReason(context: TransformStreamContext): string | undefined {
-	return context.finishReason === "length"
-		? mapOpenAIFinishReason(context.finishReason)
+	if (context.finishReason === "length") {
+		return mapOpenAIFinishReason(context.finishReason);
+	}
+	return context.overflowedToolCalls.size > 0
+		? mapOpenAIFinishReason("length")
 		: undefined;
 }
 
@@ -281,6 +285,7 @@ export function transformStreamingResponse(response: Response): Response {
 					toolCallAccumulators: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
+					overflowedToolCalls: new Set(),
 					maxToolCallLength: 1_000_000,
 					maxToolCallIndex: 100,
 				} as TransformStreamContext;
@@ -486,15 +491,20 @@ export function transformStreamingResponse(response: Response): Response {
 
 									// Buffer argument chunk (mirrors qwen-code's StreamingToolCallParser:
 									// currentBuffer + chunk, emit complete JSON at stream end)
-									const newArgs = toolCall.function?.arguments || "";
-									if (newArgs.length > context.maxToolCallLength) {
+									if (context.overflowedToolCalls.has(idx)) continue;
+									const accumulated =
+										(context.toolCallAccumulators[idx] || "") +
+										(toolCall.function?.arguments || "");
+									if (accumulated.length > context.maxToolCallLength) {
+										// Later chunks would splice into the middle of the JSON,
+										// so the call keeps what fit and stops there.
+										context.overflowedToolCalls.add(idx);
 										log.warn(
-											`Tool call arguments exceed max length for index ${idx} (${newArgs.length}/${context.maxToolCallLength})`,
+											`Tool call arguments exceed max length for index ${idx} (${accumulated.length}/${context.maxToolCallLength})`,
 										);
 										continue;
 									}
-									context.toolCallAccumulators[idx] =
-										(context.toolCallAccumulators[idx] || "") + newArgs;
+									context.toolCallAccumulators[idx] = accumulated;
 								}
 							}
 						} catch (_parseError) {
