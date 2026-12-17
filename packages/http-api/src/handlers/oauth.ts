@@ -18,7 +18,7 @@ import {
 	jsonResponse,
 	NotFound,
 } from "@clankermux/http-common";
-import { Logger } from "@clankermux/logger";
+import { Logger, safeReason } from "@clankermux/logger";
 import { createOAuthFlow } from "@clankermux/oauth-flow";
 import { usageCache } from "@clankermux/providers";
 import {
@@ -161,7 +161,7 @@ export function createQwenDeviceFlowInitHandler(dbOps: DatabaseOperations) {
 					qwenSessions.set(sessionId, {
 						status: "error",
 						accountName: name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 					setTimeout(() => qwenSessions.delete(sessionId), 10 * 60 * 1000);
 				}
@@ -327,7 +327,7 @@ export function createQwenReauthHandler(dbOps: DatabaseOperations) {
 					qwenSessions.set(sessionId, {
 						status: "error",
 						accountName: account.name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 					setTimeout(() => qwenSessions.delete(sessionId), 10 * 60 * 1000);
 				}
@@ -468,7 +468,7 @@ export function createCodexDeviceFlowInitHandler(dbOps: DatabaseOperations) {
 					codexSessions.set(sessionId, {
 						status: "error",
 						accountName: name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 					setTimeout(() => codexSessions.delete(sessionId), 10 * 60 * 1000);
 				}
@@ -638,7 +638,7 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 					codexSessions.set(sessionId, {
 						status: "error",
 						accountName: account.name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 					setTimeout(() => codexSessions.delete(sessionId), 10 * 60 * 1000);
 				}
@@ -1331,7 +1331,7 @@ export function createGrokSubscriptionDeviceFlowInitHandler(
 					endGrokSubscriptionSession(sessionId, {
 						status: "error",
 						accountName: name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 				}
 			})();
@@ -1484,7 +1484,7 @@ export function createGrokSubscriptionReauthHandler(
 					endGrokSubscriptionSession(sessionId, {
 						status: "error",
 						accountName: account.name,
-						error: (err as Error).message,
+						error: safeReason(err),
 					});
 				}
 			})();
