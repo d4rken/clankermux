@@ -111,7 +111,7 @@ async function doInit(): Promise<boolean> {
  * Awaits `initPayloadEncryption()` first so callers (especially Bun workers,
  * which have isolated module scopes) cannot accidentally skip initialization
  * and silently store plaintext when a key was set. The init promise is cached,
- * so this is a no-op after the first successful call.
+ * a rejection included, so after a failed init every call rejects too.
  */
 async function encryptBytes(
 	plaintext: Uint8Array<ArrayBuffer>,
@@ -149,7 +149,14 @@ export class PayloadDecryptError extends Error {
 async function decryptBytes(
 	combined: Uint8Array,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	await initPayloadEncryption();
+	try {
+		await initPayloadEncryption();
+	} catch (error) {
+		throw new PayloadDecryptError(
+			error instanceof Error ? error.message : String(error),
+			{ cause: error },
+		);
+	}
 	if (!encryptionKey) {
 		throw new PayloadDecryptError(
 			"Encrypted payload found but PAYLOAD_ENCRYPTION_KEY is not configured",
@@ -244,7 +251,6 @@ export async function encryptPayload(plaintext: string): Promise<string> {
  * throws.
  */
 export async function decryptPayload(stored: string): Promise<string> {
-	await initPayloadEncryption();
 	if (!stored.startsWith(ENC_PREFIX)) return stored;
 	const decrypted = await decryptBytes(
 		Buffer.from(stored.slice(ENC_PREFIX.length), "base64"),

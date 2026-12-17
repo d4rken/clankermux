@@ -100,6 +100,38 @@ describe("payload encryption", () => {
 		);
 	});
 
+	// Strict readers (scripts/backfill-missing-projects.ts) abort only on a
+	// PayloadDecryptError, so an unusable key must surface as one when read.
+	it("reports an unusable key as a PayloadDecryptError when reading", async () => {
+		process.env.PAYLOAD_ENCRYPTION_KEY = VALID_HEX_KEY;
+		const enc = await loadFreshModule();
+		const legacy = await enc.encryptPayload('{"a":1}');
+		const blob = await enc.encodePayloadBlob(
+			buildPayloadFrame(
+				JSON.stringify({ meta: { accountId: "acc" } }),
+				null,
+				[],
+			),
+		);
+
+		process.env.PAYLOAD_ENCRYPTION_KEY = "tooshort";
+		const bad = await loadFreshModule();
+		for (const read of [
+			() => bad.decryptPayload(legacy),
+			() => bad.decodePayloadBlob(blob),
+		]) {
+			const error = await read().then(
+				() => null,
+				(e: unknown) => e,
+			);
+			expect(error).toBeInstanceOf(bad.PayloadDecryptError);
+			expect((error as Error).message).toContain("PAYLOAD_ENCRYPTION_KEY");
+			expect((error as Error).cause).toBeInstanceOf(Error);
+		}
+		// Rows stored before encryption need no key and stay readable.
+		expect(await bad.decryptPayload('{"plain":true}')).toBe('{"plain":true}');
+	});
+
 	it("throws when an encrypted payload is read with no key configured", async () => {
 		// First produce a valid encrypted payload with a key.
 		process.env.PAYLOAD_ENCRYPTION_KEY = VALID_HEX_KEY;
