@@ -41,8 +41,8 @@ beforeEach(() => {
 	dbOps = new DatabaseOperations(path.join(dir, "test.db"));
 });
 
-afterEach(() => {
-	dbOps.close();
+afterEach(async () => {
+	await dbOps.close();
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 

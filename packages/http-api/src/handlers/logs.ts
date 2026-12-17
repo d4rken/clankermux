@@ -56,7 +56,7 @@ export function createLogsStreamHandler(
 		};
 
 		// Send initial connection message
-		(async () => {
+		void (async () => {
 			try {
 				const initialData = `data: ${JSON.stringify({ connected: true })}\n\n`;
 				await writer.write(encoder.encode(initialData));

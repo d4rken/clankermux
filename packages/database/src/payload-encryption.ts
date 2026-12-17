@@ -50,8 +50,9 @@ let initPromise: Promise<boolean> | null = null;
  * (a 64-character hex string = 32 bytes = AES-256).
  *
  * Idempotent — concurrent or repeated calls share the same in-flight promise.
- * Returns `true` when encryption is enabled, `false` when no key is configured
- * or initialization failed (the function never throws).
+ * Returns `true` when encryption is enabled, `false` when no key is configured.
+ * Rejects when a key is set but unusable, so startup fails instead of storing
+ * plaintext.
  */
 export function initPayloadEncryption(): Promise<boolean> {
 	if (initPromise) return initPromise;
@@ -67,18 +68,18 @@ async function doInit(): Promise<boolean> {
 	}
 
 	if (keyHex.length !== HEX_KEY_LENGTH) {
-		log.error(
+		throw new Error(
 			`PAYLOAD_ENCRYPTION_KEY must be ${HEX_KEY_LENGTH} hex chars (${KEY_LENGTH_BYTES} bytes), got ${keyHex.length}`,
 		);
-		return false;
 	}
 
 	let keyBytes: Uint8Array;
 	try {
 		keyBytes = hexToBytes(keyHex);
 	} catch (err) {
-		log.error("Invalid PAYLOAD_ENCRYPTION_KEY:", err);
-		return false;
+		throw new Error(
+			`PAYLOAD_ENCRYPTION_KEY is not valid hex: ${(err as Error).message}`,
+		);
 	}
 
 	try {
@@ -96,8 +97,9 @@ async function doInit(): Promise<boolean> {
 		log.info("Payload encryption enabled (AES-256-GCM)");
 		return true;
 	} catch (err) {
-		log.error("Failed to import encryption key:", err);
-		return false;
+		throw new Error(
+			`Failed to import PAYLOAD_ENCRYPTION_KEY: ${(err as Error).message}`,
+		);
 	}
 }
 
@@ -109,7 +111,7 @@ async function doInit(): Promise<boolean> {
  * Awaits `initPayloadEncryption()` first so callers (especially Bun workers,
  * which have isolated module scopes) cannot accidentally skip initialization
  * and silently store plaintext when a key was set. The init promise is cached,
- * so this is a no-op after the first successful call.
+ * a rejection included, so after a failed init every call rejects too.
  */
 async function encryptBytes(
 	plaintext: Uint8Array<ArrayBuffer>,
@@ -147,7 +149,14 @@ export class PayloadDecryptError extends Error {
 async function decryptBytes(
 	combined: Uint8Array,
 ): Promise<Uint8Array<ArrayBuffer>> {
-	await initPayloadEncryption();
+	try {
+		await initPayloadEncryption();
+	} catch (error) {
+		throw new PayloadDecryptError(
+			error instanceof Error ? error.message : String(error),
+			{ cause: error },
+		);
+	}
 	if (!encryptionKey) {
 		throw new PayloadDecryptError(
 			"Encrypted payload found but PAYLOAD_ENCRYPTION_KEY is not configured",
@@ -242,7 +251,6 @@ export async function encryptPayload(plaintext: string): Promise<string> {
  * throws.
  */
 export async function decryptPayload(stored: string): Promise<string> {
-	await initPayloadEncryption();
 	if (!stored.startsWith(ENC_PREFIX)) return stored;
 	const decrypted = await decryptBytes(
 		Buffer.from(stored.slice(ENC_PREFIX.length), "base64"),

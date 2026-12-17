@@ -292,7 +292,8 @@ export function transformStreamingResponse(response: Response): Response {
 			) {
 				try {
 					const context = this.context;
-					// start() always sets the context, so it is null only after [DONE].
+					// start() always sets the context, so it is null only once the
+					// reply has ended: after [DONE] or a tool-call overflow.
 					if (!context) return;
 					// Decode the chunk and add to buffer
 					context.buffer += decoder.decode(chunk, { stream: true });
@@ -486,15 +487,35 @@ export function transformStreamingResponse(response: Response): Response {
 
 									// Buffer argument chunk (mirrors qwen-code's StreamingToolCallParser:
 									// currentBuffer + chunk, emit complete JSON at stream end)
-									const newArgs = toolCall.function?.arguments || "";
-									if (newArgs.length > context.maxToolCallLength) {
+									const accumulated =
+										(context.toolCallAccumulators[idx] || "") +
+										(toolCall.function?.arguments || "");
+									if (accumulated.length > context.maxToolCallLength) {
+										// A call cut short would still parse once repaired and
+										// run on truncated input, so the whole reply fails.
 										log.warn(
-											`Tool call arguments exceed max length for index ${idx} (${newArgs.length}/${context.maxToolCallLength})`,
+											`Tool call arguments exceed max length for index ${idx} (${accumulated.length}/${context.maxToolCallLength}); failing the reply`,
 										);
-										continue;
+										const error = {
+											type: "error",
+											error: {
+												type: "api_error",
+												code: "tool_call_arguments_too_large",
+												message: `Tool call arguments exceeded the ${context.maxToolCallLength}-character limit`,
+											},
+										};
+										if (!context.sawUsage) {
+											markUpstreamReportedNoUsage(context.requestId ?? null);
+										}
+										this.context = null;
+										controller.enqueue(encoder.encode("event: error\n"));
+										controller.enqueue(
+											encoder.encode(`data: ${JSON.stringify(error)}\n\n`),
+										);
+										controller.terminate();
+										return;
 									}
-									context.toolCallAccumulators[idx] =
-										(context.toolCallAccumulators[idx] || "") + newArgs;
+									context.toolCallAccumulators[idx] = accumulated;
 								}
 							}
 						} catch (_parseError) {

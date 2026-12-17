@@ -1093,7 +1093,7 @@ export function AccountsTab() {
 				account={qwenReauthDialog.account}
 				onClose={() => setQwenReauthDialog({ isOpen: false, account: null })}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 					setQwenReauthDialog({ isOpen: false, account: null });
 				}}
 			/>
@@ -1104,7 +1104,7 @@ export function AccountsTab() {
 					setAnthropicReauthDialog({ isOpen: false, account: null })
 				}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 					setAnthropicReauthDialog({ isOpen: false, account: null });
 				}}
 			/>
@@ -1113,7 +1113,7 @@ export function AccountsTab() {
 				account={devinReauthAccount}
 				onClose={() => setDevinReauthAccount(null)}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 				}}
 			/>
 			<ZaiReauthDialog
@@ -1121,7 +1121,7 @@ export function AccountsTab() {
 				account={zaiReauthAccount}
 				onClose={() => setZaiReauthAccount(null)}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 				}}
 			/>
 			<GrokSubscriptionReauthDialog
@@ -1129,7 +1129,7 @@ export function AccountsTab() {
 				account={grokSubscriptionReauthAccount}
 				onClose={() => setGrokSubscriptionReauthAccount(null)}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 					setGrokSubscriptionReauthAccount(null);
 				}}
 			/>
@@ -1138,7 +1138,7 @@ export function AccountsTab() {
 				account={codexReauthDialog.account}
 				onClose={() => setCodexReauthDialog({ isOpen: false, account: null })}
 				onSuccess={() => {
-					loadAccounts();
+					void loadAccounts();
 					setCodexReauthDialog({ isOpen: false, account: null });
 				}}
 			/>

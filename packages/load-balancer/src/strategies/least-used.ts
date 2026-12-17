@@ -7,6 +7,7 @@ import type {
 	StrategyStore,
 } from "@clankermux/types";
 import { isPeekAvailable, wouldAutoUnpause } from "./peek-availability";
+import { detachStoreWrite } from "./store-write";
 
 /**
  * Window during which a freshly-picked account is deprioritized so
@@ -165,7 +166,8 @@ export class LeastUsedStrategy implements LoadBalancingStrategy {
 	 * keep changes there mirrored here.
 	 */
 	private autoUnpauseElapsedAccounts(accounts: Account[], now: number): void {
-		if (!this.store?.resumeAccount) return;
+		const store = this.store;
+		if (!store?.resumeAccount) return;
 
 		for (const account of accounts) {
 			if (!wouldAutoUnpause(account, now)) continue;
@@ -173,7 +175,11 @@ export class LeastUsedStrategy implements LoadBalancingStrategy {
 			this.log.info(
 				`Auto-unpausing ${account.name} (pause_reason=${account.pause_reason ?? "null"}) — usage window has reset`,
 			);
-			this.store.resumeAccount(account.id);
+			detachStoreWrite(
+				() => store.resumeAccount?.(account.id),
+				this.log,
+				`unpause of ${account.name}`,
+			);
 			account.paused = false;
 		}
 	}

@@ -80,8 +80,8 @@ beforeEach(() => {
 	svc = new AuthService(dbOps);
 });
 
-afterEach(() => {
-	dbOps.close();
+afterEach(async () => {
+	await dbOps.close();
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 

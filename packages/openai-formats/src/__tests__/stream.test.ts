@@ -2063,3 +2063,110 @@ describe("transformStreamingResponse — mixed deltas and resumed blocks", () =>
 		});
 	}
 });
+
+describe("transformStreamingResponse — tool-call argument cap", () => {
+	// The cap is 1,000,000 characters of accumulated arguments per tool call.
+	// Assertions stay boolean or small so a failure doesn't print a megabyte.
+	const argsDelta = (args: string) => ({
+		tool_calls: [{ index: 0, function: { arguments: args } }],
+	});
+	const overflowError = (events: Array<{ event?: string; data?: string }>) =>
+		events.filter((e) => e.event === "error").map((e) => JSON.parse(dataOf(e)));
+	const hasEvent = (
+		events: Array<{ event?: string; data?: string }>,
+		name: string,
+	) => events.some((e) => e.event === name);
+
+	it("fails the reply when accumulated arguments pass the cap", async () => {
+		const events = await translate([
+			mixedChunk(readToolCall('{"a":"')),
+			mixedChunk(argsDelta("x".repeat(400_000))),
+			mixedChunk(argsDelta("y".repeat(400_000))),
+			mixedChunk(argsDelta("z".repeat(400_000))),
+			mixedChunk(argsDelta('"}')),
+			mixedChunk({}, "tool_calls"),
+			"[DONE]",
+		]);
+
+		expect(overflowError(events)).toEqual([
+			{
+				type: "error",
+				error: {
+					type: "api_error",
+					code: "tool_call_arguments_too_large",
+					message: "Tool call arguments exceeded the 1000000-character limit",
+				},
+			},
+		]);
+		expect(events.at(-1)?.event).toBe("error");
+		// No truncated input reaches the client, and nothing ends the message.
+		const inputDeltas = events.filter(
+			(e) =>
+				e.event === "content_block_delta" &&
+				parseData(e).delta?.type === "input_json_delta",
+		);
+		expect(inputDeltas.length).toBe(0);
+		expect(hasEvent(events, "message_delta")).toBe(false);
+		expect(hasEvent(events, "message_stop")).toBe(false);
+	});
+
+	it("fails the reply when a single chunk passes the cap", async () => {
+		const events = await translate([
+			mixedChunk(readToolCall(`{"a":"${"x".repeat(1_000_000)}"}`)),
+			"[DONE]",
+		]);
+
+		expect(overflowError(events).length).toBe(1);
+		expect(hasEvent(events, "message_stop")).toBe(false);
+	});
+
+	it("delivers arguments of exactly the cap", async () => {
+		// {"a":" and "} are 8 of the 1,000,000 characters.
+		const filler = "x".repeat(999_992);
+		const events = await translate([
+			mixedChunk(readToolCall('{"a":"')),
+			mixedChunk(argsDelta(filler.slice(0, 500_000))),
+			mixedChunk(argsDelta(`${filler.slice(500_000)}"}`)),
+			"[DONE]",
+		]);
+
+		expect(overflowError(events).length).toBe(0);
+		const input = JSON.parse(deltasByBlock(events)[0] ?? "") as { a: string };
+		expect(input.a === filler).toBe(true);
+		expect(parseData(events.at(-2) ?? {}).delta.stop_reason).toBe("tool_use");
+	});
+
+	it("ends the stream and stops reading upstream when the overflow arrives on an open stream", async () => {
+		let upstreamReleased = false;
+		const encoder = new TextEncoder();
+		const upstream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const chunk of [
+					mixedChunk(readToolCall('{"a":"')),
+					mixedChunk(argsDelta("x".repeat(1_000_001))),
+				]) {
+					controller.enqueue(encoder.encode(`data: ${chunk}\n\n`));
+				}
+				// Never closes: a provider still generating after the overflow.
+			},
+			cancel() {
+				upstreamReleased = true;
+			},
+		});
+		const transformed = transformStreamingResponse(
+			new Response(upstream, {
+				headers: { "content-type": "text/event-stream" },
+			}),
+		);
+
+		const raw = await Promise.race([
+			readStream(transformed.body),
+			Bun.sleep(2000).then(() => "timed out"),
+		]);
+
+		expect(raw === "timed out").toBe(false);
+		expect(overflowError(parseSSEEvents(raw)).length).toBe(1);
+		await Bun.sleep(0);
+		expect(upstreamReleased).toBe(true);
+	});
+});

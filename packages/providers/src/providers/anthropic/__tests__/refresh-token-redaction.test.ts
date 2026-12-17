@@ -1,7 +1,6 @@
 // Guards against a credential leak: the OAuth token-refresh path must never
-// pass the *full* plaintext refresh token to the logger. A truncated preview is
-// fine for debugging, but the whole `sk-ant-ort01-…` value landing in journald
-// (which is persistent and group-readable) is a live-credential leak. See
+// pass any part of a refresh token to the logger, not even a truncated preview,
+// because journald is persistent. See
 // packages/providers/src/providers/anthropic/provider.ts.
 //
 // We spy on the Logger methods directly and capture every argument they're
@@ -37,7 +36,7 @@ describe("AnthropicProvider.refreshToken — refresh-token redaction", () => {
 		globalThis.fetch = origFetch;
 	});
 
-	it("never passes the full plaintext refresh_token to the logger during a successful refresh", async () => {
+	it("never passes any part of the refresh_token to the logger during a successful refresh", async () => {
 		const logged: string[] = [];
 		const levels = ["debug", "info", "warn", "error"] as const;
 		const spies = levels.map((level) =>
@@ -68,12 +67,13 @@ describe("AnthropicProvider.refreshToken — refresh-token redaction", () => {
 
 		const all = logged.join("\n");
 
-		// Sanity: the refresh path did log (so the guard below isn't vacuous), and
-		// the truncated preview is still emitted for debugging.
+		// Sanity: the refresh path did log (so the guard below isn't vacuous).
 		expect(all).toContain("Token refresh attempt");
-		expect(all).toContain(SECRET.substring(0, 30));
+		expect(all).toContain(`"refreshTokenLength":${SECRET.length}`);
 
-		// The actual guard: the FULL secret must never be handed to the logger.
-		expect(all).not.toContain(SECRET);
+		// The actual guard: no fragment of either token past the public
+		// `sk-ant-ort01-` prefix reaches the logger.
+		expect(all).not.toContain("THISISAVERY");
+		expect(all).not.toContain("NEWLY-ROTATED");
 	});
 });

@@ -166,11 +166,8 @@ export class AnthropicProvider extends BaseProvider {
 
 		// Debug: Log the refresh attempt details
 		log.debug(`Token refresh attempt for ${account.name}:`, {
-			refreshTokenPreview: account.refresh_token
-				? `${account.refresh_token.substring(0, 30)}...`
-				: "null/undefined",
 			clientId,
-			refreshTokenLength: account.refresh_token?.length || 0,
+			refreshTokenLength: account.refresh_token.length,
 		});
 
 		const requestBody = {
@@ -179,10 +176,8 @@ export class AnthropicProvider extends BaseProvider {
 			client_id: clientId,
 		};
 
-		// NOTE: do NOT log `requestBody` — it contains the full plaintext
-		// refresh_token, which would leak a live credential into the logs
-		// (journald is persistent and group-readable). The truncated
-		// `refreshTokenPreview` logged above is the only debug detail we keep.
+		// Never log `requestBody` or any slice of the refresh token: journald
+		// is persistent. The token's length above is the only detail we keep.
 
 		const response = await fetch("https://platform.claude.com/v1/oauth/token", {
 			method: "POST",

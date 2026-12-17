@@ -77,12 +77,17 @@ describe("payload encryption", () => {
 		expect(await mod.decryptPayload(legacyRow)).toBe(legacyRow);
 	});
 
+	// A set but unusable key fails startup instead of storing plaintext.
 	it("rejects a key with the wrong length", async () => {
 		process.env.PAYLOAD_ENCRYPTION_KEY = "tooshort";
 		const mod = await loadFreshModule();
-		const enabled = await mod.initPayloadEncryption();
-		expect(enabled).toBe(false);
+		await expect(mod.initPayloadEncryption()).rejects.toThrow(
+			"PAYLOAD_ENCRYPTION_KEY must be 64 hex chars (32 bytes), got 8",
+		);
 		expect(mod.isEncryptionEnabled()).toBe(false);
+		await expect(mod.encryptPayload("plain")).rejects.toThrow(
+			"PAYLOAD_ENCRYPTION_KEY",
+		);
 	});
 
 	it("rejects a key with non-hex characters", async () => {
@@ -90,8 +95,41 @@ describe("payload encryption", () => {
 		process.env.PAYLOAD_ENCRYPTION_KEY =
 			"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
 		const mod = await loadFreshModule();
-		const enabled = await mod.initPayloadEncryption();
-		expect(enabled).toBe(false);
+		await expect(mod.initPayloadEncryption()).rejects.toThrow(
+			"PAYLOAD_ENCRYPTION_KEY is not valid hex",
+		);
+	});
+
+	// Strict readers (scripts/backfill-missing-projects.ts) abort only on a
+	// PayloadDecryptError, so an unusable key must surface as one when read.
+	it("reports an unusable key as a PayloadDecryptError when reading", async () => {
+		process.env.PAYLOAD_ENCRYPTION_KEY = VALID_HEX_KEY;
+		const enc = await loadFreshModule();
+		const legacy = await enc.encryptPayload('{"a":1}');
+		const blob = await enc.encodePayloadBlob(
+			buildPayloadFrame(
+				JSON.stringify({ meta: { accountId: "acc" } }),
+				null,
+				[],
+			),
+		);
+
+		process.env.PAYLOAD_ENCRYPTION_KEY = "tooshort";
+		const bad = await loadFreshModule();
+		for (const read of [
+			() => bad.decryptPayload(legacy),
+			() => bad.decodePayloadBlob(blob),
+		]) {
+			const error = await read().then(
+				() => null,
+				(e: unknown) => e,
+			);
+			expect(error).toBeInstanceOf(bad.PayloadDecryptError);
+			expect((error as Error).message).toContain("PAYLOAD_ENCRYPTION_KEY");
+			expect((error as Error).cause).toBeInstanceOf(Error);
+		}
+		// Rows stored before encryption need no key and stay readable.
+		expect(await bad.decryptPayload('{"plain":true}')).toBe('{"plain":true}');
 	});
 
 	it("throws when an encrypted payload is read with no key configured", async () => {

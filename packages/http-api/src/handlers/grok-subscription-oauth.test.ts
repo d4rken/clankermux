@@ -286,3 +286,35 @@ describe("grok-subscription reauth", () => {
 		});
 	});
 });
+
+describe("grok-subscription device flow poll rejecting with a non-Error", () => {
+	// The poll runs detached, so its catch must not throw: Bun exits on an
+	// unhandled rejection, and the session would never leave pending.
+	for (const [what, value] of [
+		["undefined", undefined],
+		["a null-prototype object", Object.create(null)],
+	] as const) {
+		it(`ends the session in error when the poll rejects with ${what}`, async () => {
+			const unhandled: unknown[] = [];
+			const onUnhandled = (reason: unknown) => unhandled.push(reason);
+			process.on("unhandledRejection", onUnhandled);
+			try {
+				const { init, status } = setup({
+					deps: { poll: mock(() => Promise.reject(value)) },
+				});
+				const body = (await (
+					await init(post({ name: "supergrok" }))
+				).json()) as { sessionId: string };
+
+				const outcome = await settled(status, body.sessionId);
+				await new Promise((resolve) => setTimeout(resolve, 0));
+
+				expect(outcome.status).toBe("error");
+				expect(typeof outcome.error).toBe("string");
+				expect(unhandled).toEqual([]);
+			} finally {
+				process.off("unhandledRejection", onUnhandled);
+			}
+		});
+	}
+});

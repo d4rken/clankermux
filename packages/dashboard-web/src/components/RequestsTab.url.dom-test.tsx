@@ -70,9 +70,9 @@ let root: Root | null = null;
 let host: HTMLElement | null = null;
 let queryClient: QueryClient | null = null;
 let currentSearch = "";
-let goBack: (() => void) | null = null;
-let goForward: (() => void) | null = null;
-let goTo: ((url: string) => void) | null = null;
+let goBack: (() => void | Promise<void>) | null = null;
+let goForward: (() => void | Promise<void>) | null = null;
+let goTo: ((url: string) => void | Promise<void>) | null = null;
 
 /**
  * Reports the router's live query string so URL effects can be asserted, and
@@ -590,7 +590,7 @@ describe("RequestsTab — account URL filters", () => {
 		await chooseAccount("All accounts");
 		expect(new URLSearchParams(currentSearch).has("noAccount")).toBe(false);
 		await act(async () => {
-			goBack?.();
+			await goBack?.();
 		});
 		await settle();
 		// Dropdown edits replace rather than filling browser history.
@@ -654,14 +654,14 @@ describe("RequestsTab — account URL filters", () => {
 			accountId: ACCOUNT_ID,
 		});
 		await act(async () => {
-			goTo?.("/requests?accountId=&account=legacy&noAccount=0");
+			await goTo?.("/requests?accountId=&account=legacy&noAccount=0");
 		});
 		await settle();
 		expect(api.getRequestsCount).toHaveBeenLastCalledWith({
 			account: "legacy",
 		});
 		await act(async () => {
-			goTo?.("/requests?accountId=&account=&noAccount=0");
+			await goTo?.("/requests?accountId=&account=&noAccount=0");
 		});
 		await settle();
 		expect(pageText()).toContain("Live · latest");
@@ -670,18 +670,18 @@ describe("RequestsTab — account URL filters", () => {
 	it("restores account filter state on browser back and forward", async () => {
 		await mount(`/requests?accountId=${ACCOUNT_ID}&keep=yes`);
 		await act(async () => {
-			goTo?.("/requests?noAccount=1&keep=yes");
+			await goTo?.("/requests?noAccount=1&keep=yes");
 		});
 		await settle();
 		expect(activeFilterLabels()).toContain("No Account");
 		await act(async () => {
-			goBack?.();
+			await goBack?.();
 		});
 		await settle();
 		expect(activeFilterLabels()).toEqual([ACCOUNT_ID]);
 		expect(new URLSearchParams(currentSearch).get("keep")).toBe("yes");
 		await act(async () => {
-			goForward?.();
+			await goForward?.();
 		});
 		await settle();
 		expect(activeFilterLabels()).toEqual(["No Account"]);
@@ -743,7 +743,7 @@ describe("RequestsTab — account URL filters", () => {
 		await clickButton("View Details");
 		expect(new URLSearchParams(currentSearch).get("request")).toBe(LOADED_ID);
 		await act(async () => {
-			goBack?.();
+			await goBack?.();
 		});
 		await settle();
 		const params = new URLSearchParams(currentSearch);
@@ -836,7 +836,7 @@ describe("RequestsTab — ?apiKeyId=", () => {
 		// Fiddling with a filter must not fill the history stack: a pushed entry
 		// would put the unfiltered URL one Back away from the filtered one.
 		await act(async () => {
-			goBack?.();
+			await goBack?.();
 		});
 		await settle();
 

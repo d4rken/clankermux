@@ -582,6 +582,46 @@ describe("createAnthropicReauthInitHandler", () => {
 		const data = await res.json();
 		expect(data.error).toMatch(/anthropic/i);
 	});
+
+	it("fails the start when the OAuth session cannot be stored", async () => {
+		const accountId = "cccccccc-0000-0000-0000-000000000004";
+		await dbOps
+			.getAdapter()
+			.run(
+				"INSERT INTO accounts (id, name, provider, created_at, refresh_token) VALUES (?, ?, 'anthropic', ?, 'rt')",
+				[accountId, "reauth-store-failure", Date.now()],
+			);
+		const begin = spyOn(OAuthFlow.prototype, "begin").mockResolvedValue({
+			sessionId: "33333333-3333-4333-8333-333333333333",
+			authUrl: "https://example.invalid/authorize",
+			pkce: { verifier: "v", challenge: "c" },
+			oauthConfig: {},
+		} as unknown as Awaited<ReturnType<OAuthFlow["begin"]>>);
+		const store = spyOn(dbOps, "createOAuthSession").mockRejectedValue(
+			new Error("SQLITE_BUSY: database is locked"),
+		);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const res = await handler(
+				new Request("http://localhost/api/oauth/reauth/anthropic", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ accountId }),
+				}),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			expect(store).toHaveBeenCalled();
+			expect(res.status).toBe(500);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+			store.mockRestore();
+			begin.mockRestore();
+		}
+	});
 });
 
 // ---------------------------------------------------------------------------
@@ -729,6 +769,52 @@ describe("createAnthropicReauthCallbackHandler", () => {
 				"anthropic-reauth-usage-restart-test",
 				async () => false,
 			);
+		}
+	});
+
+	it("still completes the reauth when deleting the used session fails", async () => {
+		const accountId = "44444444-4444-4444-8444-444444444444";
+		const sessionId = "55555555-5555-4555-8555-555555555555";
+		const completeReauth = spyOn(
+			OAuthFlow.prototype,
+			"completeReauth",
+		).mockResolvedValue(undefined);
+		const cleanup = spyOn(dbOps, "deleteOAuthSession").mockRejectedValue(
+			new Error("SQLITE_BUSY: database is locked"),
+		);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await dbOps
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, access_token, refresh_token) VALUES (?, ?, 'anthropic', ?, 'old-at', 'old-rt')",
+					[accountId, "reauth-cleanup-failure", Date.now()],
+				);
+			await dbOps.createOAuthSession(
+				sessionId,
+				"reauth-cleanup-failure",
+				"test-verifier",
+				"claude-oauth",
+			);
+
+			const res = await handler(
+				new Request("http://localhost/api/oauth/reauth/anthropic/callback", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ sessionId, code: "some-auth-code" }),
+				}),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			expect(cleanup).toHaveBeenCalledWith(sessionId);
+			expect(res.status).toBe(200);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+			cleanup.mockRestore();
+			completeReauth.mockRestore();
 		}
 	});
 });

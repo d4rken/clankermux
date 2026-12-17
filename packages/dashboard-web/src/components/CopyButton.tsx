@@ -106,7 +106,7 @@ export function CopyButton({
 			return;
 		}
 		const text = typeof getValue === "function" ? getValue() : (value ?? "");
-		finishCopy(text);
+		void finishCopy(text);
 	};
 
 	return (
