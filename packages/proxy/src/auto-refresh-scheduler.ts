@@ -518,7 +518,7 @@ export class AutoRefreshScheduler {
 					log.error(`Auto-refresh stack trace: ${error.stack}`);
 				}
 			} else if (error !== undefined && error !== null) {
-				log.error(`Error in auto-refresh check: ${JSON.stringify(error)}`);
+				log.error("Error in auto-refresh check:", error);
 			} else {
 				log.error(
 					"Error in auto-refresh check: Unknown error (possibly undefined or null)",
