@@ -640,6 +640,8 @@ export interface AnalyticsResponse {
 		 * session yields no project.
 		 */
 		ambiguousRequests: number;
+		/** Optional because an older server may not populate it. */
+		tokenBreakdown?: TokenBreakdown;
 	}>;
 	// Attribution coverage over the WHOLE filtered range — every request the
 	// filters select, not just the projects that survive projectBreakdown's

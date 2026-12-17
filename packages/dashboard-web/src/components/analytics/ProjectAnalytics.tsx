@@ -1,4 +1,4 @@
-import type { AnalyticsResponse } from "@clankermux/types";
+import type { AnalyticsResponse, TokenBreakdown } from "@clankermux/types";
 import {
 	formatCost,
 	formatNumber,
@@ -38,6 +38,15 @@ type ProjectBreakdownRow = NonNullable<
 // as a sentinel string, so a project literally named "no-project" can't collide.
 const NO_PROJECT_LABEL = "(no project)";
 
+// "—" rather than "0" when the server sent no split, so an absent figure never
+// reads as a measured zero.
+function splitCell(
+	row: ProjectBreakdownRow,
+	key: keyof TokenBreakdown,
+): string {
+	return row.tokenBreakdown ? formatTokens(row.tokenBreakdown[key]) : "—";
+}
+
 function projectLabel(project: string | null): string {
 	return project ?? NO_PROJECT_LABEL;
 }
@@ -60,9 +69,9 @@ interface ProjectAnalyticsProps {
 }
 
 /**
- * Project Breakdown — a per-project table with requests, tokens, plan/api cost
- * split, and success rate. Rows arrive from the server already ordered by
- * total tokens.
+ * Project Breakdown — a per-project table with requests, tokens by type,
+ * plan/api cost split, and success rate. Rows arrive from the server already
+ * ordered by total tokens.
  */
 export function ProjectAnalytics({
 	projectBreakdown,
@@ -117,7 +126,11 @@ export function ProjectAnalytics({
 							<TableRow>
 								<TableHead>Project</TableHead>
 								<TableHead className="text-right">Requests</TableHead>
-								<TableHead className="text-right">Tokens</TableHead>
+								<TableHead className="text-right">Input</TableHead>
+								<TableHead className="text-right">Cache Write</TableHead>
+								<TableHead className="text-right">Cache Read</TableHead>
+								<TableHead className="text-right">Output</TableHead>
+								<TableHead className="text-right">Total</TableHead>
 								<TableHead className="text-right">Plan Value</TableHead>
 								<TableHead className="text-right">Token Cost</TableHead>
 								<TableHead className="text-right">Success</TableHead>
@@ -137,6 +150,18 @@ export function ProjectAnalytics({
 									</TableCell>
 									<TableCell className="figure text-right">
 										{formatNumber(row.requests)}
+									</TableCell>
+									<TableCell className="figure text-right">
+										{splitCell(row, "inputTokens")}
+									</TableCell>
+									<TableCell className="figure text-right">
+										{splitCell(row, "cacheCreationInputTokens")}
+									</TableCell>
+									<TableCell className="figure text-right">
+										{splitCell(row, "cacheReadInputTokens")}
+									</TableCell>
+									<TableCell className="figure text-right">
+										{splitCell(row, "outputTokens")}
 									</TableCell>
 									<TableCell className="figure text-right">
 										{formatTokens(row.totalTokens)}

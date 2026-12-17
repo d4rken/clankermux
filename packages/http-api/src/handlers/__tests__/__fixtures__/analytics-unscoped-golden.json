@@ -807,7 +807,13 @@
 			"totalTokens": 5000,
 			"measuredRequests": 4,
 			"inferredRequests": 0,
-			"ambiguousRequests": 0
+			"ambiguousRequests": 0,
+			"tokenBreakdown": {
+				"inputTokens": 1500,
+				"cacheReadInputTokens": 2500,
+				"cacheCreationInputTokens": 500,
+				"outputTokens": 500
+			}
 		},
 		{
 			"project": "beta",
@@ -819,7 +825,13 @@
 			"totalTokens": 3000,
 			"measuredRequests": 3,
 			"inferredRequests": 0,
-			"ambiguousRequests": 0
+			"ambiguousRequests": 0,
+			"tokenBreakdown": {
+				"inputTokens": 900,
+				"cacheReadInputTokens": 1500,
+				"cacheCreationInputTokens": 300,
+				"outputTokens": 300
+			}
 		},
 		{
 			"project": null,
@@ -831,7 +843,13 @@
 			"totalTokens": 3000,
 			"measuredRequests": 3,
 			"inferredRequests": 1,
-			"ambiguousRequests": 1
+			"ambiguousRequests": 1,
+			"tokenBreakdown": {
+				"inputTokens": 1200,
+				"cacheReadInputTokens": 2000,
+				"cacheCreationInputTokens": 400,
+				"outputTokens": 400
+			}
 		}
 	],
 	"projectAttributionCoverage": {
