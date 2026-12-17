@@ -53,6 +53,12 @@ async function insertRequest(opts: {
 	totalTokens: number;
 	costUsd: number;
 	billingType: "plan" | "api" | null;
+	tokens?: {
+		input: number | null;
+		cacheRead: number | null;
+		cacheWrite: number | null;
+		output: number | null;
+	};
 	/** Omitted = a legacy row written before the column existed (SQL NULL). */
 	attributionSource?: ProjectAttributionSource;
 }): Promise<void> {
@@ -60,14 +66,20 @@ async function insertRequest(opts: {
 		`INSERT INTO requests (
 			id, timestamp, method, path, status_code, success,
 			response_time_ms, failover_attempts, model, total_tokens,
-			cost_usd, billing_type, project, project_attribution_source
-		) VALUES (?, ?, 'POST', '/v1/messages', ?, ?, 100, 0, 'claude-opus', ?, ?, ?, ?, ?)`,
+			input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+			output_tokens, cost_usd, billing_type, project,
+			project_attribution_source
+		) VALUES (?, ?, 'POST', '/v1/messages', ?, ?, 100, 0, 'claude-opus', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		[
 			opts.id,
 			opts.timestamp,
 			opts.success ? 200 : 500,
 			opts.success,
 			opts.totalTokens,
+			opts.tokens?.input ?? null,
+			opts.tokens?.cacheRead ?? null,
+			opts.tokens?.cacheWrite ?? null,
+			opts.tokens?.output ?? null,
 			opts.costUsd,
 			opts.billingType,
 			opts.project,
@@ -166,6 +178,12 @@ describe("analytics projectBreakdown", () => {
 				measuredRequests: 0,
 				inferredRequests: 0,
 				ambiguousRequests: 0,
+				tokenBreakdown: {
+					inputTokens: 0,
+					cacheReadInputTokens: 0,
+					cacheCreationInputTokens: 0,
+					outputTokens: 0,
+				},
 			},
 			{
 				project: "alpha",
@@ -178,6 +196,12 @@ describe("analytics projectBreakdown", () => {
 				measuredRequests: 0,
 				inferredRequests: 0,
 				ambiguousRequests: 0,
+				tokenBreakdown: {
+					inputTokens: 0,
+					cacheReadInputTokens: 0,
+					cacheCreationInputTokens: 0,
+					outputTokens: 0,
+				},
 			},
 			{
 				project: null,
@@ -190,6 +214,12 @@ describe("analytics projectBreakdown", () => {
 				measuredRequests: 0,
 				inferredRequests: 0,
 				ambiguousRequests: 0,
+				tokenBreakdown: {
+					inputTokens: 0,
+					cacheReadInputTokens: 0,
+					cacheCreationInputTokens: 0,
+					outputTokens: 0,
+				},
 			},
 			{
 				project: "no-project",
@@ -202,8 +232,71 @@ describe("analytics projectBreakdown", () => {
 				measuredRequests: 0,
 				inferredRequests: 0,
 				ambiguousRequests: 0,
+				tokenBreakdown: {
+					inputTokens: 0,
+					cacheReadInputTokens: 0,
+					cacheCreationInputTokens: 0,
+					outputTokens: 0,
+				},
 			},
 		]);
+	});
+
+	it("splits each bucket's tokens into input, cache read, cache write and output", async () => {
+		const now = Date.now();
+		await insertRequest({
+			id: "s1",
+			timestamp: now - 1000,
+			project: "split",
+			success: true,
+			totalTokens: 1111,
+			costUsd: 0,
+			billingType: "plan",
+			tokens: { input: 1, cacheRead: 1000, cacheWrite: 100, output: 10 },
+		});
+		await insertRequest({
+			id: "s2",
+			timestamp: now - 2000,
+			project: "split",
+			success: true,
+			totalTokens: 2220,
+			costUsd: 0,
+			billingType: "plan",
+			tokens: { input: 20, cacheRead: 2000, cacheWrite: null, output: 200 },
+		});
+		await insertRequest({
+			id: "s3",
+			timestamp: now - 3000,
+			project: null,
+			success: true,
+			totalTokens: 7,
+			costUsd: 0,
+			billingType: "api",
+			tokens: { input: 3, cacheRead: null, cacheWrite: 4, output: null },
+		});
+
+		const data = await fetchAnalytics({});
+
+		const byProject = new Map(
+			data.projectBreakdown.map(
+				(row: { project: string | null; tokenBreakdown: unknown }) => [
+					row.project,
+					row.tokenBreakdown,
+				],
+			),
+		);
+		expect(byProject.get("split")).toEqual({
+			inputTokens: 21,
+			cacheReadInputTokens: 3000,
+			cacheCreationInputTokens: 100,
+			outputTokens: 210,
+		});
+		expect(byProject.get(null)).toEqual({
+			inputTokens: 3,
+			cacheReadInputTokens: 0,
+			cacheCreationInputTokens: 4,
+			outputTokens: 0,
+		});
 	});
 
 	it("filters totals, timeSeries, and the breakdown by named projects", async () => {

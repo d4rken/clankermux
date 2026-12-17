@@ -177,7 +177,7 @@ function assertFullResponse(
 	return response as FullAnalyticsResponse;
 }
 
-/** One row of the additional-data UNION (the 14-column contract below). */
+/** One row of the additional-data UNION (the 18-column contract below). */
 type AdditionalDataRow = {
 	data_type: string;
 	name: string;
@@ -193,6 +193,10 @@ type AdditionalDataRow = {
 	measured_requests: number | null;
 	inferred_requests: number | null;
 	ambiguous_requests: number | null;
+	input_token_sum: number | null;
+	cache_read_token_sum: number | null;
+	cache_write_token_sum: number | null;
+	output_token_sum: number | null;
 };
 
 /**
@@ -215,7 +219,7 @@ type AdditionalDataBranch = {
 	binds: (queryParams: readonly (string | number)[]) => (string | number)[];
 };
 
-// The 14-column contract every branch must match, in this exact order:
+// The 18-column contract every branch must match, in this exact order:
 //  1. data_type TEXT              8. plan_cost_usd DOUBLE PRECISION
 //  2. name TEXT                   9. api_cost_usd DOUBLE PRECISION
 //  3. secondary_name TEXT        10. total_cost_usd DOUBLE PRECISION
@@ -223,6 +227,8 @@ type AdditionalDataBranch = {
 //  5. requests BIGINT            12. measured_requests BIGINT  (project_breakdown* only)
 //  6. success_rate DOUBLE PREC.  13. inferred_requests BIGINT  (project_breakdown* only)
 //  7. cost_usd DOUBLE PRECISION  14. ambiguous_requests BIGINT (project_breakdown* only)
+// 15-18. input_token_sum, cache_read_token_sum, cache_write_token_sum,
+//        output_token_sum BIGINT (project_breakdown* only)
 //
 // q6/q7 split: the named-project branch is truncated to the top N by tokens, so
 // the no-project bucket — an ordinary GROUP BY row when the two shared one
@@ -395,7 +401,11 @@ function additionalDataBranches(
 					CAST(NULL AS BIGINT) as total_tokens,
 					CAST(NULL AS BIGINT) as measured_requests,
 					CAST(NULL AS BIGINT) as inferred_requests,
-					CAST(NULL AS BIGINT) as ambiguous_requests
+					CAST(NULL AS BIGINT) as ambiguous_requests,
+					CAST(NULL AS BIGINT) as input_token_sum,
+					CAST(NULL AS BIGINT) as cache_read_token_sum,
+					CAST(NULL AS BIGINT) as cache_write_token_sum,
+					CAST(NULL AS BIGINT) as output_token_sum
 				FROM requests r
 				WHERE ${whereClause} AND r.model IS NOT NULL
 				-- Rank MODELS, then return every row belonging to the ones that
@@ -446,7 +456,11 @@ function additionalDataBranches(
 					CAST(NULL AS BIGINT) as total_tokens,
 					CAST(NULL AS BIGINT) as measured_requests,
 					CAST(NULL AS BIGINT) as inferred_requests,
-					CAST(NULL AS BIGINT) as ambiguous_requests
+					CAST(NULL AS BIGINT) as ambiguous_requests,
+					CAST(NULL AS BIGINT) as input_token_sum,
+					CAST(NULL AS BIGINT) as cache_read_token_sum,
+					CAST(NULL AS BIGINT) as cache_write_token_sum,
+					CAST(NULL AS BIGINT) as output_token_sum
 				FROM (
 					SELECT
 						r.account_used,
@@ -484,7 +498,11 @@ function additionalDataBranches(
 					SUM(COALESCE(total_tokens, 0)) as total_tokens,
 					CAST(NULL AS BIGINT) as measured_requests,
 					CAST(NULL AS BIGINT) as inferred_requests,
-					CAST(NULL AS BIGINT) as ambiguous_requests
+					CAST(NULL AS BIGINT) as ambiguous_requests,
+					CAST(NULL AS BIGINT) as input_token_sum,
+					CAST(NULL AS BIGINT) as cache_read_token_sum,
+					CAST(NULL AS BIGINT) as cache_write_token_sum,
+					CAST(NULL AS BIGINT) as output_token_sum
 				FROM requests r
 				WHERE ${whereClause} AND COALESCE(r.cost_usd, 0) > 0 AND r.model IS NOT NULL
 				-- Rank MODELS, then take every row belonging to the ones that won,
@@ -536,7 +554,11 @@ function additionalDataBranches(
 					CAST(NULL AS BIGINT) as total_tokens,
 					CAST(NULL AS BIGINT) as measured_requests,
 					CAST(NULL AS BIGINT) as inferred_requests,
-					CAST(NULL AS BIGINT) as ambiguous_requests
+					CAST(NULL AS BIGINT) as ambiguous_requests,
+					CAST(NULL AS BIGINT) as input_token_sum,
+					CAST(NULL AS BIGINT) as cache_read_token_sum,
+					CAST(NULL AS BIGINT) as cache_write_token_sum,
+					CAST(NULL AS BIGINT) as output_token_sum
 				FROM requests r
 				LEFT JOIN api_keys k ON k.id = r.api_key_id
 				WHERE ${ratedWhereClause} AND r.api_key_id IS NOT NULL
@@ -565,7 +587,11 @@ function additionalDataBranches(
 					CAST(NULL AS BIGINT) as total_tokens,
 					CAST(NULL AS BIGINT) as measured_requests,
 					CAST(NULL AS BIGINT) as inferred_requests,
-					CAST(NULL AS BIGINT) as ambiguous_requests
+					CAST(NULL AS BIGINT) as ambiguous_requests,
+					CAST(NULL AS BIGINT) as input_token_sum,
+					CAST(NULL AS BIGINT) as cache_read_token_sum,
+					CAST(NULL AS BIGINT) as cache_write_token_sum,
+					CAST(NULL AS BIGINT) as output_token_sum
 				FROM requests r
 				LEFT JOIN accounts a ON a.id = r.account_used
 				WHERE ${whereClause} AND r.model IS NOT NULL
@@ -601,7 +627,11 @@ function additionalDataBranches(
 					-- otherwise dilute every range that spans the deploy.
 					SUM(CASE WHEN r.project_attribution_source IS NOT NULL THEN 1 ELSE 0 END) as measured_requests,
 					SUM(CASE WHEN r.project_attribution_source = 'session_inherited' THEN 1 ELSE 0 END) as inferred_requests,
-					SUM(CASE WHEN r.project_attribution_source = 'session_ambiguous' THEN 1 ELSE 0 END) as ambiguous_requests
+					SUM(CASE WHEN r.project_attribution_source = 'session_ambiguous' THEN 1 ELSE 0 END) as ambiguous_requests,
+					SUM(COALESCE(r.input_tokens, 0)) as input_token_sum,
+					SUM(COALESCE(r.cache_read_input_tokens, 0)) as cache_read_token_sum,
+					SUM(COALESCE(r.cache_creation_input_tokens, 0)) as cache_write_token_sum,
+					SUM(COALESCE(r.output_tokens, 0)) as output_token_sum
 				FROM requests r
 				WHERE ${ratedWhereClause} AND r.project IS NOT NULL
 				-- Positional: "GROUP BY name" would bind to a source column if
@@ -635,7 +665,11 @@ function additionalDataBranches(
 					SUM(COALESCE(r.total_tokens, 0)) as total_tokens,
 					SUM(CASE WHEN r.project_attribution_source IS NOT NULL THEN 1 ELSE 0 END) as measured_requests,
 					SUM(CASE WHEN r.project_attribution_source = 'session_inherited' THEN 1 ELSE 0 END) as inferred_requests,
-					SUM(CASE WHEN r.project_attribution_source = 'session_ambiguous' THEN 1 ELSE 0 END) as ambiguous_requests
+					SUM(CASE WHEN r.project_attribution_source = 'session_ambiguous' THEN 1 ELSE 0 END) as ambiguous_requests,
+					SUM(COALESCE(r.input_tokens, 0)) as input_token_sum,
+					SUM(COALESCE(r.cache_read_input_tokens, 0)) as cache_read_token_sum,
+					SUM(COALESCE(r.cache_creation_input_tokens, 0)) as cache_write_token_sum,
+					SUM(COALESCE(r.output_tokens, 0)) as output_token_sum
 				FROM requests r
 				WHERE ${ratedWhereClause} AND r.project IS NULL
 				HAVING COUNT(*) > 0
@@ -1122,6 +1156,12 @@ export function createAnalyticsHandler(context: APIContext) {
 				measuredRequests: Number(row.measured_requests) || 0,
 				inferredRequests: Number(row.inferred_requests) || 0,
 				ambiguousRequests: Number(row.ambiguous_requests) || 0,
+				tokenBreakdown: {
+					inputTokens: Number(row.input_token_sum) || 0,
+					cacheReadInputTokens: Number(row.cache_read_token_sum) || 0,
+					cacheCreationInputTokens: Number(row.cache_write_token_sum) || 0,
+					outputTokens: Number(row.output_token_sum) || 0,
+				},
 			});
 
 			// The no-project bucket comes from its own untruncated branch (q7),
@@ -1842,7 +1882,7 @@ export function createAnalyticsHandler(context: APIContext) {
 			// Tiers 2 and 3 are inferences and are never written back to the row;
 			// the per-source counts below are what lets the dashboard mark them as
 			// such. Two standalone queries rather than UNION branches: the shared
-			// 14-column contract carries two string columns and this grain needs
+			// 18-column contract carries two string columns and this grain needs
 			// far more.
 			const clientEfficiencyRows =
 				(await runPhase("client_efficiency", want("clientEfficiency"), () =>
