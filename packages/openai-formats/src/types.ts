@@ -207,8 +207,6 @@ export interface TransformStreamContext {
 	nextBlockIndex: number;
 	/** Maps OpenAI tool_call delta index → Anthropic content_block index. */
 	toolCallBlockIndices: Record<number, number>;
-	/** Tool calls whose accumulated arguments passed maxToolCallLength. */
-	overflowedToolCalls: Set<number>;
 	maxToolCallLength: number;
 	maxToolCallIndex: number;
 }

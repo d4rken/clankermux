@@ -74,14 +74,10 @@ function emitToolCallJson(
 
 /**
  * A reply the output limit cut off says so, whatever block it was cut off in.
- * So does one whose tool-call arguments outgrew maxToolCallLength.
  */
 function lengthStopReason(context: TransformStreamContext): string | undefined {
-	if (context.finishReason === "length") {
-		return mapOpenAIFinishReason(context.finishReason);
-	}
-	return context.overflowedToolCalls.size > 0
-		? mapOpenAIFinishReason("length")
+	return context.finishReason === "length"
+		? mapOpenAIFinishReason(context.finishReason)
 		: undefined;
 }
 
@@ -285,7 +281,6 @@ export function transformStreamingResponse(response: Response): Response {
 					toolCallAccumulators: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
-					overflowedToolCalls: new Set(),
 					maxToolCallLength: 1_000_000,
 					maxToolCallIndex: 100,
 				} as TransformStreamContext;
@@ -297,7 +292,8 @@ export function transformStreamingResponse(response: Response): Response {
 			) {
 				try {
 					const context = this.context;
-					// start() always sets the context, so it is null only after [DONE].
+					// start() always sets the context, so it is null only once the
+					// reply has ended: after [DONE] or a tool-call overflow.
 					if (!context) return;
 					// Decode the chunk and add to buffer
 					context.buffer += decoder.decode(chunk, { stream: true });
@@ -491,18 +487,33 @@ export function transformStreamingResponse(response: Response): Response {
 
 									// Buffer argument chunk (mirrors qwen-code's StreamingToolCallParser:
 									// currentBuffer + chunk, emit complete JSON at stream end)
-									if (context.overflowedToolCalls.has(idx)) continue;
 									const accumulated =
 										(context.toolCallAccumulators[idx] || "") +
 										(toolCall.function?.arguments || "");
 									if (accumulated.length > context.maxToolCallLength) {
-										// Later chunks would splice into the middle of the JSON,
-										// so the call keeps what fit and stops there.
-										context.overflowedToolCalls.add(idx);
+										// A call cut short would still parse once repaired and
+										// run on truncated input, so the whole reply fails.
 										log.warn(
-											`Tool call arguments exceed max length for index ${idx} (${accumulated.length}/${context.maxToolCallLength})`,
+											`Tool call arguments exceed max length for index ${idx} (${accumulated.length}/${context.maxToolCallLength}); failing the reply`,
 										);
-										continue;
+										const error = {
+											type: "error",
+											error: {
+												type: "api_error",
+												code: "tool_call_arguments_too_large",
+												message: `Tool call arguments exceeded the ${context.maxToolCallLength}-character limit`,
+											},
+										};
+										if (!context.sawUsage) {
+											markUpstreamReportedNoUsage(context.requestId ?? null);
+										}
+										this.context = null;
+										controller.enqueue(encoder.encode("event: error\n"));
+										controller.enqueue(
+											encoder.encode(`data: ${JSON.stringify(error)}\n\n`),
+										);
+										controller.terminate();
+										return;
 									}
 									context.toolCallAccumulators[idx] = accumulated;
 								}
