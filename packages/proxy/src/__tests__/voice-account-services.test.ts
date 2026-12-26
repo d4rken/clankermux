@@ -17,11 +17,15 @@ let ctx: ProxyContext;
 async function insertAccount(
 	id: string,
 	provider: string,
-	extra: { voice?: boolean; paused?: string | null } = {},
+	extra: {
+		voice?: boolean;
+		paused?: string | null;
+		customEndpoint?: string | null;
+	} = {},
 ): Promise<void> {
 	await db.getAdapter().run(
-		`INSERT INTO accounts (id, name, provider, access_token, refresh_token, expires_at, created_at, voice_enabled, paused, pause_reason)
-			 VALUES (?, ?, ?, ?, 'refresh', ?, ?, ?, ?, ?)`,
+		`INSERT INTO accounts (id, name, provider, access_token, refresh_token, expires_at, created_at, voice_enabled, paused, pause_reason, custom_endpoint)
+			 VALUES (?, ?, ?, ?, 'refresh', ?, ?, ?, ?, ?, ?)`,
 		[
 			id,
 			`name-${id}`,
@@ -32,6 +36,7 @@ async function insertAccount(
 			extra.voice ? 1 : 0,
 			extra.paused ? 1 : 0,
 			extra.paused ?? null,
+			extra.customEndpoint ?? null,
 		],
 	);
 }
@@ -136,6 +141,18 @@ describe("listVoiceAccountFacts", () => {
 
 	it("offers nothing to a key it cannot find", async () => {
 		expect(await listVoiceAccountFacts(ctx, "no-such-key")).toEqual([]);
+	});
+
+	it("treats a voice flag on a non-ChatGPT endpoint as off", async () => {
+		await insertAccount("moved", "codex", {
+			voice: true,
+			customEndpoint: "https://api.example.test/v1",
+		});
+		const key = await insertApiKey(db, "cnc", unpinned);
+		const moved = (await listVoiceAccountFacts(ctx, key.id)).find(
+			(f) => f.accountId === "moved",
+		);
+		expect(moved?.voiceEnabled).toBe(false);
 	});
 });
 

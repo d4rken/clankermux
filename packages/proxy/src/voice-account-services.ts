@@ -19,6 +19,7 @@ import {
 	type UsageData,
 	usageCache,
 } from "@clankermux/providers";
+import { targetsChatGptCodexBackend } from "@clankermux/providers/codex";
 import type { Account } from "@clankermux/types";
 import { chatGptCloudflareCookieJar } from "./chatgpt-cloudflare-cookies";
 import { getCodexObservationEpoch } from "./codex-observation-fence";
@@ -170,7 +171,10 @@ export async function listVoiceAccountFacts(
 			accountId: account.id,
 			accountName: account.name,
 			provider: account.provider,
-			voiceEnabled: account.voice_enabled,
+			// Voice calls are created on the ChatGPT backend, so a flag left on
+			// after the endpoint moved elsewhere does not count.
+			voiceEnabled:
+				account.voice_enabled && targetsChatGptCodexBackend(account),
 			available: isAccountAvailable(account, now),
 			ceilingHeld: isHeldAtUsageCeiling(account, null, now),
 			weeklyUsedPct: weeklyUsedPct(account, now),
