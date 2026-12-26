@@ -142,6 +142,9 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
 		strictMcpConfig: true,
 		settingSources: [],
 		settings: { autoMemoryEnabled: false, includeGitInstructions: false },
+		// The SDK's current default, pinned against its announced switch to
+		// stdin; these settings hold nothing secret.
+		settingsDelivery: "argv",
 		skills: [],
 		plugins: [],
 		verbatimPrompts: true,

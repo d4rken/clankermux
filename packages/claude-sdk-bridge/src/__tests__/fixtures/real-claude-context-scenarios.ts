@@ -189,6 +189,23 @@ function describeCall(q: MockRequest) {
 		lastUserChars: JSON.stringify(
 			(body.messages ?? []).filter((m) => m.role === "user").at(-1) ?? null,
 		).length,
+		/** The last user message's `<system-reminder>` texts, which `conversation` leaves out. */
+		lastUserReminders: (() => {
+			const last = (body.messages ?? [])
+				.filter((m) => m.role === "user")
+				.at(-1);
+			if (!last) return [];
+			return (
+				typeof last.content === "string"
+					? [{ type: "text", text: last.content }]
+					: (last.content as Block[])
+			)
+				.filter(
+					(b) =>
+						b.type === "text" && String(b.text).startsWith("<system-reminder>"),
+				)
+				.map((b) => String(b.text));
+		})(),
 		toolResults: results.length,
 		toolResultChars: results.map((b) =>
 			typeof b.content === "string"
@@ -401,7 +418,7 @@ function rule(marker: string, r: Omit<MockRule, "marker">) {
  */
 const WINDOW_200K_MODEL = "claude-sonnet-4-6";
 
-/** Opus and Sonnet 5.6, bare and `[1m]`: newer than the bundled CLI. */
+/** Opus and Sonnet 5.6, bare and `[1m]`. */
 const MODELS_5_6 = [
 	"claude-opus-5-6",
 	"claude-sonnet-5-6",
@@ -656,7 +673,6 @@ await scenario("window", async () => {
 		["claude-opus-5-5[1m]", 1_020_000],
 		["claude-fable-5-2[1m]", 900_000],
 		["claude-fable-5-2[1m]", 1_020_000],
-		// Newer than the bundled CLI's model table.
 		...MODELS_5_6.flatMap((model) =>
 			[900_000, 1_020_000].map((tokens) => [model, tokens] as [string, number]),
 		),

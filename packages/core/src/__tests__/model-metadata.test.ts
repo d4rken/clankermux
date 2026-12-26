@@ -407,8 +407,7 @@ describe("published model metadata", () => {
 
 	it("publishes 1M for exactly the natively-1M bare ids on Anthropic routes", async () => {
 		await loadCatalogue();
-		// Claude Code 2.1.330's native_1m models, plus the 5.6 models it predates;
-		// every catalogue entry here lists 1M.
+		// Every catalogue entry here lists 1M.
 		const native = [
 			"claude-haiku-5-5",
 			"claude-sonnet-5",

@@ -317,7 +317,7 @@ describe.skipIf(reason !== null)(
 			TIMEOUT,
 		);
 
-		describe("Opus and Sonnet 5.6, newer than the bundled CLI's model table", () => {
+		describe("Opus and Sonnet 5.6", () => {
 			type Call = {
 				status: number | null;
 				model: unknown;
@@ -373,7 +373,7 @@ describe.skipIf(reason !== null)(
 			);
 
 			it(
-				"carries an explicit xhigh or max effort exactly, and Claude Code's default high without one",
+				"carries an explicit xhigh or max effort exactly, and Claude Code's default medium without one",
 				async () => {
 					const s = await runs();
 					for (const model of MODELS) {
@@ -384,7 +384,7 @@ describe.skipIf(reason !== null)(
 							}
 						// Not absent: Claude Code sends its own default.
 						for (const call of (s[`${model} none`] as Run).calls)
-							expect(call.outputConfig).toEqual({ effort: "high" });
+							expect(call.outputConfig).toEqual({ effort: "medium" });
 					}
 				},
 				TIMEOUT,

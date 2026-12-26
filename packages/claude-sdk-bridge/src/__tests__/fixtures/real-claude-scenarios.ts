@@ -2552,8 +2552,8 @@ await scenario("structuredSchemaEnforcement", async () => {
 });
 
 // The 5.6 models reject `thinking` of type disabled, between_tools or enabled
-// with a budget, and any sampling field; their ids are newer than the bundled
-// CLI's model table. Each run: a tool round, then a resumed turn.
+// with a budget, and any sampling field. Each run: a tool round, then a
+// resumed turn.
 await scenario("model56RequestShape", async () => {
 	const own = makeBridge({
 		maxProcesses: 8,

@@ -379,13 +379,13 @@ made private, never deleted: no pid says whether a process still uses them.
 - A `[1m]` model goes to Claude Code as is. Claude Code sends the bare id, so
   the inner route plans both forms (`sdkBridgeCandidatesForModel`). It adds
   the 1M beta header (`context-1m-2025-08-07`) only for a model its table
-  does not mark `native_1m`; a natively-1M model (Sonnet 5 and 5.5, Opus 4.7
-  and later, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from CLI
-  2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
+  does not mark `native_1m`; a natively-1M model (Sonnet 5, 5.5 and 5.6,
+  Opus 4.7 and later, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from
+  CLI 2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
   any `ANTHROPIC_BASE_URL`. The API serves those models past 200k without
-  the beta, so the bridge adds no beta and caps no bare id. Opus and Sonnet
-  5.6 are newer than CLI 2.1.330's table: both run at 1M by the bare id, but
-  their `[1m]` ids go out with the 1M beta. Only
+  the beta, so the bridge adds no beta and caps no bare id. On 2.1.358 Opus
+  and Sonnet 5.6 behave like the rest, bare or `[1m]`: no beta, a 1M window
+  (on 2.1.330, which predates them, their `[1m]` ids drew the beta). Only
   `claude-opus-5-5[1m]`, `claude-opus-5-6[1m]`,
   `claude-fable-5-1[1m]`, `claude-fable-5-2[1m]`, `claude-sonnet-5[1m]` and
   `claude-sonnet-5-6[1m]`
@@ -422,37 +422,42 @@ made private, never deleted: no pid says whether a process still uses them.
   Opus 5.5 is retried on `claude-opus-4-8`, which the inner listener refuses
   as unplanned. With it the refused message reaches the client with
   `stop_reason: refusal`, and the turn is `completed`: the error result
-  Claude Code reports after a refusal does not fail it. Its session keeps
-  the refused exchange as the client has it, so the next turn resumes it.
+  Claude Code reports after a refusal does not fail it, and the next turn
+  resumes its session. From CLI 2.1.358 the resumed call no longer carries
+  the refused question and answer the client still has: Claude Code puts a
+  `<system-reminder>` in their place ("A message from the user stood here.
+  A safety check blocked it before it was answered, and the user saw an
+  error. …").
   A reply that ends on anything but `tool_use` with client calls in it (a
   refusal after a tool_use: its calls are withheld, above) settles the turn
   the same way, with that reason in its `error_message`: the process ends
   at once, and the next turn rebuilds.
 - `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1`: from CLI 2.1.290 Claude Code
   answers a refusal on any model by adding a user message ("Your response
-  above was stopped by a safety classifier — …") to the session and asking
+  above was stopped by a safety classifier — …", a `<system-reminder>` on
+  2.1.358) to the session and asking
   the same model once more. The client never sent that message, its session
   would no longer match the client's history, and the refusal would never
   reach the client. With the retry armed, `CLAUDE_CODE_NO_MODEL_FALLBACK`'s
   Opus 4.8 fallback does not take the first refusal either; that control
   runs with this setting in place.
 - From CLI 2.1.330 a 400 or 422 that no other recovery claimed is sent
-  again once per session, without the `thinking-token-count-2026-05-13`
-  beta (`retry:thinking-token-count-unclaimed`; the session drops the beta
-  when the resend succeeds) or without `thinking.display`
-  (`retry:thinking-display-unclaimed`), with the same messages. It is
-  neither a compaction nor a tool-result clear. A `billing_error` is never
-  resent; a 400 with a `details.error_code` (`claude_code_version_too_old`)
-  takes only the `thinking.display` one. A persistent 400 (out of extra
+  again. On 2.1.330 the resend left out the `thinking-token-count-2026-05-13`
+  beta (`retry:thinking-token-count-unclaimed`) or `thinking.display`
+  (`retry:thinking-display-unclaimed`); on 2.1.358 the mock's unclaimed 422
+  goes out once more byte for byte (same headers, same body) and the session
+  keeps the beta. Either way it carries the same messages and is neither a
+  compaction nor a tool-result clear. A persistent 400 (out of extra
   usage, too old) meets every resend on the same account, so the newest
   call still decides the give-up and the failover is unchanged: the
   server's real-binary suite saw three 400 sends on one account for "out
-  of extra usage".
+  of extra usage" on 2.1.330, and still one account on 2.1.358.
 - Every tool is listed with `anthropic/maxResultSizeChars` at
   `MAX_TOOL_RESULT_CHARS`. Without it Claude Code previews any result over
-  50,000 characters, and answers one over 25,000 tokens (it counts them
-  with `/v1/messages/count_tokens`, unless from CLI 2.1.330 its own
-  estimate is past four times the limit) with an error string instead. The
+  50,000 characters, and answers one over 25,000 tokens with an error
+  string instead (CLI 2.1.358 estimates the tokens itself; 2.1.330 asked
+  `/v1/messages/count_tokens` unless its estimate was past four times the
+  limit). The
   declaration skips that token check for text; a result with an image
   still takes it and is cut to 25,000 tokens, hence
   `MAX_MCP_OUTPUT_TOKENS=100000000`.
@@ -460,7 +465,8 @@ made private, never deleted: no pid says whether a process still uses them.
   text `[document omitted]` (`toMcpResult`): MCP results carry no documents.
 - Options: `tools: []` (`["WebSearch"]` for a hosted web search, below), `settingSources: []`, `skills: []`, `plugins: []`,
   `strictMcpConfig`, `verbatimPrompts`, `systemPrompt.snapshot: false` (a
-  resume renders the current policy's prompt), and
+  resume renders the current policy's prompt), `settingsDelivery: "argv"`
+  (the SDK's default; leaving it unset logs a deprecation from 0.3.358), and
   `pathToClaudeCodeExecutable` always set (skips a libc probe that blocks the
   event loop).
 
@@ -498,7 +504,7 @@ annotations from URLs in the text was declined on 2026-09-29.
   drops `blocked_domains` (the API takes one list or the other) and denies
   a call naming a domain outside the list. Side requests never get it.
 - **Sub-request.** Measured on CLI 2.1.280 and, for Sonnet 5, again on
-  2.1.330 (`real-claude.integration.test.ts` prints it): WebSearch makes its
+  2.1.330 and 2.1.358 (`real-claude.integration.test.ts` prints it): WebSearch makes its
   own streamed `/v1/messages` call on the turn's own model (the bare id for
   `[1m]`, with the 1M beta only where the turn's calls carry it, above), with
   `tools: [{type: "web_search_20250305", name: "web_search", max_uses: 8}]`,
@@ -559,7 +565,7 @@ it works with the bridge's own options (`tools: []`, `dontAsk`).
 
 - **Refused.** Next to non-empty `tools`, or with a schema whose JSON is
   over `SDK_BRIDGE_MAX_OUTPUT_SCHEMA_BYTES` (64 KiB, UTF-8): Agent SDK
-  0.3.330 passes it on the child's argv as `--json-schema <json>`, and Linux
+  0.3.358 passes it on the child's argv as `--json-schema <json>`, and Linux
   caps one argument at 128 KiB (`MAX_ARG_STRLEN`): past that the spawn fails
   with E2BIG. Both are field policy, so routing excludes the bridge. The cap
   is separate from the aggregate `maxSchemaBytes`, which counts it with the
@@ -586,7 +592,8 @@ it works with the bridge's own options (`tools: []`, `dontAsk`).
   never prose. A refusal before the head fails over instead (Safety
   refusal, above), and its 502 is the answer only when nothing else serves.
   Chat answers a mid-stream error as a JSON 502 when the client asked for
-  JSON. Measured against the mock upstream on CLI 2.1.330: a schema
+  JSON. Measured against the mock upstream on CLI 2.1.330 (the call counts
+  again on 2.1.358): a schema
   mismatch takes five model calls before the failed result; a
   StructuredOutput input cut off at `max_tokens` is retried the same way
   (each cut call streamed and answered 200, then an InputValidationError
@@ -693,6 +700,12 @@ update the patterns and the unit fixtures in `environment-block.test.ts`
 from what the new binary sends. "recovers a released park whose thinking
 was signed before the cut, with one refused call" fails if Claude Code
 stops recovering refused thinking on its own.
+
+From 2.1.358 the CLI ships as Bun bytecode: its JavaScript, model table
+included, is not in the binary as source, so behaviour has to be measured
+through the suites. Its string constants still are, Latin-1 ones as plain
+bytes and any with other characters (an em dash) as UTF-16LE, so grepping
+for an env name or a message still works.
 
 ## System prompt policies
 
