@@ -10,8 +10,13 @@ it("names the bare id of a measured 1M-context id, and nothing else", () => {
 		"claude-fable-5-2",
 	);
 	expect(oneMillionContextBase("claude-sonnet-5[1m]")).toBe("claude-sonnet-5");
+	expect(oneMillionContextBase("claude-opus-5-6[1m]")).toBe("claude-opus-5-6");
+	expect(oneMillionContextBase("claude-sonnet-5-6[1m]")).toBe(
+		"claude-sonnet-5-6",
+	);
 	for (const model of [
 		"claude-opus-5-5",
+		"claude-opus-5-6",
 		"claude-opus-5-5[1M]",
 		"claude-opus-5-5 [1m]",
 		"claude-haiku-4-5[1m]",

@@ -480,6 +480,23 @@ describe("published model metadata", () => {
 				tiers: [{ inputTokensAbove: 200_000, input: 10, output: 37.5 }],
 			},
 		});
+		for (const bare of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+			const base = await resolveClientModelMetadata({
+				targetModel: bare,
+				providers: ["anthropic"],
+			});
+			expect(base).toMatchObject({
+				maxOutputTokens: 128_000,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+			});
+			expect(base.cost).toBeDefined();
+			expect(
+				await resolveClientModelMetadata({
+					targetModel: `${bare}[1m]`,
+					providers: ["anthropic"],
+				}),
+			).toEqual({ ...base, contextWindow: 1_000_000 });
+		}
 		// The legacy spelling has no catalogue entry of its own, but the window
 		// and the efforts hold for it.
 		expect(

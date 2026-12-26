@@ -240,6 +240,158 @@ describe.skipIf(reason !== null)(
 		);
 
 		it(
+			"answers a 5.6 structured turn whose calls stop on schema_enforcement_failed from the StructuredOutput input alone",
+			async () => {
+				const s = scenario(await results(), "structuredSchemaEnforcement");
+				type Run = {
+					reply: {
+						status: number;
+						stop?: unknown;
+						content?: unknown[];
+						errors?: unknown[];
+						body?: Record<string, unknown>;
+						ms?: unknown;
+					};
+					turnStatus: unknown;
+					turnHttpStatus: unknown;
+					turnStopReason: unknown;
+					upstreamCalls: number;
+					upstreamStatuses: number[];
+					structuredToolStrict: unknown;
+					upstreamOutputConfig: unknown;
+				};
+				const run = (name: string) => s[name] as Run;
+				for (const name of ["valid", "validJson", "partial", "mismatch"])
+					console.log(
+						`[claude-sdk-bridge] schema_enforcement_failed ${name}: ${JSON.stringify(run(name).reply)} after ${run(name).upstreamCalls} call(s), turn ${run(name).turnStatus} ${run(name).turnHttpStatus} ${run(name).turnStopReason}; StructuredOutput strict ${JSON.stringify(run(name).structuredToolStrict)}, output_config ${JSON.stringify(run(name).upstreamOutputConfig)}`,
+					);
+				// The schema goes to the model as a tool, never as a format, so
+				// the API's own enforcement is not what Claude Code relies on.
+				expect(
+					(run("valid").upstreamOutputConfig as { format?: unknown } | null)
+						?.format,
+				).toBeUndefined();
+				// A valid input is the answer whatever the stop reason; the client
+				// never sees schema_enforcement_failed.
+				const answer = JSON.stringify({ city: "Zürich", temps: [0, -1.5] });
+				expect(run("valid").reply).toEqual({
+					status: 200,
+					content: [{ type: "text", text: answer }],
+					stop: "end_turn",
+					errors: [],
+					ms: expect.any(Number),
+				});
+				expect(run("valid").upstreamCalls).toBe(1);
+				expect(run("valid")).toMatchObject({
+					turnStatus: "completed",
+					turnStopReason: "end_turn",
+				});
+				expect(run("validJson").reply).toMatchObject({
+					status: 200,
+					body: {
+						content: [{ type: "text", text: answer }],
+						stop_reason: "end_turn",
+					},
+				});
+				// A cut or mismatching input is retried as for any other stop, and
+				// the miss is the coded 502, not the token limit's 200: no partial
+				// output reaches the client.
+				for (const name of ["partial", "mismatch"]) {
+					expect(run(name).upstreamCalls).toBeGreaterThan(1);
+					expect(new Set(run(name).upstreamStatuses)).toEqual(new Set([200]));
+					expect(run(name).reply).toEqual({
+						status: 502,
+						body: {
+							type: "error",
+							error: {
+								type: "api_error",
+								message: expect.any(String),
+								code: "structured_output_failed",
+							},
+						},
+						ms: expect.any(Number),
+					});
+					expect(run(name).turnStatus).toBe("failed");
+				}
+			},
+			TIMEOUT,
+		);
+
+		describe("Opus and Sonnet 5.6, newer than the bundled CLI's model table", () => {
+			type Call = {
+				status: number | null;
+				model: unknown;
+				thinking: unknown;
+				outputConfig: Record<string, unknown> | null;
+				sampling: string[];
+				maxTokens: unknown;
+				betas: string[];
+			};
+			type Run = {
+				stops: unknown[];
+				statuses: number[];
+				historyModes: unknown[];
+				calls: Call[];
+			};
+			const runs = async () =>
+				scenario(await results(), "model56RequestShape") as unknown as Record<
+					string,
+					Run
+				>;
+			const MODELS = ["claude-opus-5-6", "claude-sonnet-5-6"];
+
+			it(
+				"sends adaptive thinking and no sampling field, on a tool round and a resumed turn",
+				async () => {
+					const s = await runs();
+					for (const model of MODELS)
+						for (const effort of ["none", "xhigh", "max"]) {
+							const run = s[`${model} ${effort}`] as Run;
+							for (const call of run.calls)
+								console.log(
+									`[claude-sdk-bridge] ${model} effort ${effort}: thinking ${JSON.stringify(call.thinking)}, output_config ${JSON.stringify(call.outputConfig)}, sampling ${JSON.stringify(call.sampling)}, max_tokens ${call.maxTokens}, anthropic-beta ${call.betas.join(",")}`,
+								);
+							expect(run.stops).toEqual(["tool_use", "end_turn", "end_turn"]);
+							expect(run.statuses).toEqual([200, 200, 200]);
+							expect(run.historyModes).toEqual(["fresh", "resume"]);
+							// The tool call, the result, the resumed turn.
+							expect(run.calls).toHaveLength(3);
+							for (const call of run.calls) {
+								expect(call.status).toBe(200);
+								expect(call.model).toBe(model);
+								expect(call.thinking).toEqual({
+									type: "adaptive",
+									display: "summarized",
+								});
+								expect(call.sampling).toEqual([]);
+								expect(call.maxTokens).toBe(4096);
+								expect(call.betas).not.toContain("context-1m-2025-08-07");
+							}
+						}
+				},
+				TIMEOUT,
+			);
+
+			it(
+				"carries an explicit xhigh or max effort exactly, and Claude Code's default high without one",
+				async () => {
+					const s = await runs();
+					for (const model of MODELS) {
+						for (const effort of ["xhigh", "max"])
+							for (const call of (s[`${model} ${effort}`] as Run).calls) {
+								expect(call.outputConfig).toEqual({ effort });
+								expect(call.betas).toContain("effort-2025-11-24");
+							}
+						// Not absent: Claude Code sends its own default.
+						for (const call of (s[`${model} none`] as Run).calls)
+							expect(call.outputConfig).toEqual({ effort: "high" });
+					}
+				},
+				TIMEOUT,
+			);
+		});
+
+		it(
 			"sends the client's max_tokens upstream as Claude Code's output limit",
 			async () => {
 				const s = scenario(await results(), "outputLimit");

@@ -142,6 +142,13 @@ function expectUncompacted(run: Run) {
 const THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13";
 const ONE_MILLION_BETA = "context-1m-2025-08-07";
 
+const MODELS_5_6 = [
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+	"claude-opus-5-6[1m]",
+	"claude-sonnet-5-6[1m]",
+];
+
 const UNCOMPACTING_ENVS = [
 	"bridge",
 	"bridgePlusDisableCompact",
@@ -370,7 +377,12 @@ describe.skipIf(reason !== null)(
 					calls: 1,
 					terminal: "blocking_limit",
 				});
-				for (const model of ["claude-opus-5-5[1m]", "claude-fable-5-2[1m]"]) {
+				for (const model of [
+					"claude-opus-5-5[1m]",
+					"claude-fable-5-2[1m]",
+					// Newer than the bundled CLI's model table, bare or [1m].
+					...MODELS_5_6,
+				]) {
 					expect(outcome(`${model} 900000`)).toEqual({
 						calls: 2,
 						terminal: "completed",
@@ -506,6 +518,34 @@ describe.skipIf(reason !== null)(
 					for (const call of calls) {
 						expect(call.model).toBe(wire);
 						expect(call.betas).not.toContain(ONE_MILLION_BETA);
+					}
+				}
+			},
+			TIMEOUT,
+		);
+
+		it(
+			"sends Opus and Sonnet 5.6 by their bare id, adding the 1M beta only for [1m] as for a model outside its table",
+			async () => {
+				const s =
+					await scenario<Record<string, { first: Run; second: Run }>>(
+						"oneMillion",
+					);
+				for (const model of MODELS_5_6) {
+					const wire = model.replace("[1m]", "");
+					const calls = s[model]?.second.calls ?? [];
+					console.log(
+						`[claude-sdk-bridge] ${model}: wire model ${[...new Set(calls.map((c) => c.model))]}, anthropic-beta ${calls[0]?.betas.join(",")}`,
+					);
+					expect(calls.length).toBeGreaterThanOrEqual(3);
+					for (const call of calls) {
+						expect(call.status).toBe(200);
+						expect(call.model).toBe(wire);
+						// CLI 2.1.330 predates 5.6, so its table does not mark either
+						// natively 1M: a [1m] id draws the beta, the bare id does not.
+						if (model.endsWith("[1m]"))
+							expect(call.betas).toContain(ONE_MILLION_BETA);
+						else expect(call.betas).not.toContain(ONE_MILLION_BETA);
 					}
 				}
 			},

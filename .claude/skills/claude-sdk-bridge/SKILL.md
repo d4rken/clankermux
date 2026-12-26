@@ -383,9 +383,12 @@ made private, never deleted: no pid says whether a process still uses them.
   and later, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from CLI
   2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
   any `ANTHROPIC_BASE_URL`. The API serves those models past 200k without
-  the beta, so the bridge adds no beta and caps no bare id. Only
-  `claude-opus-5-5[1m]`,
-  `claude-fable-5-1[1m]`, `claude-fable-5-2[1m]` and `claude-sonnet-5[1m]`
+  the beta, so the bridge adds no beta and caps no bare id. Opus and Sonnet
+  5.6 are newer than CLI 2.1.330's table: both run at 1M by the bare id, but
+  their `[1m]` ids go out with the 1M beta. Only
+  `claude-opus-5-5[1m]`, `claude-opus-5-6[1m]`,
+  `claude-fable-5-1[1m]`, `claude-fable-5-2[1m]`, `claude-sonnet-5[1m]` and
+  `claude-sonnet-5-6[1m]`
   (`oneMillionContextBase`) are permitted through their bare id and
   published at a 1M window. Family
   rules and bare-id suppressions apply to them. A route that would send any

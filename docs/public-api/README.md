@@ -235,8 +235,9 @@ An inference request is Claude Code's when its key's application is
 request reaches an official Anthropic account directly; every other one
 reaches it only through the SDK bridge.
 
-`claude-opus-5-5[1m]`, `claude-fable-5-1[1m]`, `claude-fable-5-2[1m]` and
-`claude-sonnet-5[1m]` are served on an official Anthropic account that
+`claude-opus-5-5[1m]`, `claude-opus-5-6[1m]`, `claude-fable-5-1[1m]`,
+`claude-fable-5-2[1m]`, `claude-sonnet-5[1m]` and `claude-sonnet-5-6[1m]`
+are served on an official Anthropic account that
 permits the bare id, through the SDK bridge only (Responses and Chat
 Completions on `/wire/openai`, and Messages on `/wire/anthropic` from a
 client other than Claude Code). Their

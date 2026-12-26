@@ -401,6 +401,14 @@ function rule(marker: string, r: Omit<MockRule, "marker">) {
  */
 const WINDOW_200K_MODEL = "claude-sonnet-4-6";
 
+/** Opus and Sonnet 5.6, bare and `[1m]`: newer than the bundled CLI. */
+const MODELS_5_6 = [
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+	"claude-opus-5-6[1m]",
+	"claude-sonnet-5-6[1m]",
+];
+
 // (a) Usage past the window: the tool call's reply reports 250k input tokens
 // on a 200k model. The call that would answer the tool result, and the next
 // user turn resumed from the session, show whether Claude Code summarized or
@@ -648,6 +656,10 @@ await scenario("window", async () => {
 		["claude-opus-5-5[1m]", 1_020_000],
 		["claude-fable-5-2[1m]", 900_000],
 		["claude-fable-5-2[1m]", 1_020_000],
+		// Newer than the bundled CLI's model table.
+		...MODELS_5_6.flatMap((model) =>
+			[900_000, 1_020_000].map((tokens) => [model, tokens] as [string, number]),
+		),
 	];
 	const runs = await Promise.all(
 		cases.map(async ([model, tokens]) => {
@@ -779,24 +791,26 @@ await scenario("refusal", async () => {
 // `[1m]`: the id and betas of every call of a tool round and a resumed turn.
 await scenario("oneMillion", async () => {
 	const runs = await Promise.all(
-		["claude-opus-5-5[1m]", "claude-fable-5-2[1m]"].map(async (model) => {
-			const marker = `[S:1m-${model}]`;
-			const first = await runQuery({
-				marker,
-				env: "bridge",
-				model,
-				prompt: `${marker} LOOP1 read one`,
-			});
-			const second = await runQuery({
-				marker,
-				env: "bridge",
-				model,
-				prompt: `${marker} next turn`,
-				sessionId: first.sessionId,
-				resume: true,
-			});
-			return [model, { first, second }] as const;
-		}),
+		["claude-opus-5-5[1m]", "claude-fable-5-2[1m]", ...MODELS_5_6].map(
+			async (model) => {
+				const marker = `[S:1m-${model}]`;
+				const first = await runQuery({
+					marker,
+					env: "bridge",
+					model,
+					prompt: `${marker} LOOP1 read one`,
+				});
+				const second = await runQuery({
+					marker,
+					env: "bridge",
+					model,
+					prompt: `${marker} next turn`,
+					sessionId: first.sessionId,
+					resume: true,
+				});
+				return [model, { first, second }] as const;
+			},
+		),
 	);
 	return Object.fromEntries(runs);
 });
