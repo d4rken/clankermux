@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mockFetch } from "@clankermux/test-support";
+import { codexRealtimeHeaders } from "../client-identity";
 import { initiateCodexDeviceFlow, pollCodexForToken } from "../device-oauth";
 import { fetchCodexModelCatalog } from "../models-catalog";
 import { sendCodexNativePing } from "../native-ping";
@@ -760,5 +761,65 @@ describe("Codex identity golden: OAuth", () => {
 					"&code_verifier=cv",
 			},
 		]);
+	});
+});
+
+describe("Codex identity golden: realtime voice (codex-tui)", () => {
+	const TUI_UA =
+		"codex-tui/0.177.1 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.177.1)";
+	const ids = {
+		accessToken: TOKEN_WITH_ACCOUNT,
+		threadId: "0197a3c2-0000-7000-8000-000000000001",
+		voiceSessionId: "5d1c0f8e-1111-4222-8333-444455556666",
+	};
+
+	it("call creation", () => {
+		expect(
+			headerPairs(codexRealtimeHeaders({ ...ids, leg: "call-create" })),
+		).toEqual([
+			["authorization", `Bearer ${TOKEN_WITH_ACCOUNT}`],
+			["chatgpt-account-id", "acct-from-jwt"],
+			["content-type", "application/json"],
+			["openai-alpha", "quicksilver=v2"],
+			["originator", "codex-tui"],
+			["session-id", "0197a3c2-0000-7000-8000-000000000001"],
+			["thread-id", "0197a3c2-0000-7000-8000-000000000001"],
+			["user-agent", TUI_UA],
+			["version", "0.177.1"],
+			["voice-session-id", "5d1c0f8e-1111-4222-8333-444455556666"],
+			["x-codex-turn-metadata", '{"thread_source":"user"}'],
+			["x-session-id", "0197a3c2-0000-7000-8000-000000000001"],
+		]);
+	});
+
+	it("sideband join names the call in x-session-id", () => {
+		expect(
+			headerPairs(
+				codexRealtimeHeaders({ ...ids, leg: "sideband", callId: "rtc_test" }),
+			),
+		).toEqual([
+			["authorization", `Bearer ${TOKEN_WITH_ACCOUNT}`],
+			["chatgpt-account-id", "acct-from-jwt"],
+			["openai-alpha", "quicksilver=v2"],
+			["originator", "codex-tui"],
+			["session-id", "0197a3c2-0000-7000-8000-000000000001"],
+			["thread-id", "0197a3c2-0000-7000-8000-000000000001"],
+			["user-agent", TUI_UA],
+			["version", "0.177.1"],
+			["voice-session-id", "5d1c0f8e-1111-4222-8333-444455556666"],
+			["x-codex-turn-metadata", '{"thread_source":"user"}'],
+			["x-session-id", "rtc_test"],
+		]);
+	});
+
+	it("sends no ChatGPT-Account-ID for a token without one", () => {
+		const names = headerPairs(
+			codexRealtimeHeaders({
+				...ids,
+				accessToken: "opaque-token",
+				leg: "call-create",
+			}),
+		).map(([name]) => name);
+		expect(names).not.toContain("chatgpt-account-id");
 	});
 });

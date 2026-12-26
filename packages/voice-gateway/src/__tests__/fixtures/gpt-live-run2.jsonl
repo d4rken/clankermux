@@ -1,0 +1,56 @@
+{"type":"input_transcript.added","end_ms":60600,"item":{"id":"item_EwRWYAXCgOAqiVfhrUFoe","type":"input_transcript","text":" Please"},"start_ms":60400}
+{"type":"turn.created","turn":{"id":"turn_EwRWYc2pltHer1JVb2rBj","end_ms":60600,"role":"user","start_ms":60400,"transcript":" Please"}}
+{"type":"input_transcript.added","end_ms":61000,"item":{"id":"item_EwRWYi6zcSELOow3CbZSu","type":"input_transcript","text":" check"},"start_ms":60800}
+{"type":"turn.delta","delta":" check","end_ms":61000,"start_ms":60800,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":61200,"item":{"id":"item_EwRWYqyEvFt0aDFPOZsTu","type":"input_transcript","text":" the"},"start_ms":61000}
+{"type":"turn.delta","delta":" the","end_ms":61200,"start_ms":61000,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":61600,"item":{"id":"item_EwRWZMCIWvZF0ysdq2eM8","type":"input_transcript","text":" build"},"start_ms":61400}
+{"type":"turn.delta","delta":" build","end_ms":61600,"start_ms":61400,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":62000,"item":{"id":"item_EwRWZVaORtIPEAuXX4KpO","type":"input_transcript","text":" logs"},"start_ms":61800}
+{"type":"turn.delta","delta":" logs","end_ms":62000,"start_ms":61800,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":62200,"item":{"id":"item_EwRWZspys3KRnumWlHf0k","type":"input_transcript","text":" for"},"start_ms":62000}
+{"type":"turn.delta","delta":" for","end_ms":62200,"start_ms":62000,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":62800,"item":{"id":"item_EwRWajxIbQsvb4LPDqDI3","type":"input_transcript","text":" Project"},"start_ms":62600}
+{"type":"turn.delta","delta":" Project","end_ms":62800,"start_ms":62600,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":63200,"item":{"id":"item_EwRWacCvsnLw3DYtq6N5R","type":"input_transcript","text":" Alpha"},"start_ms":63000}
+{"type":"turn.delta","delta":" Alpha","end_ms":63200,"start_ms":63000,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"input_transcript.added","end_ms":63400,"item":{"id":"item_EwRWbzzFR4f8OLcqFG2Hk","type":"input_transcript","text":"."},"start_ms":63200}
+{"type":"turn.delta","delta":".","end_ms":63400,"start_ms":63200,"turn_id":"turn_EwRWYc2pltHer1JVb2rBj"}
+{"type":"delegation.created","item":{"id":"item_EwRWbOaoNnzNxPLdETdLj","type":"delegation","content":[{"type":"input_text","text":"Please check the build logs for Project Alpha."}],"handoff_id":"handoff_1","target":"client","user_bidi_turn_id":"turn_EwRWYc2pltHer1JVb2rBj"},"offset_ms":63400}
+{"type":"output_transcript.added","end_ms":64000,"item":{"id":"item_EwRWbqxyJSOr8SljnKgHF","type":"output_transcript","text":" All right"},"start_ms":63800}
+{"type":"output_transcript.added","end_ms":64200,"item":{"id":"item_EwRWbpq7BH7FrZsmkSo4W","type":"output_transcript","text":","},"start_ms":64000}
+{"type":"turn.done","turn":{"id":"turn_EwRWYc2pltHer1JVb2rBj","end_ms":64200,"role":"user","start_ms":60400,"transcript":" Please check the build logs for Project Alpha."}}
+{"type":"turn.created","turn":{"id":"turn_EwRWbu4n60nIbG2CCWkIA","end_ms":64200,"role":"assistant","start_ms":64000,"transcript":" All right"}}
+{"type":"turn.delta","delta":",","end_ms":64200,"start_ms":64000,"turn_id":"turn_EwRWbu4n60nIbG2CCWkIA"}
+{"type":"input_transcript.added","end_ms":65000,"item":{"id":"item_EwRWcgnnG8jBAHMjSkmV9","type":"input_transcript","text":" Also"},"start_ms":64800}
+{"type":"turn.done","turn":{"id":"turn_EwRWbu4n60nIbG2CCWkIA","end_ms":65000,"role":"assistant","start_ms":64000,"transcript":" All right,"}}
+{"type":"turn.created","turn":{"id":"turn_EwRWcL5WvuPZ6T4N4iZ5S","end_ms":65000,"role":"user","start_ms":64800,"transcript":" Also"}}
+{"type":"input_transcript.added","end_ms":65200,"item":{"id":"item_EwRWczR7QZOc1G1to62BK","type":"input_transcript","text":" check"},"start_ms":65000}
+{"type":"turn.delta","delta":" check","end_ms":65200,"start_ms":65000,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":65400,"item":{"id":"item_EwRWczsPqzXxKA8JHRZ7d","type":"input_transcript","text":" the"},"start_ms":65200}
+{"type":"turn.delta","delta":" the","end_ms":65400,"start_ms":65200,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":65800,"item":{"id":"item_EwRWd2vZtBpb2kfCb57dF","type":"input_transcript","text":" open"},"start_ms":65600}
+{"type":"turn.delta","delta":" open","end_ms":65800,"start_ms":65600,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":66200,"item":{"id":"item_EwRWdEULYjy40eAssK0fz","type":"input_transcript","text":" issues"},"start_ms":66000}
+{"type":"turn.delta","delta":" issues","end_ms":66200,"start_ms":66000,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":66400,"item":{"id":"item_EwRWdyqmVN8QyiQOlrpsJ","type":"input_transcript","text":" for"},"start_ms":66200}
+{"type":"turn.delta","delta":" for","end_ms":66400,"start_ms":66200,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":67000,"item":{"id":"item_EwRWeTUOxGTx5DZnSAmNw","type":"input_transcript","text":" Project"},"start_ms":66800}
+{"type":"turn.delta","delta":" Project","end_ms":67000,"start_ms":66800,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"input_transcript.added","end_ms":67400,"item":{"id":"item_EwRWfLHoMkyyrNf9Wj6h4","type":"input_transcript","text":" Beta."},"start_ms":67200}
+{"type":"turn.delta","delta":" Beta.","end_ms":67400,"start_ms":67200,"turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"}
+{"type":"delegation.created","item":{"id":"item_EwRWf2Y1QgwWXnK0pwQxR","type":"delegation","content":[{"type":"input_text","text":"Also check the open issues for Project Beta."}],"handoff_id":"handoff_2","target":"client","user_bidi_turn_id":"turn_EwRWcL5WvuPZ6T4N4iZ5S"},"offset_ms":67400}
+{"type":"delegation.context.appended","delegation_item_id":"item_EwRWbOaoNnzNxPLdETdLj","end_ms":67800,"start_ms":67600}
+{"type":"output_transcript.added","end_ms":67800,"item":{"id":"item_EwRWfSvwSHVKAcWdK0jRX","type":"output_transcript","text":" And Project"},"start_ms":67600}
+{"type":"output_transcript.added","end_ms":68200,"item":{"id":"item_EwRWfPzjKestxmPycFZv5","type":"output_transcript","text":" Beta"},"start_ms":68000}
+{"type":"turn.done","turn":{"id":"turn_EwRWcL5WvuPZ6T4N4iZ5S","end_ms":68200,"role":"user","start_ms":64800,"transcript":" Also check the open issues for Project Beta."}}
+{"type":"turn.created","turn":{"id":"turn_EwRWffWzHMuFsd1Fq4fZ0","end_ms":68200,"role":"assistant","start_ms":68000,"transcript":" And Project"}}
+{"type":"turn.delta","delta":" Beta","end_ms":68200,"start_ms":68000,"turn_id":"turn_EwRWffWzHMuFsd1Fq4fZ0"}
+{"type":"output_transcript.added","end_ms":68400,"item":{"id":"item_EwRWgG0Q4jmpdbdfDw7h2","type":"output_transcript","text":"’s open"},"start_ms":68200}
+{"type":"turn.delta","delta":"’s open","end_ms":68400,"start_ms":68200,"turn_id":"turn_EwRWffWzHMuFsd1Fq4fZ0"}
+{"type":"output_transcript.added","end_ms":68800,"item":{"id":"item_EwRWgec15vWrSz0P4xfbG","type":"output_transcript","text":" issues"},"start_ms":68600}
+{"type":"turn.delta","delta":" issues","end_ms":68800,"start_ms":68600,"turn_id":"turn_EwRWffWzHMuFsd1Fq4fZ0"}
+{"type":"delegation.context.appended","delegation_item_id":"item_EwRWf2Y1QgwWXnK0pwQxR","end_ms":69400,"start_ms":69200}
+{"type":"input_audio.paused"}
+{"type":"input_audio.resumed"}
+{"type":"session.closed","reason":"client_request","usage":{"audio_duration_ms":776200,"backend_model_usage":[]}}

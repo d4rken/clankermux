@@ -1,4 +1,9 @@
-export { CODEX_USER_AGENT, CODEX_VERSION } from "./client-identity";
+export type { CodexRealtimeHeadersInput } from "./client-identity";
+export {
+	CODEX_USER_AGENT,
+	CODEX_VERSION,
+	codexRealtimeHeaders,
+} from "./client-identity";
 export type { CodexDeviceFlowResult, CodexTokenResponse } from "./device-oauth";
 export {
 	initiateCodexDeviceFlow,

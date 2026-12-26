@@ -1,0 +1,16 @@
+{
+	"name": "@clankermux/voice-gateway",
+	"version": "0.1.0",
+	"type": "module",
+	"main": "./src/index.ts",
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"typecheck": "bunx tsc --noEmit"
+	},
+	"dependencies": {
+		"@clankermux/logger": "workspace:*",
+		"@clankermux/providers": "workspace:*"
+	}
+}
