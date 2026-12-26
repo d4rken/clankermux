@@ -41,6 +41,12 @@ export {
 } from "./eligibility";
 export * from "./protocol";
 export {
+	SerializedVoiceSessionRecorder,
+	type VoiceSessionClose,
+	type VoiceSessionConnect,
+	type VoiceSessionStore,
+} from "./recorder";
+export {
 	type CreateSessionInput,
 	VOICE_COOLDOWN_MS,
 	VoiceRegistry,

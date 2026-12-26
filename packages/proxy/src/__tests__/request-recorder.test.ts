@@ -11,8 +11,8 @@ import type {
 	ContextComposition,
 	RequestResponse,
 } from "@clankermux/types";
-// correlation-tag.ts imports nothing, so it cannot disturb the load order the
-// comment below pins.
+// correlation-tag.ts and voice-session-header.ts import nothing, so they
+// cannot disturb the load order the comment below pins.
 import { CORRELATION_TAG_HEADER } from "../correlation-tag";
 // Import the recorder (and the re-exported NO_ACCOUNT_ID) before any standalone
 // value-import of `@clankermux/types`: the recorder pulls @clankermux/core
@@ -24,6 +24,7 @@ import {
 	RequestRecorder,
 	type SlimUsageSummary,
 } from "../request-recorder";
+import { VOICE_SESSION_HEADER } from "../voice-session-header";
 
 // ---------------------------------------------------------------------------
 // Fakes — record-everything stand-ins for the injected collaborators so the
@@ -58,6 +59,7 @@ interface SaveRequestCall {
 	fallbackCreditClaimed: boolean | undefined;
 	fallbackFromModel: string | null | undefined;
 	correlationTag: string | null | undefined;
+	voiceSessionId: string | null | undefined;
 	usageSource: string | null | undefined;
 	sdkBridgeLegId: string | null | undefined;
 }
@@ -127,6 +129,7 @@ class FakeDbOps {
 		fallbackCreditClaimed?: boolean;
 		fallbackFromModel?: string | null;
 		correlationTag?: string | null;
+		voiceSessionId?: string | null;
 		usageSource?: string | null;
 		sdkBridgeLegId?: string | null;
 	}): Promise<void> {
@@ -160,6 +163,7 @@ class FakeDbOps {
 			fallbackCreditClaimed: data.fallbackCreditClaimed,
 			fallbackFromModel: data.fallbackFromModel,
 			correlationTag: data.correlationTag,
+			voiceSessionId: data.voiceSessionId,
 			usageSource: data.usageSource,
 			sdkBridgeLegId: data.sdkBridgeLegId,
 		});
@@ -2962,6 +2966,54 @@ describe("RequestRecorder — correlation_tag", () => {
 		await h.flush();
 
 		expect(h.dbOps.saveRequestCalls[0].correlationTag).toBe("run-42");
+	});
+});
+
+describe("RequestRecorder — voice_session_id", () => {
+	function metaWithVoiceSession(value: string): RecordMeta {
+		return makeMeta({
+			requestHeaders: {
+				"content-type": "application/json",
+				[VOICE_SESSION_HEADER]: value,
+			},
+		});
+	}
+
+	it("stores a valid voice session id on the row", async () => {
+		const h = makeHarness();
+		h.recorder.begin(metaWithVoiceSession("vs_0123456789abcdefghjkmnpqrs"));
+		h.recorder.attachUsageSummary("req-1", makeSummary());
+		h.recorder.finishTransport("req-1", "success");
+		await h.flush();
+
+		expect(h.dbOps.saveRequestCalls[0].voiceSessionId).toBe(
+			"vs_0123456789abcdefghjkmnpqrs",
+		);
+	});
+
+	it("stores NULL without the header, and for an invalid one", async () => {
+		for (const meta of [makeMeta(), metaWithVoiceSession("not-a-session")]) {
+			const h = makeHarness();
+			h.recorder.begin(meta);
+			h.recorder.attachUsageSummary("req-1", makeSummary());
+			h.recorder.finishTransport("req-1", "success");
+			await h.flush();
+
+			expect(h.dbOps.saveRequestCalls).toHaveLength(1);
+			expect(h.dbOps.saveRequestCalls[0].voiceSessionId).toBeNull();
+		}
+	});
+
+	it("stores it on a synthetic terminal", async () => {
+		const h = makeHarness();
+		h.recorder.recordSynthetic(
+			metaWithVoiceSession("vs_abc"),
+			"error",
+			"pool_exhausted",
+		);
+		await h.flush();
+
+		expect(h.dbOps.saveRequestCalls[0].voiceSessionId).toBe("vs_abc");
 	});
 });
 

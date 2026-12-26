@@ -473,6 +473,7 @@ export interface AccountRow {
 	codex_auto_apply_reset_credits_enabled?: boolean | number | null;
 	codex_auto_apply_reset_on_weekly_limit_enabled?: boolean | number | null;
 	codex_fast_mode_enabled?: boolean | number | null;
+	voice_enabled?: boolean | number | null;
 	anthropic_auto_apply_banked_resets_enabled?: boolean | number | null;
 	anthropic_auto_apply_banked_reset_on_weekly_limit_enabled?:
 		| boolean
@@ -541,6 +542,7 @@ export interface Account {
 	codex_auto_apply_reset_credits_enabled: boolean;
 	codex_auto_apply_reset_on_weekly_limit_enabled: boolean;
 	codex_fast_mode_enabled: boolean;
+	voice_enabled: boolean;
 	anthropic_auto_apply_banked_resets_enabled: boolean;
 	anthropic_auto_apply_banked_reset_on_weekly_limit_enabled: boolean;
 	custom_endpoint: string | null;
@@ -671,6 +673,8 @@ export interface AccountResponse {
 	fastModeEnabled?: boolean;
 	/** Codex-only: whether fast mode takes effect on this account's endpoint (the ChatGPT backend), whether or not it is enabled. Omitted where not computed. */
 	fastModeAvailable?: boolean;
+	/** Codex-only: this account may serve realtime voice sessions (opt-in). */
+	voiceEnabled?: boolean;
 	/** Anthropic-OAuth-only: claim a banked reset grant before it expires unused (opt-in). */
 	autoApplyBankedResetsEnabled?: boolean;
 	/** Anthropic-OAuth-only: claim a banked reset grant when the account hits a weekly limit it clears (opt-in). */
@@ -1334,6 +1338,7 @@ export function toAccount(row: AccountRow): Account {
 		codex_auto_apply_reset_on_weekly_limit_enabled:
 			!!row.codex_auto_apply_reset_on_weekly_limit_enabled,
 		codex_fast_mode_enabled: !!row.codex_fast_mode_enabled,
+		voice_enabled: !!row.voice_enabled,
 		anthropic_auto_apply_banked_resets_enabled:
 			!!row.anthropic_auto_apply_banked_resets_enabled,
 		anthropic_auto_apply_banked_reset_on_weekly_limit_enabled:
@@ -1438,6 +1443,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		autoApplyResetOnWeeklyLimitEnabled:
 			account.codex_auto_apply_reset_on_weekly_limit_enabled,
 		fastModeEnabled: account.codex_fast_mode_enabled,
+		voiceEnabled: account.voice_enabled,
 		autoApplyBankedResetsEnabled:
 			account.anthropic_auto_apply_banked_resets_enabled,
 		autoApplyBankedResetOnWeeklyLimitEnabled:

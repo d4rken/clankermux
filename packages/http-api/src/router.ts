@@ -25,6 +25,7 @@ import {
 	createAccountResumeHandler,
 	createAccountsListHandler,
 	createAccountUsageCeilingUpdateHandler,
+	createAccountVoiceHandler,
 	createAlibabaCodingPlanAccountAddHandler,
 	createAnthropicCompatibleAccountAddHandler,
 	createGrokAccountAddHandler,
@@ -144,6 +145,10 @@ import { createToolErrorExampleHandler } from "./handlers/tool-errors-direct";
 import { createUsageHistoryHandler } from "./handlers/usage-history";
 import { createUsageScopedHistoryHandler } from "./handlers/usage-scoped-history";
 import { createVersionCheckHandler } from "./handlers/version";
+import {
+	createVoiceSessionsHandler,
+	createVoiceSummaryHandler,
+} from "./handlers/voice-sessions";
 import { createZaiAccountHandlers } from "./handlers/zai-accounts";
 import { SessionAuthService } from "./services/session-auth-service";
 import { createSessionStreamGuard } from "./services/session-stream-registry";
@@ -270,6 +275,8 @@ export class APIRouter {
 			this.context,
 		);
 		const sdkBridgeHealthHandler = createSdkBridgeHealthHandler(this.context);
+		const voiceSessionsHandler = createVoiceSessionsHandler(this.context.dbOps);
+		const voiceSummaryHandler = createVoiceSummaryHandler(this.context.dbOps);
 		const quotaDriftHandler = createQuotaDriftHandler(this.context);
 		const poolSizingHandler = createPoolSizingHandler(this.context);
 		const memoryHistoryHandler = createMemoryHistoryHandler(this.context);
@@ -604,6 +611,13 @@ export class APIRouter {
 		// analytics filter panel selects request rows, and a turn is not one.
 		this.handlers.set("GET:/api/analytics/sdk-bridge-health", (_req, url) =>
 			sdkBridgeHealthHandler(url.searchParams),
+		);
+		// Realtime voice sessions: the recent list, and per-account totals.
+		this.handlers.set("GET:/api/voice/sessions", (_req, url) =>
+			voiceSessionsHandler(url.searchParams),
+		);
+		this.handlers.set("GET:/api/voice/summary", (_req, url) =>
+			voiceSummaryHandler(url.searchParams),
 		);
 		// Precomputed quota-drift analysis. Takes no params: the pass fits the
 		// whole retained history, and a range filter would silently change which
@@ -997,6 +1011,15 @@ export class APIRouter {
 					this.context.dbOps,
 				);
 				return await this.wrapHandler((req) => fastModeHandler(req, accountId))(
+					req,
+					url,
+				);
+			}
+
+			// Account voice opt-in (Codex accounts only)
+			if (path.endsWith("/voice") && method === "POST") {
+				const voiceHandler = createAccountVoiceHandler(this.context.dbOps);
+				return await this.wrapHandler((req) => voiceHandler(req, accountId))(
 					req,
 					url,
 				);

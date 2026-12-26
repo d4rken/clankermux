@@ -161,6 +161,11 @@ export interface RequestData extends GatewayHintMetadata {
 	 */
 	correlationTag?: string | null;
 	/**
+	 * The client's `x-clankermux-voice-session`, verbatim. Ingress-derived,
+	 * so it COALESCEs EXCLUDED first like `correlationTag`.
+	 */
+	voiceSessionId?: string | null;
+	/**
 	 * Provenance of the row's token vector. WRITE-ONCE: both the upsert and
 	 * {@link RequestRepository.updateUsage} COALESCE the STORED value first, so
 	 * a value that is already there survives every later write.
@@ -503,9 +508,9 @@ export class RequestRepository extends BaseRepository<RequestData> {
 					fallback_from_model, estimated_cost_usd, cost_source, cost_is_byok,
 					gateway_hint_request_class, gateway_hint_agent_type, gateway_hint_prev_tool_durations, gateway_hint_compaction, gateway_hint_context_compacted, gateway_hint_prompt_id,
 					correlation_tag, usage_source, cache_creation_1h_input_tokens,
-					sdk_bridge_turn_id, service_tier, sdk_bridge_leg_id
+					sdk_bridge_turn_id, service_tier, sdk_bridge_leg_id, voice_session_id
 				)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (id) DO UPDATE SET
 				timestamp = EXCLUDED.timestamp,
 				method = EXCLUDED.method,
@@ -573,6 +578,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				correlation_tag = COALESCE(EXCLUDED.correlation_tag, requests.correlation_tag),
 				sdk_bridge_turn_id = COALESCE(EXCLUDED.sdk_bridge_turn_id, requests.sdk_bridge_turn_id),
 				sdk_bridge_leg_id = COALESCE(EXCLUDED.sdk_bridge_leg_id, requests.sdk_bridge_leg_id),
+				voice_session_id = COALESCE(EXCLUDED.voice_session_id, requests.voice_session_id),
 				service_tier = COALESCE(EXCLUDED.service_tier, requests.service_tier),
 				-- Stored value FIRST, unlike the token columns above: a non-NULL
 				-- usage_source is a promise that accounting for this row is
@@ -654,6 +660,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				data.sdkBridgeTurnId ?? null,
 				data.servedServiceTier ?? null,
 				data.sdkBridgeLegId ?? null,
+				data.voiceSessionId ?? null,
 			],
 		);
 	}

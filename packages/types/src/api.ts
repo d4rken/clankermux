@@ -303,7 +303,8 @@ export interface StorageUsageType {
 		| "quota_drift_results"
 		| "memory_snapshots"
 		| "tool_calls"
-		| "tool_errors";
+		| "tool_errors"
+		| "voice_sessions";
 	/** Underlying SQLite table that was measured. */
 	table: string;
 	rowCount: number;

@@ -91,6 +91,7 @@ export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 			gateway_hint_context_compacted: string | null;
 			gateway_hint_prompt_id: string | null;
 			sdk_bridge_turn_id: string | null;
+			voice_session_id: string | null;
 		}>(
 			`
 			SELECT r.*, a.name as account_name,
@@ -174,6 +175,7 @@ export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 				request.gateway_hint_context_compacted ?? undefined,
 			gatewayHintPromptId: request.gateway_hint_prompt_id ?? undefined,
 			sdkBridgeTurnId: request.sdk_bridge_turn_id || undefined,
+			voiceSessionId: request.voice_session_id || undefined,
 		}));
 
 		return jsonResponse(response);

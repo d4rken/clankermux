@@ -685,6 +685,15 @@ async function runCleanup(
 				requestCutoff,
 			);
 		}
+		// Voice sessions age out on the request cutoff by started_at, open or not.
+		if (requestCutoff !== null) {
+			await deleteBatched(
+				db,
+				"voice_sessions",
+				"started_at < ?",
+				requestCutoff,
+			);
+		}
 		// Legs left behind by a turn deleted with foreign keys off (the sqlite3
 		// shell's default).
 		await deleteBatched(

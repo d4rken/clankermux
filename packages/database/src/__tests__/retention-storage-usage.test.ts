@@ -91,6 +91,7 @@ describe("DatabaseOperations.getRetentionStorageUsage", () => {
 			"memory_snapshots",
 			"tool_calls",
 			"tool_errors",
+			"voice_sessions",
 		]);
 		expect(u.types.map((t) => t.table)).toEqual([
 			"request_payloads",
@@ -107,6 +108,7 @@ describe("DatabaseOperations.getRetentionStorageUsage", () => {
 			"memory_snapshots",
 			"request_tool_calls",
 			"request_tool_errors",
+			"voice_sessions",
 		]);
 	});
 

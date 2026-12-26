@@ -134,6 +134,10 @@ export {
 export { StatsRepository } from "./repositories/stats.repository";
 export { UsageScopedSnapshotRepository } from "./repositories/usage-scoped-snapshot.repository";
 export { UsageSnapshotRepository } from "./repositories/usage-snapshot.repository";
+export {
+	type VoiceSessionCursor,
+	VoiceSessionRepository,
+} from "./repositories/voice-session.repository";
 // Re-export retry utilities for external use (from your improvements)
 export { withDatabaseRetry } from "./retry";
 export { isCorruptionError, isTransientLockError } from "./sqlite-error";
