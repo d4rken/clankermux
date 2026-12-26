@@ -74,6 +74,12 @@ const CATALOGUE = {
 			"claude-sonnet-5-5": entry({
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
+			"claude-sonnet-5-6": entry({
+				limit: { context: 1_000_000, output: 128_000 },
+			}),
+			"claude-opus-5-6": entry({
+				limit: { context: 1_000_000, output: 128_000 },
+			}),
 			"claude-opus-4-7": entry({
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
@@ -401,15 +407,18 @@ describe("published model metadata", () => {
 
 	it("publishes 1M for exactly the natively-1M bare ids on Anthropic routes", async () => {
 		await loadCatalogue();
-		// Claude Code 2.1.330's native_1m models; every catalogue entry here lists 1M.
+		// Claude Code 2.1.330's native_1m models, plus the 5.6 models it predates;
+		// every catalogue entry here lists 1M.
 		const native = [
 			"claude-haiku-5-5",
 			"claude-sonnet-5",
 			"claude-sonnet-5-5",
+			"claude-sonnet-5-6",
 			"claude-opus-4-7",
 			"claude-opus-4-8",
 			"claude-opus-5",
 			"claude-opus-5-5",
+			"claude-opus-5-6",
 			"claude-fable-5",
 			"claude-fable-5-1",
 			"claude-fable-5-2",

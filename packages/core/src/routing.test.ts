@@ -105,6 +105,10 @@ describe("routing policy", () => {
 			resolveRoutingTarget(rule({ target_kind: "literal" }), "claude-sonnet-5"),
 		).toThrow("Literal route requires a target model");
 	});
+	it("classifies the 5.6 models into their families", () => {
+		expect(getRoutingModelFamily("claude-opus-5-6")).toBe("anthropic:opus");
+		expect(getRoutingModelFamily("claude-sonnet-5-6")).toBe("anthropic:sonnet");
+	});
 	it("classifies a [1m] id by its bare id, and a family rule matches it", () => {
 		expect(getRoutingModelFamily("claude-opus-5-5[1m]")).toBe("anthropic:opus");
 		expect(getRoutingModelFamily("claude-fable-5-1[1m]")).toBe(

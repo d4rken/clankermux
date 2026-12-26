@@ -10,6 +10,33 @@ import {
 	LATEST_SONNET_MODEL,
 } from "./models";
 
+describe("Claude Opus 5.6 and Sonnet 5.6 registration", () => {
+	it("exposes the model ids", () => {
+		expect(CLAUDE_MODEL_IDS.OPUS_5_6).toBe("claude-opus-5-6");
+		expect(CLAUDE_MODEL_IDS.SONNET_5_6).toBe("claude-sonnet-5-6");
+	});
+
+	it("are the latest opus and sonnet models", () => {
+		expect(LATEST_OPUS_MODEL).toBe("claude-opus-5-6");
+		expect(LATEST_SONNET_MODEL).toBe("claude-sonnet-5-6");
+	});
+
+	it("have human-readable display names", () => {
+		expect(getModelDisplayName("claude-opus-5-6")).toBe("Claude Opus 5.6");
+		expect(getModelDisplayName("claude-sonnet-5-6")).toBe("Claude Sonnet 5.6");
+	});
+
+	it("have short names for UI color mapping", () => {
+		expect(getModelShortName("claude-opus-5-6")).toBe("claude-opus-5.6");
+		expect(getModelShortName("claude-sonnet-5-6")).toBe("claude-sonnet-5.6");
+	});
+
+	it("are recognized as valid model ids", () => {
+		expect(isValidModelId("claude-opus-5-6")).toBe(true);
+		expect(isValidModelId("claude-sonnet-5-6")).toBe(true);
+	});
+});
+
 describe("Claude Haiku 5.5 registration", () => {
 	it("exposes the claude-haiku-5-5 model id", () => {
 		expect(CLAUDE_MODEL_IDS.HAIKU_5_5).toBe("claude-haiku-5-5");
@@ -35,10 +62,6 @@ describe("Claude Haiku 5.5 registration", () => {
 describe("Claude Sonnet 5.5 registration", () => {
 	it("exposes the claude-sonnet-5-5 model id", () => {
 		expect(CLAUDE_MODEL_IDS.SONNET_5_5).toBe("claude-sonnet-5-5");
-	});
-
-	it("is the latest sonnet model", () => {
-		expect(LATEST_SONNET_MODEL).toBe("claude-sonnet-5-5");
 	});
 
 	it("has a human-readable display name", () => {
@@ -75,10 +98,6 @@ describe("Claude Sonnet 5 registration", () => {
 describe("Claude Opus 5.5 registration", () => {
 	it("exposes the claude-opus-5-5 model id", () => {
 		expect(CLAUDE_MODEL_IDS.OPUS_5_5).toBe("claude-opus-5-5");
-	});
-
-	it("is the latest opus model", () => {
-		expect(LATEST_OPUS_MODEL).toBe("claude-opus-5-5");
 	});
 
 	it("has a human-readable display name", () => {
