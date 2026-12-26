@@ -15,6 +15,7 @@ import { ProjectsReliabilityTab } from "./analytics/tabs/ProjectsReliabilityTab"
 import { QuotaTab } from "./analytics/tabs/QuotaTab";
 import { TrafficTab } from "./analytics/tabs/TrafficTab";
 import type { SharedFilterProps } from "./analytics/tabs/types";
+import { VoiceTab } from "./analytics/tabs/VoiceTab";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
 
 export const AnalyticsTab = React.memo(() => {
@@ -91,13 +92,14 @@ export const AnalyticsTab = React.memo(() => {
 				value={activeTab}
 				onValueChange={(v) => setActiveTab(v as AnalyticsTabId)}
 			>
-				<TabsList className="grid w-full grid-cols-6">
+				<TabsList className="grid w-full grid-cols-7">
 					<TabsTrigger value="traffic">Traffic</TabsTrigger>
 					<TabsTrigger value="models">Models & Speed</TabsTrigger>
 					<TabsTrigger value="caching">Caching</TabsTrigger>
 					<TabsTrigger value="clients">Clients</TabsTrigger>
 					<TabsTrigger value="projects">Projects & Reliability</TabsTrigger>
 					<TabsTrigger value="quota">Quota</TabsTrigger>
+					<TabsTrigger value="voice">Voice</TabsTrigger>
 				</TabsList>
 				<TabsContent value="traffic" className="space-y-section">
 					<TrafficTab
@@ -141,6 +143,12 @@ export const AnalyticsTab = React.memo(() => {
 				    whole retained history and its endpoint takes no parameters. */}
 				<TabsContent value="quota" className="space-y-section">
 					<QuotaTab />
+				</TabsContent>
+				<TabsContent value="voice" className="space-y-section">
+					<VoiceTab
+						range={ranges.voice}
+						onRangeChange={(r) => setRange("voice", r)}
+					/>
 				</TabsContent>
 			</Tabs>
 		</div>

@@ -81,7 +81,7 @@ function labelsOf(html: string): string[] {
 }
 
 describe("AccountPolicyChips — enabled flags only", () => {
-	it("renders every codex flag when all six are on", () => {
+	it("renders every codex flag when all seven are on", () => {
 		expect(
 			labelsOf(
 				render(
@@ -94,6 +94,7 @@ describe("AccountPolicyChips — enabled flags only", () => {
 						autoApplyResetOnWeeklyLimitEnabled: true,
 						fastModeEnabled: true,
 						fastModeAvailable: true,
+						voiceEnabled: true,
 					}),
 				),
 			),
@@ -104,7 +105,32 @@ describe("AccountPolicyChips — enabled flags only", () => {
 			"Apply: expiry",
 			"Apply: weekly",
 			"Fast mode",
+			"Voice",
 		]);
+	});
+
+	it("renders the voice chip only while voice is on", () => {
+		const on = render(
+			makeAccount({
+				provider: "codex",
+				autoPauseOnOverageEnabled: true,
+				fastModeAvailable: true,
+				voiceEnabled: true,
+			}),
+		);
+		expect(labelsOf(on)).toEqual(["Voice"]);
+		expect(chipFor(on, "Voice")).toContain("model training turned off");
+		expect(
+			labelsOf(
+				render(
+					makeAccount({
+						provider: "codex",
+						autoPauseOnOverageEnabled: true,
+						fastModeAvailable: true,
+					}),
+				),
+			),
+		).toEqual([]);
 	});
 
 	it("omits disabled flags and keeps the enabled ones in menu order", () => {

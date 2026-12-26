@@ -23,6 +23,7 @@ export type AccountPolicyKey =
 	| "autoApplyExpiry"
 	| "autoApplyWeekly"
 	| "fastMode"
+	| "voice"
 	| "peakHoursPause"
 	| "planBilling"
 	| "usageCeiling";
@@ -154,6 +155,13 @@ const PROVIDER_INDEPENDENT_DESCRIPTORS: Record<
 		description:
 			"Send every request this account serves with OpenAI's priority service tier, replacing the tier the client asked for. Faster responses, and the account's usage limits are likely used up faster. When OFF (default), the client's own tier passes through unchanged. Applies only when this account targets the ChatGPT backend.",
 	},
+	voice: {
+		key: "voice",
+		chipLabel: "Voice",
+		menuLabel: "Voice calls",
+		description:
+			"Let this account serve realtime voice sessions on /wire/voice. The calls run on this ChatGPT account, so enable it only if the account's ChatGPT data controls have model training turned off. When OFF (default), voice sessions never use this account.",
+	},
 	peakHoursPause: {
 		key: "peakHoursPause",
 		chipLabel: "Peak pause",
@@ -273,6 +281,10 @@ export function deriveAccountPolicies(
 		// read as active.
 		if (account.fastModeAvailable === true)
 			add("fastMode", account.fastModeEnabled === true);
+		// Voice shares fast mode's ChatGPT-backend gate, and stays listed while on
+		// elsewhere so a flag left on after an endpoint change is visible.
+		if (account.fastModeAvailable === true || account.voiceEnabled === true)
+			add("voice", account.voiceEnabled === true);
 	}
 	// Banked resets are claimed with the account's OAuth token; an API-key
 	// Anthropic account has none.

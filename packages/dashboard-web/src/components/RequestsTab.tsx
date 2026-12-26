@@ -94,6 +94,7 @@ import {
 	SelectValue,
 } from "./ui/select";
 import { Skeleton } from "./ui/skeleton";
+import { VoiceSessionChip } from "./VoiceSessionChip";
 
 /**
  * How a request row reads its outcome. A client that left before any response
@@ -1585,6 +1586,9 @@ export function RequestsTab() {
 															openTurn(summary.sdkBridgeTurnId);
 													}}
 												/>
+											)}
+											{summary?.voiceSessionId && (
+												<VoiceSessionChip sessionId={summary.voiceSessionId} />
 											)}
 											{refusalBadge && (
 												<Badge variant="outline" title={refusalBadge.title}>

@@ -9,6 +9,7 @@ import {
 	Gauge,
 	Hourglass,
 	type LucideIcon,
+	Phone,
 	Sunrise,
 } from "lucide-react";
 import {
@@ -33,6 +34,7 @@ const POLICY_ICONS: Record<AccountPolicyKey, LucideIcon> = {
 	autoApplyExpiry: Hourglass,
 	autoApplyWeekly: Gauge,
 	fastMode: FastForward,
+	voice: Phone,
 	peakHoursPause: Sunrise,
 	planBilling: CreditCard,
 	usageCeiling: ArrowUpToLine,

@@ -103,6 +103,7 @@ async function mountAccountItem(
 			onAutoApplyResetCreditsToggle={noop}
 			onAutoApplyResetOnWeeklyLimitToggle={noop}
 			onFastModeToggle={noop}
+			onVoiceToggle={noop}
 			onAutoApplyBankedResetsToggle={noop}
 			onAutoApplyBankedResetOnWeeklyLimitToggle={noop}
 			{...handlers}
@@ -275,8 +276,9 @@ describe("AccountListItem — automation menu copy", () => {
 			{ onFastModeToggle: () => toggled.push("fast") },
 		);
 
+		// Voice calls follows fast mode on the same backend gate.
 		const items = automationItems();
-		expect(items.at(-1)).toEqual({
+		expect(items.at(-2)).toEqual({
 			label: "Fast mode (priority tier)",
 			title:
 				"Send every request this account serves with OpenAI's priority service tier, replacing the tier the client asked for. Faster responses, and the account's usage limits are likely used up faster. When OFF (default), the client's own tier passes through unchanged. Applies only when this account targets the ChatGPT backend.",
@@ -285,8 +287,44 @@ describe("AccountListItem — automation menu copy", () => {
 		const checkboxes = Array.from(
 			document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]'),
 		);
-		await act(async () => checkboxes.at(-1)?.click());
+		await act(async () => checkboxes.at(-2)?.click());
 		expect(toggled).toEqual(["fast"]);
+	});
+
+	it("offers voice calls after fast mode on the ChatGPT backend, and toggles it", async () => {
+		const toggled: string[] = [];
+		await openAutomationMenu(
+			makeAccount({
+				provider: "codex",
+				fastModeAvailable: true,
+				voiceEnabled: true,
+			}),
+			{ onVoiceToggle: () => toggled.push("voice") },
+		);
+
+		const items = automationItems();
+		expect(items.at(-1)).toEqual({
+			label: "Voice calls",
+			title:
+				"Let this account serve realtime voice sessions on /wire/voice. The calls run on this ChatGPT account, so enable it only if the account's ChatGPT data controls have model training turned off. When OFF (default), voice sessions never use this account.",
+			checked: true,
+		});
+		const checkboxes = Array.from(
+			document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]'),
+		);
+		await act(async () => checkboxes.at(-1)?.click());
+		expect(toggled).toEqual(["voice"]);
+	});
+
+	it("keeps voice calls clearable off the ChatGPT backend", async () => {
+		await openAutomationMenu(
+			makeAccount({
+				provider: "codex",
+				fastModeAvailable: false,
+				voiceEnabled: true,
+			}),
+		);
+		expect(automationItems().at(-1)?.label).toBe("Voice calls");
 	});
 
 	it("keeps a stranded fast-mode flag visible as inactive so it can be cleared", async () => {

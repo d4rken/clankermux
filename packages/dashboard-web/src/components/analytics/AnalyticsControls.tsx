@@ -25,6 +25,8 @@ interface AnalyticsControlsProps {
 	filterProps?: SharedFilterProps;
 	/** Omitted ⇒ no Refresh button. */
 	refresh?: { loading: boolean; onRefresh: () => void };
+	/** Omitted ⇒ every range. */
+	ranges?: ReadonlyArray<TimeRange>;
 }
 
 export function AnalyticsControls({
@@ -32,11 +34,16 @@ export function AnalyticsControls({
 	setTimeRange,
 	filterProps,
 	refresh,
+	ranges,
 }: AnalyticsControlsProps) {
 	return (
 		<div className="flex flex-col sm:flex-row gap-group justify-between">
 			<div className="flex flex-wrap gap-item">
-				<TimeRangeSelector value={timeRange} onChange={setTimeRange} />
+				<TimeRangeSelector
+					value={timeRange}
+					onChange={setTimeRange}
+					ranges={ranges}
+				/>
 
 				{filterProps && <AnalyticsFilters {...filterProps} />}
 			</div>

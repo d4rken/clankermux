@@ -99,6 +99,7 @@ interface AccountListItemProps {
 	onPeakHoursPauseToggle?: (account: Account) => void;
 	onAutoApplyResetCreditsToggle?: (account: Account) => void;
 	onFastModeToggle?: (account: Account) => void;
+	onVoiceToggle?: (account: Account) => void;
 	onAutoApplyResetOnWeeklyLimitToggle?: (account: Account) => void;
 	onAutoApplyBankedResetsToggle?: (account: Account) => void;
 	onAutoApplyBankedResetOnWeeklyLimitToggle?: (account: Account) => void;
@@ -155,6 +156,7 @@ export function AccountListItem({
 	onPeakHoursPauseToggle,
 	onAutoApplyResetCreditsToggle,
 	onFastModeToggle,
+	onVoiceToggle,
 	onAutoApplyResetOnWeeklyLimitToggle,
 	onAutoApplyBankedResetsToggle,
 	onAutoApplyBankedResetOnWeeklyLimitToggle,
@@ -239,6 +241,11 @@ export function AccountListItem({
 		account.provider === "codex" &&
 		(account.fastModeAvailable === true || account.fastModeEnabled === true);
 
+	// Same backend gate as fast mode; a flag left on elsewhere stays clearable.
+	const showVoiceToggle =
+		account.provider === "codex" &&
+		(account.fastModeAvailable === true || account.voiceEnabled === true);
+
 	// Whether the overflow menu should show the "Automation" toggle group.
 	const hasAutomationToggles =
 		providerSupportsAutoFallback(account.provider) ||
@@ -252,6 +259,7 @@ export function AccountListItem({
 			(!!onAutoApplyResetCreditsToggle ||
 				!!onAutoApplyResetOnWeeklyLimitToggle)) ||
 		(showFastModeToggle && !!onFastModeToggle) ||
+		(showVoiceToggle && !!onVoiceToggle) ||
 		(hasBankedResets &&
 			(!!onAutoApplyBankedResetsToggle ||
 				!!onAutoApplyBankedResetOnWeeklyLimitToggle));
@@ -458,6 +466,16 @@ export function AccountListItem({
 											{account.fastModeAvailable === true
 												? policyCopy("fastMode").menuLabel
 												: "Fast mode — inactive on this endpoint"}
+										</DropdownMenuCheckboxItem>
+									)}
+									{showVoiceToggle && onVoiceToggle && (
+										<DropdownMenuCheckboxItem
+											checked={account.voiceEnabled ?? false}
+											onCheckedChange={() => onVoiceToggle(account)}
+											onSelect={(e) => e.preventDefault()}
+											title={policyCopy("voice").description}
+										>
+											{policyCopy("voice").menuLabel}
 										</DropdownMenuCheckboxItem>
 									)}
 									{hasBankedResets && onAutoApplyBankedResetsToggle && (

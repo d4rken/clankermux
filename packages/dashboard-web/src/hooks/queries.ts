@@ -544,6 +544,43 @@ export const useSdkBridgeHealth = (range: string) => {
 	return useQuery(sdkBridgeHealthQueryOptions(range));
 };
 
+/** Page size of the Analytics › Voice sessions table. */
+export const VOICE_SESSIONS_PAGE_SIZE = 50;
+
+/**
+ * Recent voice sessions, newest first, one page per "Load more". A refetch
+ * re-reads every loaded page, so a live session's close shows up in place.
+ */
+export const useVoiceSessions = () => {
+	return useInfiniteQuery({
+		queryKey: queryKeys.voiceSessions(),
+		queryFn: ({ pageParam }) =>
+			api.getVoiceSessions({
+				limit: VOICE_SESSIONS_PAGE_SIZE,
+				before: pageParam,
+			}),
+		initialPageParam: null as string | null,
+		getNextPageParam: (lastPage) => lastPage.nextBefore ?? undefined,
+		staleTime: 30_000,
+		refetchInterval: 60_000,
+		refetchIntervalInBackground: false,
+		retry: shouldRetryDashboardQuery,
+	});
+};
+
+export const voiceSummaryQueryOptions = (days: number) => ({
+	queryKey: queryKeys.voiceSummary(days),
+	queryFn: () => api.getVoiceSummary(days),
+	staleTime: 30_000,
+	refetchInterval: 60_000,
+	refetchIntervalInBackground: false,
+	retry: shouldRetryDashboardQuery,
+});
+
+export const useVoiceSummary = (days: number) => {
+	return useQuery(voiceSummaryQueryOptions(days));
+};
+
 /**
  * Precomputed quota-drift analysis for the Analytics "Quota" tab.
  *
