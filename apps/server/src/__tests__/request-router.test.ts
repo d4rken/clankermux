@@ -20,6 +20,8 @@ import type {
 } from "@clankermux/http-api";
 import type { RequestRouterDeps } from "../request-router";
 import { routeRequest } from "../request-router";
+import type { VoiceCaller, VoiceUpgrade } from "../voice-gateway-wiring";
+import type { VoiceRoute } from "../wire-mounts";
 
 interface Calls {
 	api: { pathname: string }[];
@@ -40,7 +42,18 @@ interface Calls {
 		dialect?: string;
 	}[];
 	dashboard: { assetPath: string }[];
-	auth: { path: string; method: string; requirement?: AuthRequirement }[];
+	auth: {
+		path: string;
+		method: string;
+		requirement?: AuthRequirement;
+		options?: { recordUsage?: boolean };
+	}[];
+	voice: {
+		route: VoiceRoute;
+		caller: VoiceCaller;
+		pathname: string;
+		upgrade?: VoiceUpgrade;
+	}[];
 }
 
 interface Options {
@@ -79,6 +92,7 @@ function makeDeps(options: Options = {}): {
 		modelUrls: [],
 		dashboard: [],
 		auth: [],
+		voice: [],
 	};
 
 	const deps: RequestRouterDeps = {
@@ -116,8 +130,8 @@ function makeDeps(options: Options = {}): {
 					})
 				: null;
 		},
-		async authenticate(_req, path, method, requirement) {
-			calls.auth.push({ path, method, requirement });
+		async authenticate(_req, path, method, requirement, options) {
+			calls.auth.push({ path, method, requirement, options });
 			// Mirrors the auth service's shape closely enough to route on: an
 			// explicit requirement wins, otherwise the path policy decides, and
 			// only api-key surfaces can reject.
@@ -168,6 +182,20 @@ function makeDeps(options: Options = {}): {
 			return new Response(JSON.stringify({ handler: "models" }), {
 				status: 200,
 			});
+		},
+		async handleVoice(_req, url, route, caller, upgrade) {
+			calls.voice.push({ route, caller, pathname: url.pathname, upgrade });
+			if (route.kind === "control" && upgrade) {
+				upgrade({
+					sessionId: route.sessionId,
+					apiKeyId: caller.kind === "api_key" ? caller.apiKeyId : "",
+					resumeFromSeq: null,
+					attachment: null,
+					pingTimer: null,
+				});
+				return undefined;
+			}
+			return Response.json({ handler: "voice" });
 		},
 		withDashboard,
 		dashboardManifest,
@@ -658,6 +686,7 @@ describe("the root no longer serves agent traffic", () => {
 					const body = (await res.json()) as { error: { message: string } };
 					expect(body.error.message).toContain("/wire/anthropic");
 					expect(body.error.message).toContain("/wire/openai");
+					expect(body.error.message).toContain("/wire/voice");
 
 					// Never the dashboard's index.html, in any mode.
 					expect(calls.dashboard).toEqual([]);
@@ -949,7 +978,12 @@ describe("the client API namespace", () => {
 
 		expect(res.status).toBe(200);
 		expect(calls.auth).toEqual([
-			{ path: "/client/v1/retention", method: "GET", requirement: "api_key" },
+			{
+				path: "/client/v1/retention",
+				method: "GET",
+				requirement: "api_key",
+				options: { recordUsage: false },
+			},
 		]);
 		expect(calls.clientApi).toEqual([
 			{ pathname: "/client/v1/retention", method: "GET", apiKeyId: "key-1" },
@@ -990,5 +1024,172 @@ describe("the client API namespace", () => {
 		expect(calls.clientApi).toEqual([]);
 		expect(res.status).toBe(200);
 		expect(calls.dashboard.map((c) => c.assetPath)).toEqual(["/index.html"]);
+	});
+});
+
+describe("the voice mount", () => {
+	const SESSION = "vs_0123456789abcdefghjkmnpqrs";
+
+	it("hands a session create to the voice handler with the key's identity", async () => {
+		const { deps, calls } = makeDeps();
+		const res = await routeRequest(
+			makeRequest("/wire/voice/v1/sessions", {
+				method: "POST",
+				headers: withKey,
+			}),
+			deps,
+		);
+		expect(res.status).toBe(200);
+		expect(calls.voice).toEqual([
+			{
+				route: { kind: "create" },
+				caller: { kind: "api_key", apiKeyId: "key-1", apiKeyName: "test" },
+				pathname: "/v1/sessions",
+				upgrade: undefined,
+			},
+		]);
+		expect(calls.auth).toEqual([
+			{
+				path: "/v1/sessions",
+				method: "POST",
+				requirement: "api_key",
+				options: undefined,
+			},
+		]);
+		expect(calls.dispatch).toEqual([]);
+	});
+
+	it("does not count a GET as key usage", async () => {
+		const { deps, calls } = makeDeps();
+		await routeRequest(
+			makeRequest(`/wire/voice/v1/sessions/${SESSION}`, { headers: withKey }),
+			deps,
+		);
+		expect(calls.auth[0]?.options).toEqual({ recordUsage: false });
+		expect(calls.voice[0]?.route).toEqual({
+			kind: "snapshot",
+			sessionId: SESSION,
+		});
+	});
+
+	it("accepts a device secret on /webrtc without authenticating a key", async () => {
+		const { deps, calls } = makeDeps({ authenticated: false });
+		const res = await routeRequest(
+			makeRequest(`/wire/voice/v1/sessions/${SESSION}/webrtc`, {
+				method: "POST",
+				headers: { authorization: "Bearer vds_secret" },
+			}),
+			deps,
+		);
+		expect(res.status).toBe(200);
+		expect(calls.auth).toEqual([]);
+		expect(calls.voice[0]?.caller).toEqual({
+			kind: "device_secret",
+			secret: "vds_secret",
+		});
+	});
+
+	it("accepts the controller key on /webrtc", async () => {
+		const { deps, calls } = makeDeps();
+		await routeRequest(
+			makeRequest(`/wire/voice/v1/sessions/${SESSION}/webrtc`, {
+				method: "POST",
+				headers: withKey,
+			}),
+			deps,
+		);
+		expect(calls.voice[0]?.caller).toEqual({
+			kind: "api_key",
+			apiKeyId: "key-1",
+			apiKeyName: "test",
+		});
+	});
+
+	it("never takes a device secret as a credential anywhere else", async () => {
+		const { deps, calls } = makeDeps({ authenticated: false });
+		for (const [method, path] of [
+			["GET", `/wire/voice/v1/sessions/${SESSION}`],
+			["DELETE", `/wire/voice/v1/sessions/${SESSION}`],
+			["GET", `/wire/voice/v1/sessions/${SESSION}/control`],
+			["POST", "/wire/voice/v1/sessions"],
+		] as const) {
+			const res = await routeRequest(
+				makeRequest(path, {
+					method,
+					headers: { authorization: "Bearer vds_secret" },
+				}),
+				deps,
+			);
+			expect(res.status).toBe(401);
+			const body = (await res.json()) as { error: { type: string } };
+			expect(body.error.type).toBe("authentication_error");
+		}
+		expect(calls.voice).toEqual([]);
+	});
+
+	it("authenticates before the route gate, then 404s what the allowlist does not name", async () => {
+		const denied = makeDeps({ authenticated: false });
+		const unauthenticated = await routeRequest(
+			makeRequest("/wire/voice/v1/responses", { method: "POST" }),
+			denied.deps,
+		);
+		expect(unauthenticated.status).toBe(401);
+
+		for (const [method, path] of [
+			["POST", "/wire/voice/v1/responses"],
+			["GET", "/wire/voice/v1/sessions"],
+			["PUT", `/wire/voice/v1/sessions/${SESSION}`],
+			["GET", `/wire/voice/v1/sessions/${SESSION}/webrtc`],
+			["POST", `/wire/voice/v1/sessions/${SESSION}/control`],
+			["POST", "/wire/voice/v1/sessions/"],
+			["POST", "/wire/voice/v1//sessions"],
+		] as const) {
+			const { deps, calls } = makeDeps();
+			const res = await routeRequest(
+				makeRequest(path, { method, headers: withKey }),
+				deps,
+			);
+			expect(res.status).toBe(404);
+			const body = (await res.json()) as { error: { message: string } };
+			expect(body.error.message).toContain("/wire/anthropic");
+			expect(body.error.message).toContain("/wire/openai");
+			expect(calls.voice).toEqual([]);
+			expect(calls.dispatch).toEqual([]);
+		}
+	});
+
+	it("passes the server's upgrade through and returns no response once upgraded", async () => {
+		const { deps, calls } = makeDeps();
+		const upgraded: unknown[] = [];
+		const res = await routeRequest(
+			makeRequest(`/wire/voice/v1/sessions/${SESSION}/control`, {
+				headers: { ...withKey, upgrade: "websocket" },
+			}),
+			deps,
+			(data) => {
+				upgraded.push(data);
+				return true;
+			},
+		);
+		expect(res).toBeUndefined();
+		expect(upgraded).toHaveLength(1);
+		expect(calls.voice[0]?.upgrade).toBeDefined();
+		expect(calls.dispatch).toEqual([]);
+	});
+
+	it("never offers an agent mount the upgrade", async () => {
+		const { deps, calls } = makeDeps();
+		const res = await routeRequest(
+			makeRequest("/wire/openai/v1/responses", {
+				method: "POST",
+				headers: { ...withKey, upgrade: "websocket" },
+			}),
+			deps,
+			() => {
+				throw new Error("an agent mount must not upgrade");
+			},
+		);
+		expect(res?.status).toBe(503);
+		expect(calls.voice).toEqual([]);
 	});
 });

@@ -1,5 +1,6 @@
 /**
- * The agent-traffic mounts: `/wire/anthropic/**` and `/wire/openai/**`.
+ * The client mounts: agent traffic on `/wire/anthropic/**` and
+ * `/wire/openai/**`, realtime voice sessions on `/wire/voice/**`.
  *
  * ClankerMux serves three namespaces on one port, and two of them genuinely
  * collide at the root. Anthropic's own API lives under `/api/*` — `/api/oauth/*`,
@@ -28,14 +29,23 @@
 
 import { canonicalize } from "@clankermux/proxy";
 
+/** The dialects whose requests run through the proxy pipeline. */
+export type AgentDialect = "anthropic" | "openai";
+
 /** The wire dialects a client can speak to us. */
-export type WireDialect = "anthropic" | "openai";
+export type WireDialect = AgentDialect | "voice";
 
 /** Where each dialect is mounted. The namespace root itself is reserved. */
 export const WIRE_MOUNTS: Readonly<Record<WireDialect, string>> = {
 	anthropic: "/wire/anthropic",
 	openai: "/wire/openai",
+	voice: "/wire/voice",
 };
+
+/** Every mount with what it serves, for the 404s that point a client at one. */
+export const WIRE_MOUNT_LIST =
+	`${WIRE_MOUNTS.anthropic} (Anthropic Messages), ${WIRE_MOUNTS.openai} ` +
+	`(OpenAI Responses) or ${WIRE_MOUNTS.voice} (realtime voice sessions)`;
 
 /** The namespace this module owns in its entirety. */
 export const WIRE_NAMESPACE_ROOT = "/wire";
@@ -170,6 +180,7 @@ export function isDialectAllowed(
 	method: string,
 	logicalPath: string,
 ): boolean {
+	if (dialect === "voice") return matchVoiceRoute(method, logicalPath) !== null;
 	const verb = method.toUpperCase();
 	const canonical = canonicalize(logicalPath);
 
@@ -197,10 +208,62 @@ export function isDialectAllowed(
 /**
  * The mount a path rejected by `isDialectAllowed` most likely belongs to.
  *
- * With two dialects this is simply the other one, and it is worth saying in the
- * 404: the failure this catches is a client pointed at the wrong mount, and the
- * useful part of the answer is where to point it instead.
+ * Between the two agent dialects this is simply the other one, and it is worth
+ * saying in the 404: the failure this catches is a client pointed at the wrong
+ * mount, and the useful part of the answer is where to point it instead. A
+ * path the voice mount does not serve is agent traffic, so it names both.
  */
 export function otherMount(dialect: WireDialect): string {
+	if (dialect === "voice")
+		return `${WIRE_MOUNTS.anthropic} or ${WIRE_MOUNTS.openai}`;
 	return dialect === "openai" ? WIRE_MOUNTS.anthropic : WIRE_MOUNTS.openai;
+}
+
+/** A voice route, with the session it names. */
+export type VoiceRoute =
+	| { kind: "create" }
+	| { kind: "snapshot"; sessionId: string }
+	| { kind: "close"; sessionId: string }
+	| { kind: "webrtc"; sessionId: string }
+	| { kind: "control"; sessionId: string };
+
+const VOICE_SESSIONS_PATH = "/v1/sessions";
+/** `/v1/sessions/{id}` and `/v1/sessions/{id}/{webrtc|control}`. */
+const VOICE_SESSION_PATH =
+	/^\/v1\/sessions\/([A-Za-z0-9_-]{1,64})(?:\/(webrtc|control))?$/;
+
+/**
+ * The voice mount's strict allowlist:
+ *
+ *   POST   /v1/sessions
+ *   GET    /v1/sessions/{id}
+ *   DELETE /v1/sessions/{id}
+ *   POST   /v1/sessions/{id}/webrtc
+ *   GET    /v1/sessions/{id}/control   (WebSocket upgrade only)
+ *
+ * Literal like the OpenAI allowlist: a spelling that is not its own canonical
+ * form is refused rather than matched.
+ */
+export function matchVoiceRoute(
+	method: string,
+	logicalPath: string,
+): VoiceRoute | null {
+	if (canonicalize(logicalPath) !== logicalPath) return null;
+	const verb = method.toUpperCase();
+	if (logicalPath === VOICE_SESSIONS_PATH) {
+		return verb === "POST" ? { kind: "create" } : null;
+	}
+	const match = VOICE_SESSION_PATH.exec(logicalPath);
+	if (!match?.[1]) return null;
+	const sessionId = match[1];
+	switch (match[2]) {
+		case undefined:
+			if (verb === "GET") return { kind: "snapshot", sessionId };
+			if (verb === "DELETE") return { kind: "close", sessionId };
+			return null;
+		case "webrtc":
+			return verb === "POST" ? { kind: "webrtc", sessionId } : null;
+		default:
+			return verb === "GET" ? { kind: "control", sessionId } : null;
+	}
 }

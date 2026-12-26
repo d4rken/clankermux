@@ -1,13 +1,18 @@
 import { describe, expect, it } from "bun:test";
+import { FakeClock } from "../clock";
+import type { VoiceAccountPicker } from "../deps";
+import { selectVoiceAccount } from "../eligibility";
 import { GPT_LIVE_CAPABILITIES, GPT_LIVE_LIMITS } from "../protocol";
-import { VOICE_COOLDOWN_MS } from "../registry";
+import { VOICE_COOLDOWN_MS, VoiceRegistry } from "../registry";
 import {
 	BASE_URL,
 	candidates,
 	createBody,
+	FakeBackend,
 	FakeSocket,
 	harness,
 	liveSession,
+	quietLog,
 	settle,
 } from "./helpers";
 
@@ -24,8 +29,8 @@ function create(
 	});
 }
 
-function created(h: ReturnType<typeof harness>, apiKeyId = "key-1") {
-	const result = create(h, apiKeyId);
+async function created(h: ReturnType<typeof harness>, apiKeyId = "key-1") {
+	const result = await create(h, apiKeyId);
 	if (!result.ok) throw new Error(result.error.message);
 	return result.value;
 }
@@ -34,9 +39,9 @@ const offerAs = (apiKeyId: string) => ({ kind: "api_key" as const, apiKeyId });
 const SDP = "v=0\r\noffer";
 
 describe("createSession", () => {
-	it("returns the 201 body of the contract", () => {
+	it("returns the 201 body of the contract", async () => {
 		const h = harness();
-		const body = created(h);
+		const body = await created(h);
 		expect(body.session_id).toMatch(/^vs_[0-9a-z]{26}$/);
 		expect(body.device_secret).toMatch(/^vds_[A-Za-z0-9_-]{43}$/);
 		expect(body.device_secret_expires_at).toBe(
@@ -69,9 +74,9 @@ describe("createSession", () => {
 		]);
 	});
 
-	it("builds ws:// control URLs for a plain-HTTP base", () => {
+	it("builds ws:// control URLs for a plain-HTTP base", async () => {
 		const h = harness();
-		const result = h.registry.createSession({
+		const result = await h.registry.createSession({
 			apiKeyId: "k",
 			body: createBody(),
 			baseUrl: "http://127.0.0.1:8080/wire/voice/v1/",
@@ -81,11 +86,11 @@ describe("createSession", () => {
 		);
 	});
 
-	it("holds one call per account and answers 429 no_capacity when all are taken", () => {
+	it("holds one call per account and answers 429 no_capacity when all are taken", async () => {
 		const h = harness(candidates("a", "b"));
-		created(h);
-		created(h, "key-2");
-		const third = create(h, "key-3");
+		await created(h);
+		await created(h, "key-2");
+		const third = await create(h, "key-3");
 		expect(third.ok).toBe(false);
 		if (!third.ok) {
 			expect(third.error.status).toBe(429);
@@ -101,8 +106,8 @@ describe("createSession", () => {
 		expect([...h.registry.leasedAccountIds()].sort()).toEqual(["a", "b"]);
 	});
 
-	it("answers 503 backend_unavailable / no_voice_accounts with an empty pool", () => {
-		const result = create(harness([]));
+	it("answers 503 backend_unavailable / no_voice_accounts with an empty pool", async () => {
+		const result = await create(harness([]));
 		expect(!result.ok && result.error.body()).toEqual({
 			type: "error",
 			error: {
@@ -113,8 +118,8 @@ describe("createSession", () => {
 		});
 	});
 
-	it("passes validation errors through", () => {
-		const result = create(harness(), "k", {
+	it("passes validation errors through", async () => {
+		const result = await create(harness(), "k", {
 			protocol: "2.0",
 			instructions: "x",
 		});
@@ -123,14 +128,14 @@ describe("createSession", () => {
 
 	it("closes with setup_timeout when no offer arrives and frees the account", async () => {
 		const h = harness(candidates("a"));
-		const body = created(h);
+		const body = await created(h);
 		const socket = new FakeSocket();
 		h.registry.attachController(body.session_id, "key-1", socket);
 		h.clock.advance(30_000);
 		await settle();
 		expect(socket.of("session.closed")[0]?.reason).toBe("setup_timeout");
 		expect(h.registry.leasedAccountIds().size).toBe(0);
-		expect(create(h).ok).toBe(true);
+		expect((await create(h)).ok).toBe(true);
 		expect(h.recorder.log.closed[0]).toEqual([
 			body.session_id,
 			h.clock.now(),
@@ -144,7 +149,7 @@ describe("createSession", () => {
 describe("offer", () => {
 	it("accepts the device secret or the owning key, and nothing else", async () => {
 		const h = harness();
-		const body = created(h);
+		const body = await created(h);
 		const id = body.session_id;
 		const wrong = await h.registry.offer(
 			id,
@@ -176,7 +181,7 @@ describe("offer", () => {
 
 	it("rejects an expired device secret and a closed session", async () => {
 		const h = harness();
-		const body = created(h);
+		const body = await created(h);
 		h.clock.advance(60_001);
 		const late = await h.registry.offer(
 			body.session_id,
@@ -206,7 +211,7 @@ describe("offer", () => {
 			code: null,
 			message: "Voice session access denied",
 		});
-		const body = created(h);
+		const body = await created(h);
 		const answer = await h.registry.offer(
 			body.session_id,
 			offerAs("key-1"),
@@ -219,7 +224,7 @@ describe("offer", () => {
 			h.clock.now() + VOICE_COOLDOWN_MS,
 		);
 		// The next session skips the cooled-down account.
-		expect(created(h, "key-2")).toBeTruthy();
+		expect(await created(h, "key-2")).toBeTruthy();
 		expect([...h.registry.leasedAccountIds()].sort()).toEqual(["b", "c"]);
 		h.clock.advance(VOICE_COOLDOWN_MS);
 		expect(h.registry.voiceCooldowns().size).toBe(0);
@@ -236,7 +241,7 @@ describe("offer", () => {
 				message: "Voice session access denied",
 			});
 		}
-		const body = created(h);
+		const body = await created(h);
 		const socket = new FakeSocket();
 		h.registry.attachController(body.session_id, "key-1", socket);
 		const answer = await h.registry.offer(
@@ -269,7 +274,7 @@ describe("offer", () => {
 				message: "connection reset",
 			},
 		);
-		const body = created(h);
+		const body = await created(h);
 		const answer = await h.registry.offer(
 			body.session_id,
 			offerAs("key-1"),
@@ -294,7 +299,7 @@ describe("offer", () => {
 				message: "timeout",
 			};
 		});
-		const body = created(h);
+		const body = await created(h);
 		const answer = await h.registry.offer(
 			body.session_id,
 			offerAs("key-1"),
@@ -308,7 +313,7 @@ describe("offer", () => {
 		// The pickers read these arrays live, so editing an entry changes eligibility.
 		const h3Pool = candidates("a");
 		const h3 = harness(h3Pool);
-		const b3 = created(h3);
+		const b3 = await created(h3);
 		h3Pool[0] = { ...(h3Pool[0] as (typeof h3Pool)[number]), available: false };
 		const answer = await h3.registry.offer(
 			b3.session_id,
@@ -323,7 +328,7 @@ describe("offer", () => {
 
 		const h4Pool = candidates("a", "b");
 		const h4 = harness(h4Pool);
-		const b4 = created(h4);
+		const b4 = await created(h4);
 		h4Pool[0] = {
 			...(h4Pool[0] as (typeof h4Pool)[number]),
 			ceilingHeld: true,
@@ -335,7 +340,7 @@ describe("offer", () => {
 
 	it("hangs up a call answered after its session closed", async () => {
 		const h = harness();
-		const body = created(h);
+		const body = await created(h);
 		let release: () => void = () => {};
 		const gate = new Promise<void>((r) => {
 			release = r;
@@ -377,7 +382,7 @@ describe("sessions over time", () => {
 
 		// "b" is now the cheaper account; only the preference picks "a".
 		pool[1] = { ...(pool[1] as (typeof pool)[number]), weeklyUsedPct: 1 };
-		const next = s.registry.createSession({
+		const next = await s.registry.createSession({
 			apiKeyId: "key-1",
 			body: createBody(),
 			baseUrl: BASE_URL,
@@ -415,7 +420,7 @@ describe("sessions over time", () => {
 		const h = harness(candidates("a", "b"));
 		const live = await liveSession(h);
 		const pendingSocket = new FakeSocket();
-		const pending = created(h, "key-2");
+		const pending = await created(h, "key-2");
 		h.registry.attachController(pending.session_id, "key-2", pendingSocket);
 		expect(await h.registry.closeAll("gateway_shutdown")).toBe(2);
 		for (const socket of [live.socket, pendingSocket]) {
@@ -427,7 +432,50 @@ describe("sessions over time", () => {
 		expect(live.upstream.disconnected).toBe(true);
 		expect(h.registry.liveCount).toBe(0);
 		expect(h.clock.pending).toBe(0);
-		const refused = create(h, "key-3");
+		const refused = await create(h, "key-3");
 		expect(!refused.ok && refused.error.status).toBe(503);
+	});
+});
+
+describe("an asynchronous picker", () => {
+	function registryWith(picker: VoiceAccountPicker) {
+		return new VoiceRegistry({
+			backend: new FakeBackend(),
+			picker,
+			clock: new FakeClock(),
+			log: quietLog,
+		});
+	}
+	const createOn = (registry: VoiceRegistry, apiKeyId: string) =>
+		registry.createSession({ apiKeyId, body: createBody(), baseUrl: BASE_URL });
+
+	// Both creates are handed the same exclude set before either has leased,
+	// so both pickers answer "a"; the second has to notice and move.
+	it("re-picks when another create leased the account while it awaited", async () => {
+		const pool = candidates("a", "b");
+		const registry = registryWith({
+			pick: async (ctx) => {
+				await settle();
+				return selectVoiceAccount(pool, { exclude: ctx.exclude });
+			},
+		});
+		const [first, second] = await Promise.all([
+			createOn(registry, "key-1"),
+			createOn(registry, "key-2"),
+		]);
+		expect(first.ok && second.ok).toBe(true);
+		expect([...registry.leasedAccountIds()].sort()).toEqual(["a", "b"]);
+	});
+
+	it("answers no_capacity when the picker ignores exclude, instead of looping", async () => {
+		const registry = registryWith({
+			pick: async () => ({ accountId: "a", accountName: "acct-a" }),
+		});
+		expect((await createOn(registry, "key-1")).ok).toBe(true);
+		const refused = await createOn(registry, "key-2");
+		expect(refused.ok).toBe(false);
+		if (refused.ok) return;
+		expect(refused.error.status).toBe(429);
+		expect(refused.error.type).toBe("no_capacity");
 	});
 });

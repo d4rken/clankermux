@@ -244,7 +244,7 @@ export async function liveSession(
 	body: Record<string, unknown> = {},
 	backendExpiresInMs = 7_200_000,
 ): Promise<LiveSession> {
-	const created = h.registry.createSession({
+	const created = await h.registry.createSession({
 		apiKeyId: "key-1",
 		apiKeyName: "cnc",
 		body: createBody(body),

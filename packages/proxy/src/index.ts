@@ -269,6 +269,13 @@ export {
 	REVISION_MIN_DROP_PCT,
 } from "./usage-revision-anchor";
 export {
+	createVoiceQuotaSink,
+	createVoiceTokenSource,
+	listVoiceAccountFacts,
+	type VoiceAccountFacts,
+	voiceChatGptFetch,
+} from "./voice-account-services";
+export {
 	clearWeeklyBurnSlopes,
 	getWeeklyBurnSlope,
 	pruneWeeklyBurnSlopes,

@@ -12,9 +12,11 @@ import type {
 	ControllerSocket,
 	VoiceAccountChoice,
 	VoiceAccountPicker,
+	VoiceAccountPickResult,
 	VoiceLog,
 	VoiceSessionRecorder,
 } from "./deps";
+import { NO_CAPACITY_RETRY_AFTER_S } from "./eligibility";
 import { newDeviceSecret, randomId, secretDigest, secretsEqual } from "./ids";
 import {
 	type CreateSessionResponse,
@@ -63,6 +65,14 @@ interface Entry {
 	deviceSecretDigest: string;
 	deviceSecretExpiresAt: number;
 	evictTimer: TimerHandle | null;
+}
+
+function stoppingError(): VoiceHttpError {
+	return new VoiceHttpError(
+		503,
+		"backend_unavailable",
+		"the gateway is stopping",
+	);
 }
 
 function ok<T>(value: T): VoiceResult<T> {
@@ -133,23 +143,18 @@ export class VoiceRegistry {
 
 	// ---------------------------------------------------------------- create
 
-	createSession(input: CreateSessionInput): VoiceResult<CreateSessionResponse> {
-		if (this.shuttingDown) {
-			return fail(
-				new VoiceHttpError(
-					503,
-					"backend_unavailable",
-					"the gateway is stopping",
-				),
-			);
-		}
+	async createSession(
+		input: CreateSessionInput,
+	): Promise<VoiceResult<CreateSessionResponse>> {
+		if (this.shuttingDown) return fail(stoppingError());
 		const validated = validateCreateRequest(input.body, this.backend);
 		if (!validated.ok) return fail(validated.error);
-		const picked = this.pick(
+		const picked = await this.pick(
 			input.apiKeyId,
 			new Set(),
 			this.lastAccountByKey.get(input.apiKeyId),
 		);
+		if (this.shuttingDown) return fail(stoppingError());
 		if ("error" in picked) {
 			return fail(
 				picked.error === "no_voice_accounts"
@@ -279,7 +284,7 @@ export class VoiceRegistry {
 		session.beginSetup();
 		const deadlineAt = this.clock.now() + session.limits.setup_timeout_s * 1000;
 
-		const reserved = this.pick(
+		const reserved = await this.pick(
 			session.apiKeyId,
 			new Set(),
 			session.accountId,
@@ -333,7 +338,12 @@ export class VoiceRegistry {
 				},
 			);
 			if (session.isClosing || this.clock.now() >= deadlineAt) break;
-			const next = this.pick(session.apiKeyId, tried, undefined, session.id);
+			const next = await this.pick(
+				session.apiKeyId,
+				tried,
+				undefined,
+				session.id,
+			);
 			if ("error" in next) break;
 			this.moveLease(session, next);
 		}
@@ -486,19 +496,48 @@ export class VoiceRegistry {
 
 	// -------------------------------------------------------------- internal
 
-	private pick(
+	/**
+	 * The picker may await, and another create can lease an account in the
+	 * meantime, so a pick is checked again against the leases and cooldowns
+	 * once it returns and repeated with that account excluded.
+	 */
+	private async pick(
 		apiKeyId: string,
 		tried: ReadonlySet<string>,
 		preferAccountId: string | undefined,
 		ownSessionId?: string,
-	) {
-		this.pruneCooldowns();
-		const exclude = new Set<string>(tried);
-		for (const [accountId, sessionId] of this.leases) {
-			if (sessionId !== ownSessionId) exclude.add(accountId);
+	): Promise<VoiceAccountPickResult> {
+		const skipped = new Set<string>(tried);
+		for (;;) {
+			const exclude = new Set(skipped);
+			for (const accountId of this.unavailableAccounts(ownSessionId)) {
+				exclude.add(accountId);
+			}
+			const result = await this.picker.pick({
+				apiKeyId,
+				preferAccountId,
+				exclude,
+			});
+			if ("error" in result) return result;
+			if (!this.unavailableAccounts(ownSessionId).has(result.accountId)) {
+				return result;
+			}
+			// A picker that ignored `exclude` would otherwise loop forever.
+			if (skipped.has(result.accountId)) {
+				return { error: "no_capacity", retryAfterS: NO_CAPACITY_RETRY_AFTER_S };
+			}
+			skipped.add(result.accountId);
 		}
-		for (const accountId of this.cooldowns.keys()) exclude.add(accountId);
-		return this.picker.pick({ apiKeyId, preferAccountId, exclude });
+	}
+
+	/** Accounts leased by another session or in voice cooldown. */
+	private unavailableAccounts(ownSessionId: string | undefined): Set<string> {
+		this.pruneCooldowns();
+		const taken = new Set<string>(this.cooldowns.keys());
+		for (const [accountId, sessionId] of this.leases) {
+			if (sessionId !== ownSessionId) taken.add(accountId);
+		}
+		return taken;
 	}
 
 	private moveLease(session: VoiceSession, to: VoiceAccountChoice): void {

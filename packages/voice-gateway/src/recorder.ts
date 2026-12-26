@@ -1,3 +1,4 @@
+import type { VoiceSessionClose, VoiceSessionConnect } from "@clankermux/types";
 import type {
 	VoiceAccountChoice,
 	VoiceLog,
@@ -5,19 +6,7 @@ import type {
 	VoiceSessionRecorder,
 } from "./deps";
 
-export interface VoiceSessionConnect {
-	connectedAt: number;
-	callId: string;
-	accountId: string;
-	accountName: string;
-}
-
-export interface VoiceSessionClose {
-	endedAt: number;
-	closeReason: string;
-	connectedSeconds: number;
-	delegationCount: number;
-}
+export type { VoiceSessionClose, VoiceSessionConnect };
 
 /** Where session rows are written. The server passes `dbOps.voiceSessions`. */
 export interface VoiceSessionStore {

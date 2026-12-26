@@ -27,6 +27,7 @@ export type {
 	VoiceAccountPickContext,
 	VoiceAccountPicker,
 	VoiceAccountPickResult,
+	VoiceCallCreateObserver,
 	VoiceLog,
 	VoiceQuotaSink,
 	VoiceSessionCreatedRow,

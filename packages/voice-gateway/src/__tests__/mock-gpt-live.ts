@@ -52,6 +52,8 @@ export class MockGptLive {
 	readonly callStatus = new Map<string, 401 | 403 | 500>();
 	/** Upgrades still to refuse with 404, per call id. */
 	readonly join404 = new Map<string, number>();
+	/** Added to every answered call-create, after the quota headers. */
+	answerHeaders: Record<string, string> = {};
 	/** Usage reported in the session.closed that answers session.close. */
 	closeUsageMs: number | null = 61_500;
 	private readonly sockets = new Map<string, ServerWebSocket<SocketData>>();
@@ -177,6 +179,7 @@ export class MockGptLive {
 					"content-type": "application/sdp",
 					location: `/v1/realtime/calls/${callId}`,
 					...QUOTA_HEADERS,
+					...this.answerHeaders,
 				},
 			});
 		}

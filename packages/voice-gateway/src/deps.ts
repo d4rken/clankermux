@@ -1,3 +1,5 @@
+import type { VoiceSessionInsert } from "@clankermux/types";
+
 /**
  * What the server injects. Each is an interface rather than an import of a
  * proxy or server internal, so this package stays free of both and every
@@ -20,8 +22,17 @@ export interface VoiceTokenSource {
 
 /** Receives every call-create response, so voice traffic reaches the normal quota pipeline. */
 export interface VoiceQuotaSink {
-	observeCallCreate(accountId: string, status: number, headers: Headers): void;
+	/**
+	 * Called as a call-create is sent, so the server can capture what has to
+	 * predate the request; the returned function receives its response.
+	 */
+	beginCallCreate(accountId: string): VoiceCallCreateObserver;
 }
+
+export type VoiceCallCreateObserver = (
+	status: number,
+	headers: Headers,
+) => void;
 
 export interface VoiceAccountChoice {
 	accountId: string;
@@ -41,19 +52,12 @@ export interface VoiceAccountPickContext {
 }
 
 export interface VoiceAccountPicker {
-	pick(ctx: VoiceAccountPickContext): VoiceAccountPickResult;
+	pick(
+		ctx: VoiceAccountPickContext,
+	): VoiceAccountPickResult | Promise<VoiceAccountPickResult>;
 }
 
-export interface VoiceSessionCreatedRow {
-	id: string;
-	apiKeyId: string;
-	apiKeyName: string | null;
-	accountId: string;
-	accountName: string;
-	backend: string;
-	startedAt: number;
-	metadataClientRef: string | null;
-}
+export type VoiceSessionCreatedRow = VoiceSessionInsert;
 
 /** Persistence of session metadata. No transcripts ever reach it. */
 export interface VoiceSessionRecorder {

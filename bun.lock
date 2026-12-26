@@ -33,6 +33,7 @@
         "@clankermux/proxy": "workspace:*",
         "@clankermux/security": "workspace:*",
         "@clankermux/types": "workspace:*",
+        "@clankermux/voice-gateway": "workspace:*",
       },
       "devDependencies": {
         "@clankermux/test-support": "workspace:*",
@@ -294,6 +295,7 @@
       "dependencies": {
         "@clankermux/logger": "workspace:*",
         "@clankermux/providers": "workspace:*",
+        "@clankermux/types": "workspace:*",
       },
     },
   },

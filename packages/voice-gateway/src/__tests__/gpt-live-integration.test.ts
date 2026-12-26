@@ -80,7 +80,7 @@ beforeEach(() => {
 	const backend = new GptLiveBackend({
 		tokens,
 		quota: {
-			observeCallCreate: (accountId, status, headers) =>
+			beginCallCreate: (accountId) => (status, headers) =>
 				quota.push({
 					accountId,
 					status,
@@ -110,7 +110,7 @@ async function startCall(
 	body: Record<string, unknown> = {},
 	apiKeyId = "key-1",
 ) {
-	const created = registry.createSession({
+	const created = await registry.createSession({
 		apiKeyId,
 		body: createBody(body),
 		baseUrl: BASE_URL,
@@ -386,7 +386,7 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		expect(registry.voiceCooldowns().has("a")).toBe(true);
 		expect([...registry.leasedAccountIds()]).toEqual(["b"]);
 		// One call per account: "a" is cooling down and "b" is busy.
-		const second = registry.createSession({
+		const second = await registry.createSession({
 			apiKeyId: "key-2",
 			body: createBody(),
 			baseUrl: BASE_URL,

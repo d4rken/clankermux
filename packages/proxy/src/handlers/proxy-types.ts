@@ -33,7 +33,7 @@ export interface ProxyContext {
 	 * per-connection idle timer (see bumpIdleTimeout in proxy.ts) so long CW
 	 * holds and long quiet streaming gaps aren't reaped by the 180s base timeout.
 	 */
-	server?: import("bun").Server<undefined>;
+	server?: import("bun").Server<unknown>;
 	/**
 	 * The Claude Agent SDK bridge. Absent means unavailable ("not configured"),
 	 * so floored requests exclude official Anthropic accounts.

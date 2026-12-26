@@ -100,7 +100,7 @@ describe("control channel", () => {
 
 	it("rejects upstream commands before the call is live", async () => {
 		const h = harness();
-		const created = h.registry.createSession({
+		const created = await h.registry.createSession({
 			apiKeyId: "key-1",
 			body: createBody(),
 			baseUrl: BASE_URL,
@@ -185,7 +185,7 @@ describe("control channel", () => {
 
 	it("gives a new session until setup_timeout_s for its first attach, even with no grace", async () => {
 		const h = harness();
-		const created = h.registry.createSession({
+		const created = await h.registry.createSession({
 			apiKeyId: "key-1",
 			body: createBody({ controller_grace_s: 0 }),
 			baseUrl: BASE_URL,

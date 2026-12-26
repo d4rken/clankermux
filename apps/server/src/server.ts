@@ -175,6 +175,7 @@ import {
 import { shouldStopPollingPausedAccount } from "./usage-polling-halt";
 import { createUsagePollingTokenProvider } from "./usage-polling-token-provider";
 import { UsageSnapshotSampler } from "./usage-snapshot-sampler";
+import { VoiceGateway, type VoiceSocketData } from "./voice-gateway-wiring";
 import { WIRE_MOUNTS } from "./wire-mounts";
 
 /**
@@ -338,6 +339,7 @@ let anthropicBankedResetApplyScheduler: AnthropicBankedResetApplyScheduler | nul
 let quotaDriftScheduler: QuotaDriftScheduler | null = null;
 let affinityPinPersistence: AffinityPinPersistence | null = null;
 let sdkBridge: SdkBridgeWiring | null = null;
+let voiceGateway: VoiceGateway | null = null;
 let strategyGeneration = 0;
 let memoryMonitorInterval: Timer | null = null;
 // Track usage polling retry timeouts for cleanup
@@ -1247,6 +1249,13 @@ export default async function startServer(options?: {
 	// The graceful path disposes it explicitly after the HTTP drain; this covers
 	// every other exit that runs the disposables.
 	registerDisposable({ dispose: () => bridgeWiring.dispose() });
+	// Before serve(), and it closes the session rows a previous process left
+	// open: every call ends with the process that held it.
+	const voice = await VoiceGateway.start({
+		proxyContext,
+		store: dbOps.voiceSessions,
+	});
+	voiceGateway = voice;
 	await clients.bootstrap();
 	for (const account of await dbOps.getAllAccounts()) {
 		const evidence = await modelPermissions.permissions(account);
@@ -1561,6 +1570,8 @@ export default async function startServer(options?: {
 				apiKeyId,
 				dialect,
 			),
+		handleVoice: (req, url, route, caller, upgrade) =>
+			voice.handle(req, url, route, caller, upgrade),
 		withDashboard,
 		dashboardManifest,
 		serveDashboardFile,
@@ -1584,13 +1595,18 @@ export default async function startServer(options?: {
 						},
 					}
 				: {}),
-			async fetch(req: Request, server: Server<undefined>) {
+			async fetch(req: Request, server: Server<VoiceSocketData>) {
 				// Stash the live Bun Server so the proxy can re-arm a held/streaming
 				// connection's idle timer via server.timeout(req, N). Assigned here
 				// (not just after serve()) so it's set even on the very first request.
 				proxyContext.server = server;
-				return await routeRequest(req, routerDeps);
+				// Undefined only after the voice control route upgraded the request.
+				return await routeRequest(req, routerDeps, (data) =>
+					server.upgrade(req, { data }),
+				);
 			},
+			// The voice control channel, the only WebSocket this server accepts.
+			websocket: voice.websocket,
 		};
 
 		serverInstance = serve(serverConfig);
@@ -1737,9 +1753,10 @@ ${tlsEnabled ? "🔒 TLS: enabled" : ""}
 📊 Dashboard: ${dashboardStatus}
 🔗 API Base: ${protocol}://${displayHost}:${serverInstance.port}/api
 
-Agent base URLs (the mount names the wire dialect the client speaks, not the account pool):
+Client base URLs (the mount names the wire dialect the client speaks, not the account pool):
 - Anthropic Messages: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.anthropic}
 - OpenAI Responses/Chat: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.openai}
+- Realtime voice: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.voice}/v1
 
 Available endpoints:
 - GET    ${protocol}://localhost:${serverInstance.port}/api/accounts    → List accounts
@@ -2197,6 +2214,14 @@ async function handleGracefulShutdown(signal: string) {
 			console.log(
 				`Closed ${closedSseStreams} dashboard SSE stream(s) before drain`,
 			);
+		}
+
+		// Live voice calls end now: each controller gets `session.closed` and a
+		// 1000 close, and each upstream call is hung up, so no WebSocket holds
+		// the drain below. The session rows are written before it starts.
+		if (voiceGateway) {
+			await voiceGateway.shutdown();
+			voiceGateway = null;
 		}
 
 		// No new bridged turns from here on. Parked ones are released: their

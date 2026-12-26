@@ -1,5 +1,5 @@
 import type { ClientFormat } from "@clankermux/types";
-import type { WireDialect } from "./wire-mounts";
+import type { AgentDialect } from "./wire-mounts";
 
 /**
  * The parameter that tells the two OpenAI-dialect clients apart.
@@ -53,7 +53,7 @@ export async function handleModelsRoute(
 	url: URL,
 	deps: ModelsRouteDeps,
 	apiKeyId: string,
-	dialect: WireDialect,
+	dialect: AgentDialect,
 ): Promise<Response> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {

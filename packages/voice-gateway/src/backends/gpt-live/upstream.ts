@@ -16,7 +16,12 @@ import type {
 	VoiceUpstream,
 } from "../../backend";
 import { type Clock, systemClock } from "../../clock";
-import type { VoiceLog, VoiceQuotaSink, VoiceTokenSource } from "../../deps";
+import type {
+	VoiceCallCreateObserver,
+	VoiceLog,
+	VoiceQuotaSink,
+	VoiceTokenSource,
+} from "../../deps";
 import {
 	GPT_LIVE_BACKEND,
 	GPT_LIVE_CAPABILITIES,
@@ -115,6 +120,7 @@ export class GptLiveBackend implements VoiceBackend {
 		}
 		const body = JSON.stringify(callCreateBody(input.sdp, input.config));
 		for (let attempt = 0; ; attempt++) {
+			const observe = this.beginObservation(input.accountId);
 			let response: Response;
 			try {
 				response = await this.fetchImpl(callCreateUrl(this.callsBaseUrl), {
@@ -141,7 +147,7 @@ export class GptLiveBackend implements VoiceBackend {
 					message: String(error),
 				};
 			}
-			this.observe(input.accountId, response);
+			this.observe(observe, response);
 			const text = await response.text().catch(() => "");
 			if (response.status === 401 && attempt === 0) {
 				const fresh = await this.tokens
@@ -231,13 +237,21 @@ export class GptLiveBackend implements VoiceBackend {
 		}
 	}
 
-	private observe(accountId: string, response: Response): void {
+	private beginObservation(accountId: string): VoiceCallCreateObserver | null {
 		try {
-			this.quota?.observeCallCreate(
-				accountId,
-				response.status,
-				response.headers,
-			);
+			return this.quota?.beginCallCreate(accountId) ?? null;
+		} catch (error) {
+			this.log.warn("voice quota observation failed", error);
+			return null;
+		}
+	}
+
+	private observe(
+		observer: VoiceCallCreateObserver | null,
+		response: Response,
+	): void {
+		try {
+			observer?.(response.status, response.headers);
 		} catch (error) {
 			this.log.warn("voice quota observation failed", error);
 		}
