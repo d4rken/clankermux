@@ -48,6 +48,7 @@ interface Call {
 	model: string | null;
 	betas: string[];
 	bodyKeys: string[];
+	bodyHash: string;
 	messageCount: number;
 	contextManagement: unknown;
 	clearAt: boolean;
@@ -247,8 +248,8 @@ describe.skipIf(reason !== null)(
 				}
 				expect(many.result).toMatchObject({ terminalReason: "completed" });
 
-				// A 422 is sent once more as it was (CLI 2.1.358: the same betas
-				// and messages), and the session goes on with them.
+				// A 422 is sent once more unchanged (CLI 2.1.358: the same betas
+				// and body), and the session goes on with them.
 				const hint = s.hint422;
 				expectUncompacted(hint);
 				expect(hint.calls.map((c) => c.status)).toEqual([
@@ -258,6 +259,7 @@ describe.skipIf(reason !== null)(
 				expect(refused.betas).toContain(THINKING_TOKEN_COUNT_BETA);
 				expect(resent.betas).toEqual(refused.betas);
 				expect(after.betas).toEqual(refused.betas);
+				expect(resent.bodyHash).toBe(refused.bodyHash);
 				expect(resent.conversation).toEqual(refused.conversation);
 				expect(resent.toolResultChars).toEqual(refused.toolResultChars);
 				expect(hint.result).toMatchObject({

@@ -160,6 +160,8 @@ function describeCall(q: MockRequest) {
 			.map((b) => b.trim())
 			.filter(Boolean),
 		bodyKeys: Object.keys(body ?? {}).sort(),
+		/** Digest of the serialized body, to tell an unchanged resend from a rewritten one. */
+		bodyHash: Bun.hash(raw).toString(16),
 		messageCount: body.messages?.length ?? 0,
 		roles: (body.messages ?? []).map((m) => m.role).join(","),
 		contextManagement: body.context_management ?? null,

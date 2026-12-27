@@ -379,9 +379,8 @@ made private, never deleted: no pid says whether a process still uses them.
 - A `[1m]` model goes to Claude Code as is. Claude Code sends the bare id, so
   the inner route plans both forms (`sdkBridgeCandidatesForModel`). It adds
   the 1M beta header (`context-1m-2025-08-07`) only for a model its table
-  does not mark `native_1m`; a natively-1M model (Sonnet 5, 5.5 and 5.6,
-  Opus 4.7 and later, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from
-  CLI 2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
+  does not mark `native_1m`; a natively-1M model (Sonnet 5 and 5.5, Opus 4.7
+  to 5.5, Haiku 5.5, Fable 5.x, Mythos 5.x) goes without it from CLI 2.1.330, and from 2.1.290 runs at a 1M window by its bare id too, behind
   any `ANTHROPIC_BASE_URL`. The API serves those models past 200k without
   the beta, so the bridge adds no beta and caps no bare id. On 2.1.358 Opus
   and Sonnet 5.6 behave like the rest, bare or `[1m]`: no beta, a 1M window
@@ -427,7 +426,9 @@ made private, never deleted: no pid says whether a process still uses them.
   the refused question and answer the client still has: Claude Code puts a
   `<system-reminder>` in their place ("A message from the user stood here.
   A safety check blocked it before it was answered, and the user saw an
-  error. …").
+  error. …"). Kept deliberately (2026-12-27): resuming preserves Claude
+  Code's refusal handling, and a rebuild from the client's history can send
+  the refused exchange upstream again, so a refusal alone forces no rebuild.
   A reply that ends on anything but `tool_use` with client calls in it (a
   refusal after a tool_use: its calls are withheld, above) settles the turn
   the same way, with that reason in its `error_message`: the process ends
@@ -445,13 +446,13 @@ made private, never deleted: no pid says whether a process still uses them.
   again. On 2.1.330 the resend left out the `thinking-token-count-2026-05-13`
   beta (`retry:thinking-token-count-unclaimed`) or `thinking.display`
   (`retry:thinking-display-unclaimed`); on 2.1.358 the mock's unclaimed 422
-  goes out once more byte for byte (same headers, same body) and the session
-  keeps the beta. Either way it carries the same messages and is neither a
+  goes out once more with the same betas and the same body (a digest of the
+  serialized body matches) and the session keeps the beta. Either way it carries the same messages and is neither a
   compaction nor a tool-result clear. A persistent 400 (out of extra
   usage, too old) meets every resend on the same account, so the newest
   call still decides the give-up and the failover is unchanged: the
   server's real-binary suite saw three 400 sends on one account for "out
-  of extra usage" on 2.1.330, and still one account on 2.1.358.
+  of extra usage" on 2.1.330, and four on 2.1.358 (pinned as a bound).
 - Every tool is listed with `anthropic/maxResultSizeChars` at
   `MAX_TOOL_RESULT_CHARS`. Without it Claude Code previews any result over
   50,000 characters, and answers one over 25,000 tokens with an error

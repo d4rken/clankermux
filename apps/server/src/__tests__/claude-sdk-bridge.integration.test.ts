@@ -377,6 +377,8 @@ describe.skipIf(reason !== null)(
 						new Set([400]),
 					);
 					expect(new Set(upstream.map((u) => u.account)).size).toBe(1);
+					// CLI 2.1.358 sends it 4 times (2.1.330: 3).
+					expect(upstream.length).toBeLessThanOrEqual(4);
 					const reply = s.reply as Reply;
 					expect(reply.status).toBe(400);
 					expect(reply.error).toContain("You're out of extra usage.");

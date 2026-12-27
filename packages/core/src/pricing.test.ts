@@ -930,7 +930,7 @@ describe("bundled Opus 5.6 and Sonnet 5.6 pricing (offline fallback)", () => {
 		cacheReadInputTokens: 1_000_000,
 		cacheCreationInputTokens: 1_000_000,
 	};
-	// 400K 5-minute + 600K 1-hour writes, 1M reads, 10K output: a 1.01M-token
+	// 400K 5-minute + 600K 1-hour writes, 1M reads, 10K output: a 2.01M-token
 	// prompt, far past any 200K boundary.
 	const mixedLong: TokenBreakdown = {
 		inputTokens: 10_000,
