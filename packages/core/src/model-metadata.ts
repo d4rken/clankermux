@@ -24,17 +24,22 @@ type CatalogueEntry = NonNullable<CatalogueLookupResult["entry"]>;
 const ANTHROPIC_REACHABLE_CONTEXT = 200_000;
 /**
  * Served past 200k by their bare id without the 1M beta, so the catalogue's
- * window stands. Claude Code 2.1.330 marks these `native_1m` and drops the beta
- * for them; `model-metadata.test.ts` restates the list.
+ * window stands. Claude Code 2.1.358 sends the `[1m]` form of Opus 5.5 and
+ * 5.6, Sonnet 5.6 and Fable 5.2 as the bare id without the beta
+ * (`real-claude-context.integration.test.ts`); the models overview lists
+ * every entry here at 1M (2026-12-26). `model-metadata.test.ts` restates the
+ * list.
  */
 const NATIVE_1M_CONTEXT_MODELS: ReadonlySet<string> = new Set([
 	"claude-haiku-5-5",
 	"claude-sonnet-5",
 	"claude-sonnet-5-5",
+	"claude-sonnet-5-6",
 	"claude-opus-4-7",
 	"claude-opus-4-8",
 	"claude-opus-5",
 	"claude-opus-5-5",
+	"claude-opus-5-6",
 	"claude-fable-5",
 	"claude-fable-5-1",
 	"claude-fable-5-2",

@@ -105,6 +105,7 @@ describe("query options", () => {
 			strictMcpConfig: true,
 			settingSources: [],
 			settings: { autoMemoryEnabled: false, includeGitInstructions: false },
+			settingsDelivery: "argv",
 			skills: [],
 			plugins: [],
 			verbatimPrompts: true,

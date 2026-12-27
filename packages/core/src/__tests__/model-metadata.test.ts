@@ -74,6 +74,12 @@ const CATALOGUE = {
 			"claude-sonnet-5-5": entry({
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
+			"claude-sonnet-5-6": entry({
+				limit: { context: 1_000_000, output: 128_000 },
+			}),
+			"claude-opus-5-6": entry({
+				limit: { context: 1_000_000, output: 128_000 },
+			}),
 			"claude-opus-4-7": entry({
 				limit: { context: 1_000_000, output: 64_000 },
 			}),
@@ -401,15 +407,17 @@ describe("published model metadata", () => {
 
 	it("publishes 1M for exactly the natively-1M bare ids on Anthropic routes", async () => {
 		await loadCatalogue();
-		// Claude Code 2.1.330's native_1m models; every catalogue entry here lists 1M.
+		// Every catalogue entry here lists 1M.
 		const native = [
 			"claude-haiku-5-5",
 			"claude-sonnet-5",
 			"claude-sonnet-5-5",
+			"claude-sonnet-5-6",
 			"claude-opus-4-7",
 			"claude-opus-4-8",
 			"claude-opus-5",
 			"claude-opus-5-5",
+			"claude-opus-5-6",
 			"claude-fable-5",
 			"claude-fable-5-1",
 			"claude-fable-5-2",
@@ -471,6 +479,23 @@ describe("published model metadata", () => {
 				tiers: [{ inputTokensAbove: 200_000, input: 10, output: 37.5 }],
 			},
 		});
+		for (const bare of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+			const base = await resolveClientModelMetadata({
+				targetModel: bare,
+				providers: ["anthropic"],
+			});
+			expect(base).toMatchObject({
+				maxOutputTokens: 128_000,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+			});
+			expect(base.cost).toBeDefined();
+			expect(
+				await resolveClientModelMetadata({
+					targetModel: `${bare}[1m]`,
+					providers: ["anthropic"],
+				}),
+			).toEqual({ ...base, contextWindow: 1_000_000 });
+		}
 		// The legacy spelling has no catalogue entry of its own, but the window
 		// and the efforts hold for it.
 		expect(

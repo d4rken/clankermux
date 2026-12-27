@@ -10,6 +10,7 @@ import { readThemeTokens } from "./css-tokens";
 import {
 	type ColorMode,
 	getModelColor,
+	getModelColorKey,
 	MODEL_COLOR_KEYS,
 } from "./model-colors";
 
@@ -28,11 +29,7 @@ const paletteFor = (mode: ColorMode) =>
 // Legacy ids that predate the model registry. The "all" time range still plots
 // them, so they compete for colors with the current models and belong in the
 // uniqueness checks below.
-const LEGACY_MODEL_IDS = [
-	"claude-3-opus",
-	"claude-3.5-sonnet",
-	"claude-3.5-haiku",
-] as const;
+const LEGACY_MODEL_IDS = ["claude-3-opus"] as const;
 
 // Codex slugs, mirroring MODEL_CONTEXT_WINDOWS. They plot on the same axes as
 // the Claude models and appear in the same Live Activity legend, so they
@@ -467,10 +464,32 @@ describe("getModelColor", () => {
 		);
 	});
 
-	it("keeps Sonnet 4.5 off the legacy claude-3.5-sonnet color", () => {
-		expect(getModelColor(CLAUDE_MODEL_IDS.SONNET_4_5)).not.toBe(
-			getModelColor("claude-3.5-sonnet"),
-		);
+	it("keeps Opus 5.6 and Sonnet 5.6 off their predecessors' colors", () => {
+		// `claude-opus-5.6` contains `claude-opus-5` (and the Sonnet likewise), so
+		// a missing entry would fall back to the 5.0 colour.
+		for (const [current, previous, base] of [
+			[
+				CLAUDE_MODEL_IDS.OPUS_5_6,
+				CLAUDE_MODEL_IDS.OPUS_5_5,
+				CLAUDE_MODEL_IDS.OPUS_5,
+			],
+			[
+				CLAUDE_MODEL_IDS.SONNET_5_6,
+				CLAUDE_MODEL_IDS.SONNET_5_5,
+				CLAUDE_MODEL_IDS.SONNET_5,
+			],
+		]) {
+			expect(getModelColor(current)).not.toBe(getModelColor(previous));
+			expect(getModelColor(current)).not.toBe(getModelColor(base));
+		}
+	});
+
+	it("draws the retired Claude 3.5 ids in the unknown-model hue", () => {
+		// Their keys went to Opus 5.6 and Sonnet 5.6 when the palette had no
+		// placeable hue left (2026-12-26).
+		for (const retired of ["claude-3.5-sonnet", "claude-3.5-haiku"]) {
+			expect(getModelColorKey(retired)).toBeNull();
+		}
 	});
 
 	it("never gives an unknown model a registered model's color", () => {

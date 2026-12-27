@@ -28,8 +28,6 @@ export type ColorMode = "light" | "dark";
  * perceptual separation are enforced by model-colors.test.ts, in BOTH modes.
  */
 export const MODEL_COLOR_KEYS: Record<string, keyof typeof MODEL_PALETTE> = {
-	"claude-3.5-sonnet": "moss",
-	"claude-3.5-haiku": "lilac",
 	"claude-3-opus": "grey",
 	"claude-opus-4": "blue",
 	"claude-opus-4.1": "periwinkle",
@@ -39,11 +37,13 @@ export const MODEL_COLOR_KEYS: Record<string, keyof typeof MODEL_PALETTE> = {
 	"claude-opus-4.8": "yellow",
 	"claude-opus-5": "azure",
 	"claude-opus-5.5": "taupe",
+	"claude-opus-5.6": "moss",
 	"claude-sonnet-4": "mint",
 	"claude-sonnet-4.5": "purple",
 	"claude-sonnet-4.6": "indigo",
 	"claude-sonnet-5": "emerald",
 	"claude-sonnet-5.5": "heliotrope",
+	"claude-sonnet-5.6": "lilac",
 	"claude-haiku-4.5": "lightBlue",
 	"claude-haiku-5.5": "clover",
 	"claude-fable-5": "teal",

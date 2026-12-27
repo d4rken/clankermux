@@ -48,6 +48,7 @@ interface Call {
 	model: string | null;
 	betas: string[];
 	bodyKeys: string[];
+	bodyHash: string;
 	messageCount: number;
 	contextManagement: unknown;
 	clearAt: boolean;
@@ -56,6 +57,7 @@ interface Call {
 	clearedToolResult: boolean;
 	persistedOutput: boolean;
 	lastUserChars: number;
+	lastUserReminders: string[];
 	/** The call's user and assistant messages as [role, text], system reminders left out. */
 	conversation: Array<[string, string]>;
 	toolResults: number;
@@ -141,6 +143,13 @@ function expectUncompacted(run: Run) {
 
 const THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13";
 const ONE_MILLION_BETA = "context-1m-2025-08-07";
+
+const MODELS_5_6 = [
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+	"claude-opus-5-6[1m]",
+	"claude-sonnet-5-6[1m]",
+];
 
 const UNCOMPACTING_ENVS = [
 	"bridge",
@@ -239,8 +248,8 @@ describe.skipIf(reason !== null)(
 				}
 				expect(many.result).toMatchObject({ terminalReason: "completed" });
 
-				// A 422 is sent once more without the thinking-token-count beta,
-				// carrying the same messages, and the session drops that beta.
+				// A 422 is sent once more unchanged (CLI 2.1.358: the same betas
+				// and body), and the session goes on with them.
 				const hint = s.hint422;
 				expectUncompacted(hint);
 				expect(hint.calls.map((c) => c.status)).toEqual([
@@ -248,8 +257,9 @@ describe.skipIf(reason !== null)(
 				]);
 				const [refused, resent, after] = hint.calls.slice(2) as Call[];
 				expect(refused.betas).toContain(THINKING_TOKEN_COUNT_BETA);
-				expect(resent.betas).not.toContain(THINKING_TOKEN_COUNT_BETA);
-				expect(after.betas).not.toContain(THINKING_TOKEN_COUNT_BETA);
+				expect(resent.betas).toEqual(refused.betas);
+				expect(after.betas).toEqual(refused.betas);
+				expect(resent.bodyHash).toBe(refused.bodyHash);
 				expect(resent.conversation).toEqual(refused.conversation);
 				expect(resent.toolResultChars).toEqual(refused.toolResultChars);
 				expect(hint.result).toMatchObject({
@@ -302,15 +312,15 @@ describe.skipIf(reason !== null)(
 				expect(sent("bridge 501000").persistedOutput).toBe(true);
 				// Control, the listing without the declaration: whole up to 50,000
 				// characters, then a 2 KB preview naming a file the model has no
-				// tool to read, and past MAX_MCP_OUTPUT_TOKENS (25,000 tokens by
-				// /count_tokens) an error string.
+				// tool to read, and past MAX_MCP_OUTPUT_TOKENS (25,000 tokens, by
+				// Claude Code's own estimate from CLI 2.1.358) an error string.
 				expect(sent("undeclared 49000").persistedOutput).toBe(false);
 				expect(sent("undeclared 51000").persistedOutput).toBe(true);
 				expect(sent("undeclared 51000").toolResultChars[0]).toBeLessThan(3_000);
 				expect(reply("undeclared 120000")).toContain(
 					"exceeds maximum allowed tokens",
 				);
-				expect(s["undeclared 120000"]?.tokenCounts).toBe(1);
+				expect(s["undeclared 120000"]?.tokenCounts).toBe(0);
 				// Raising MAX_MCP_OUTPUT_TOKENS alone only swaps the error for the preview.
 				expect(
 					sent("undeclaredMaxMcpOutputTokens 120000").persistedOutput,
@@ -370,7 +380,11 @@ describe.skipIf(reason !== null)(
 					calls: 1,
 					terminal: "blocking_limit",
 				});
-				for (const model of ["claude-opus-5-5[1m]", "claude-fable-5-2[1m]"]) {
+				for (const model of [
+					"claude-opus-5-5[1m]",
+					"claude-fable-5-2[1m]",
+					...MODELS_5_6,
+				]) {
 					expect(outcome(`${model} 900000`)).toEqual({
 						calls: 2,
 						terminal: "completed",
@@ -473,17 +487,16 @@ describe.skipIf(reason !== null)(
 					expect(run.systemSubtypes).toContain("model_refusal_fallback");
 				}
 				// Control: the same refusal without the retry setting is asked
-				// again on its model, after a user message the client never sent.
+				// again on its model, after a user message the client never sent
+				// (a system reminder from CLI 2.1.358).
 				const retried = (await scenario("refusalRetryOn")).run as Run;
 				expect(retried.calls.map((c) => c.model)).toEqual([
 					"claude-sonnet-5",
 					"claude-sonnet-5",
 				]);
 				expect(
-					retried.calls[1]?.conversation.some(
-						([role, text]) =>
-							role === "user" &&
-							text.includes("stopped by a safety classifier"),
+					retried.calls[1]?.lastUserReminders.some((text) =>
+						text.includes("stopped by a safety classifier"),
 					),
 				).toBe(true);
 			},
@@ -504,6 +517,30 @@ describe.skipIf(reason !== null)(
 					const calls = s[model]?.second.calls ?? [];
 					expect(calls.length).toBeGreaterThanOrEqual(3);
 					for (const call of calls) {
+						expect(call.model).toBe(wire);
+						expect(call.betas).not.toContain(ONE_MILLION_BETA);
+					}
+				}
+			},
+			TIMEOUT,
+		);
+
+		it(
+			"sends Opus and Sonnet 5.6 by their bare id without the 1M beta, bare or [1m], resumed included",
+			async () => {
+				const s =
+					await scenario<Record<string, { first: Run; second: Run }>>(
+						"oneMillion",
+					);
+				for (const model of MODELS_5_6) {
+					const wire = model.replace("[1m]", "");
+					const calls = s[model]?.second.calls ?? [];
+					console.log(
+						`[claude-sdk-bridge] ${model}: wire model ${[...new Set(calls.map((c) => c.model))]}, anthropic-beta ${calls[0]?.betas.join(",")}`,
+					);
+					expect(calls.length).toBeGreaterThanOrEqual(3);
+					for (const call of calls) {
+						expect(call.status).toBe(200);
 						expect(call.model).toBe(wire);
 						expect(call.betas).not.toContain(ONE_MILLION_BETA);
 					}
@@ -679,9 +716,8 @@ describe.skipIf(reason !== null)(
 				expect(whole.persistedOutput).toBe(false);
 				expect(whole.toolResultChars[0]).toBeGreaterThan(600_000);
 				expect(s.bridge.tokenCounts).toBe(0);
-				// Control, MAX_MCP_OUTPUT_TOKENS unset: cut to 25,000 tokens. CLI
-				// 2.1.330 cuts a result its own estimate puts past four times the
-				// limit without asking count_tokens.
+				// Control, MAX_MCP_OUTPUT_TOKENS unset: cut to 25,000 tokens, by
+				// Claude Code's own estimate from CLI 2.1.358.
 				const cut = s.mcpTokensDefault.calls.at(-1) as Call;
 				expect(cut.persistedOutput).toBe(false);
 				expect(cut.toolResultChars[0]).toBeLessThan(100_000);
@@ -695,7 +731,7 @@ describe.skipIf(reason !== null)(
 		);
 
 		it(
-			"through the bridge: the turn after a refusal resumes a session that holds the exchange as the client has it",
+			"through the bridge: the turn after a refusal resumes a session in which Claude Code has replaced the refused exchange with a note",
 			async () => {
 				const s = await scenario<{
 					refused: Bridged;
@@ -714,8 +750,16 @@ describe.skipIf(reason !== null)(
 						? m.content
 						: String((m.content as Array<{ text: string }>)[0]?.text),
 				]);
-				// Nothing dropped, nothing added: no interrupted call, no error text.
-				expect((s.next.calls.at(-1) as Call).conversation).toEqual(client);
+				// CLI 2.1.358 leaves the refused question and its answer out of the
+				// resumed call and says so in a reminder; the client still has both.
+				const last = s.next.calls.at(-1) as Call;
+				expect(client).toHaveLength(3);
+				expect(last.conversation).toEqual(client.slice(2));
+				expect(
+					last.lastUserReminders.some((text) =>
+						text.includes("A safety check blocked it before it was answered"),
+					),
+				).toBe(true);
 			},
 			TIMEOUT,
 		);
