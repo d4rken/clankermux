@@ -52,8 +52,12 @@ export class MockGptLive {
 	readonly callStatus = new Map<string, 401 | 403 | 500>();
 	/** Per-token call-create response, ahead of `callStatus`; `rtc_test_n` is the n-th call. */
 	readonly callReply = new Map<string, (n: number) => Response>();
+	/** Every upgrade request, refused ones included, in order. */
+	readonly joinAttempts: MockJoin[] = [];
 	/** Upgrades still to refuse with 404, per call id. */
 	readonly join404 = new Map<string, number>();
+	/** Upgrades still to refuse with 401, per call id; checked before 404s. */
+	readonly join401 = new Map<string, number>();
 	/** The next upgrade of a call id waits for this before it is answered. */
 	readonly joinHold = new Map<string, Promise<void>>();
 	/** Added to every answered call-create, after the quota headers. */
@@ -138,6 +142,12 @@ export class MockGptLive {
 		const url = new URL(req.url);
 		if (url.pathname.startsWith("/v1/live/")) {
 			const callId = decodeURIComponent(url.pathname.slice("/v1/live/".length));
+			this.joinAttempts.push({ callId, headers: req.headers });
+			const unauthorized = this.join401.get(callId) ?? 0;
+			if (unauthorized > 0) {
+				this.join401.set(callId, unauthorized - 1);
+				return new Response("unauthorized", { status: 401 });
+			}
 			const refusals = this.join404.get(callId) ?? 0;
 			if (refusals > 0) {
 				this.join404.set(callId, refusals - 1);
