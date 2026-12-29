@@ -8,8 +8,16 @@
  * the same hour, so a reword would silently stop benching and put the 403 back
  * in front of the client while healthy accounts sat in the pool. Nothing would
  * have caught it, since the trigger is a change upstream, not here.
+ *
+ * `requireErrorCode` drops the no-code form. The code-less body was only ever
+ * observed on `/v1/messages`; elsewhere it cannot be told apart from "this
+ * endpoint is closed to you", which every account answers alike, so benching on
+ * it drains the pool (upstream PR #602).
  */
-function isOrgPermissionDeniedBody(value: unknown): boolean {
+function isOrgPermissionDeniedBody(
+	value: unknown,
+	requireErrorCode: boolean,
+): boolean {
 	if (!value || typeof value !== "object" || !("error" in value)) return false;
 	const error = value.error;
 	if (
@@ -24,7 +32,7 @@ function isOrgPermissionDeniedBody(value: unknown): boolean {
 		if ("error_code" in error.details)
 			return error.details.error_code === "oauth_not_allowed_for_organization";
 	}
-	return true;
+	return !requireErrorCode;
 }
 
 /** Inspect at most 16 KiB / 500 ms, preserving the original response. Cancel
@@ -32,8 +40,15 @@ function isOrgPermissionDeniedBody(value: unknown): boolean {
  */
 export async function isAnthropicOrgPermissionDenied(
 	response: Response,
-	signal?: AbortSignal,
-	timeoutMs = 500,
+	{
+		signal,
+		timeoutMs = 500,
+		requireErrorCode = false,
+	}: {
+		signal?: AbortSignal;
+		timeoutMs?: number;
+		requireErrorCode?: boolean;
+	} = {},
 ): Promise<boolean> {
 	if (
 		response.status !== 403 ||
@@ -73,7 +88,10 @@ export async function isAnthropicOrgPermissionDenied(
 			const next = await Promise.race([reader.read(), stop]);
 			if (!next) return false;
 			if (next.done)
-				return isOrgPermissionDeniedBody(JSON.parse(text + decoder.decode()));
+				return isOrgPermissionDeniedBody(
+					JSON.parse(text + decoder.decode()),
+					requireErrorCode,
+				);
 			bytes += next.value.byteLength;
 			if (bytes > maxBytes) return false;
 			text += decoder.decode(next.value, { stream: true });

@@ -1248,6 +1248,57 @@ describe("Anthropic organization access denial", () => {
 		expect(outcomes).toEqual([{ kind: "org_permission_denied" }]);
 		expect(isAccountWideFailure(outcomes[0])).toBe(true);
 	});
+	// Off `/v1/messages` a 403 with no error_code may close only that endpoint,
+	// identically for every account, so only the machine code benches there.
+	const codeless = { error: { type: "permission_error", message: "nope" } };
+	for (const [path, denial, benched] of [
+		["/v1/messages", codeless, true],
+		["/v1/messages/batches", body, true],
+		["/v1/messages/batches", codeless, false],
+	] as const) {
+		it(`${benched ? "benches" : "passes through"} a ${denial === body ? "coded" : "code-less"} 403 on ${path}`, async () => {
+			globalThis.fetch = mock(async () =>
+				Response.json(denial, { status: 403 }),
+			) as never;
+			const acc = makeAccount({
+				provider: "anthropic",
+				custom_endpoint: null,
+			});
+			const outcomes: ProxyAttemptOutcome[] = [];
+			const reqBody = makeRequestBody();
+			const url = new URL(`https://proxy.local${path}`);
+			const res = await proxyWithAccount(
+				new Request(url, {
+					method: "POST",
+					body: reqBody,
+					headers: { "Content-Type": "application/json" },
+				}),
+				url,
+				acc,
+				{ ...makeRequestMeta(), path },
+				reqBody,
+				() => {},
+				0,
+				makeProxyContextWithAsyncExec(),
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				{ onOutcome: (o) => outcomes.push(o) },
+			);
+			if (benched) {
+				expect(res).toBeNull();
+				expect(acc.rate_limited_reason).toBe("org_permission_denied");
+				expect(outcomes).toEqual([{ kind: "org_permission_denied" }]);
+			} else {
+				expect(res?.status).toBe(403);
+				expect(await res?.json()).toEqual(denial);
+				expect(acc.rate_limited_until).toBeNull();
+				expect(outcomes).not.toContainEqual({ kind: "org_permission_denied" });
+			}
+		});
+	}
 	it("passes through the same body from an unmaintained compatible provider", async () => {
 		globalThis.fetch = mock(async () =>
 			Response.json(body, { status: 403 }),
