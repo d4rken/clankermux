@@ -27,6 +27,37 @@ function signals(events: unknown[]): BackendSignal[] {
 		.filter((s): s is BackendSignal => s !== null);
 }
 
+describe("the recorded calls' turn ordering", () => {
+	// A delta names only its turn; the role comes from the turn.created before it.
+	for (const [name, events] of [
+		["gpt-live-run1.jsonl", run1],
+		["gpt-live-run2.jsonl", run2],
+	] as const) {
+		it(`${name}: every turn.delta follows the turn.created of its turn`, () => {
+			const roles = new Map<string, string>();
+			const orphans: string[] = [];
+			let userDeltas = 0;
+			for (const [line, event] of events.entries()) {
+				const e = event as {
+					type?: string;
+					turn?: { id?: string; role?: string };
+					turn_id?: string;
+				};
+				if (e.type === "turn.created" && e.turn?.id && e.turn.role) {
+					roles.set(e.turn.id, e.turn.role);
+				} else if (e.type === "turn.delta") {
+					const role = e.turn_id ? roles.get(e.turn_id) : undefined;
+					if (role === undefined) orphans.push(`line ${line + 1}`);
+					if (role === "user") userDeltas++;
+				}
+			}
+			expect(orphans).toEqual([]);
+			expect([...roles.values()]).toContain("user");
+			expect(userDeltas).toBeGreaterThan(0);
+		});
+	}
+});
+
 describe("translateGptLiveEvent on the recorded first call", () => {
 	const out = signals(run1);
 

@@ -934,6 +934,33 @@ describe("client_event_id idempotency", () => {
 		});
 		expect(s.socket.of("session.closed")[0]?.reason).toBe("controller_closed");
 	});
+
+	it("past the budget a malformed session.close is refused without using up its id", async () => {
+		const s = await liveSession();
+		for (let i = 0; i < GATEWAY_BOUNDS.commandBudget; i++) {
+			s.send("session.keepalive", {}, `k${i}`);
+		}
+		s.attachment.message(
+			JSON.stringify({
+				type: "session.close",
+				client_event_id: "bye",
+				data: 7,
+			}),
+		);
+		expect(s.socket.of("ack").at(-1)).toMatchObject({
+			client_event_id: "bye",
+			status: "rejected",
+			error: { code: "command_budget_exhausted" },
+		});
+		expect(s.socket.of("session.closed")).toEqual([]);
+		s.send("session.close", {}, "bye");
+		await settle();
+		expect(s.socket.of("ack").at(-1)).toEqual({
+			client_event_id: "bye",
+			status: "accepted",
+		});
+		expect(s.socket.of("session.closed")[0]?.reason).toBe("controller_closed");
+	});
 });
 
 type Live = Awaited<ReturnType<typeof liveSession>>;

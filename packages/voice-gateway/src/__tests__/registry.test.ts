@@ -783,6 +783,43 @@ describe("offer cancellation", () => {
 		expect(h.backend.upstream.disconnected).toBe(true);
 	});
 
+	it("a join that fails after the hang-up bound gave up on it is still hung up", async () => {
+		const h = harness(candidates("a"));
+		const joinFails = gate<void>();
+		h.backend.attachSteps.push(async () => {
+			await joinFails.promise;
+			return { ok: false, message: "handshake timed out" };
+		});
+		const hangUp = gate<void>();
+		h.backend.attachSteps.push(async (_input, handlers) => {
+			await hangUp.promise;
+			return h.backend.newUpstream(handlers);
+		});
+		const body = await created(h);
+		expect(
+			(await h.registry.offer(body.session_id, offerAs("key-1"), SDP)).ok,
+		).toBe(true);
+		const closing = h.registry.closeSession(body.session_id, "key-1");
+		await settle();
+		h.clock.advance(5_000);
+		await closing;
+		await settle();
+		h.clock.advance(5_000);
+		await settle();
+		expect(h.backend.attaches).toHaveLength(1);
+		joinFails.release();
+		await settle();
+		expect(h.backend.attaches.map((a) => a.callId)).toEqual(["rtc_1", "rtc_1"]);
+		// The late hang-up holds the account again until it ends.
+		const blocked = await create(h, "key-2");
+		expect(!blocked.ok && blocked.error.status).toBe(429);
+		hangUp.release();
+		await settle();
+		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
+		expect(h.backend.upstream.disconnected).toBe(true);
+		expect((await create(h, "key-2")).ok).toBe(true);
+	});
+
 	it("a join that lands during the close is hung up before the account is released", async () => {
 		const h = harness();
 		const joinEntered = gate<void>();
