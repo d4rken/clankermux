@@ -11,6 +11,7 @@ export const CLAUDE_MODEL_IDS = {
 	SONNET_4_6: "claude-sonnet-4-6",
 	SONNET_5: "claude-sonnet-5",
 	SONNET_5_5: "claude-sonnet-5-5",
+	SONNET_5_6: "claude-sonnet-5-6",
 	HAIKU_4_5: "claude-haiku-4-5-20251001",
 	HAIKU_5_5: "claude-haiku-5-5",
 	OPUS_4: "claude-opus-4-20250514",
@@ -21,6 +22,7 @@ export const CLAUDE_MODEL_IDS = {
 	OPUS_4_8: "claude-opus-4-8",
 	OPUS_5: "claude-opus-5",
 	OPUS_5_5: "claude-opus-5-5",
+	OPUS_5_6: "claude-opus-5-6",
 	// Mythos-class models (Fable = public; Mythos = invite-only Glasswing)
 	FABLE_5: "claude-fable-5",
 	MYTHOS_5: "claude-mythos-5",
@@ -37,6 +39,7 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
 	[CLAUDE_MODEL_IDS.SONNET_4_6]: "Claude Sonnet 4.6",
 	[CLAUDE_MODEL_IDS.SONNET_5]: "Claude Sonnet 5",
 	[CLAUDE_MODEL_IDS.SONNET_5_5]: "Claude Sonnet 5.5",
+	[CLAUDE_MODEL_IDS.SONNET_5_6]: "Claude Sonnet 5.6",
 	[CLAUDE_MODEL_IDS.HAIKU_4_5]: "Claude Haiku 4.5",
 	[CLAUDE_MODEL_IDS.HAIKU_5_5]: "Claude Haiku 5.5",
 	[CLAUDE_MODEL_IDS.OPUS_4]: "Claude Opus 4",
@@ -47,6 +50,7 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
 	[CLAUDE_MODEL_IDS.OPUS_4_8]: "Claude Opus 4.8",
 	[CLAUDE_MODEL_IDS.OPUS_5]: "Claude Opus 5",
 	[CLAUDE_MODEL_IDS.OPUS_5_5]: "Claude Opus 5.5",
+	[CLAUDE_MODEL_IDS.OPUS_5_6]: "Claude Opus 5.6",
 	[CLAUDE_MODEL_IDS.FABLE_5]: "Claude Fable 5",
 	[CLAUDE_MODEL_IDS.MYTHOS_5]: "Claude Mythos 5",
 	[CLAUDE_MODEL_IDS.FABLE_5_1]: "Claude Fable 5.1",
@@ -62,6 +66,7 @@ export const MODEL_SHORT_NAMES: Record<string, string> = {
 	[CLAUDE_MODEL_IDS.SONNET_4_6]: "claude-sonnet-4.6",
 	[CLAUDE_MODEL_IDS.SONNET_5]: "claude-sonnet-5",
 	[CLAUDE_MODEL_IDS.SONNET_5_5]: "claude-sonnet-5.5",
+	[CLAUDE_MODEL_IDS.SONNET_5_6]: "claude-sonnet-5.6",
 	[CLAUDE_MODEL_IDS.HAIKU_4_5]: "claude-haiku-4.5",
 	[CLAUDE_MODEL_IDS.HAIKU_5_5]: "claude-haiku-5.5",
 	[CLAUDE_MODEL_IDS.OPUS_4]: "claude-opus-4",
@@ -72,6 +77,7 @@ export const MODEL_SHORT_NAMES: Record<string, string> = {
 	[CLAUDE_MODEL_IDS.OPUS_4_8]: "claude-opus-4.8",
 	[CLAUDE_MODEL_IDS.OPUS_5]: "claude-opus-5",
 	[CLAUDE_MODEL_IDS.OPUS_5_5]: "claude-opus-5.5",
+	[CLAUDE_MODEL_IDS.OPUS_5_6]: "claude-opus-5.6",
 	[CLAUDE_MODEL_IDS.FABLE_5]: "claude-fable-5",
 	[CLAUDE_MODEL_IDS.MYTHOS_5]: "claude-mythos-5",
 	[CLAUDE_MODEL_IDS.FABLE_5_1]: "claude-fable-5.1",
@@ -82,8 +88,8 @@ export const MODEL_SHORT_NAMES: Record<string, string> = {
 
 // Latest model aliases — update these when Anthropic releases new models.
 // Check https://docs.anthropic.com/en/docs/about-claude/models for the current list.
-export const LATEST_OPUS_MODEL = CLAUDE_MODEL_IDS.OPUS_5_5;
-export const LATEST_SONNET_MODEL = CLAUDE_MODEL_IDS.SONNET_5_5;
+export const LATEST_OPUS_MODEL = CLAUDE_MODEL_IDS.OPUS_5_6;
+export const LATEST_SONNET_MODEL = CLAUDE_MODEL_IDS.SONNET_5_6;
 export const LATEST_HAIKU_MODEL = CLAUDE_MODEL_IDS.HAIKU_5_5;
 export const LATEST_FABLE_MODEL = CLAUDE_MODEL_IDS.FABLE_5_2;
 

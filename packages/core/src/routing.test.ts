@@ -105,6 +105,10 @@ describe("routing policy", () => {
 			resolveRoutingTarget(rule({ target_kind: "literal" }), "claude-sonnet-5"),
 		).toThrow("Literal route requires a target model");
 	});
+	it("classifies the 5.6 models into their families", () => {
+		expect(getRoutingModelFamily("claude-opus-5-6")).toBe("anthropic:opus");
+		expect(getRoutingModelFamily("claude-sonnet-5-6")).toBe("anthropic:sonnet");
+	});
 	it("classifies a [1m] id by its bare id, and a family rule matches it", () => {
 		expect(getRoutingModelFamily("claude-opus-5-5[1m]")).toBe("anthropic:opus");
 		expect(getRoutingModelFamily("claude-fable-5-1[1m]")).toBe(
@@ -170,6 +174,55 @@ describe("routing policy", () => {
 						null,
 					),
 				).toBe(false);
+	});
+	it("permits Opus and Sonnet 5.6 [1m] on an official Anthropic account that lists the bare id", () => {
+		const listing = (ids: string[], source: "manual" | "discovered") => ({
+			completeness: "known-complete" as const,
+			discovered_ids: source === "discovered" ? ids : [],
+			manual_ids: source === "manual" ? ids : [],
+		});
+		for (const bare of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+			for (const provider of [
+				"anthropic",
+				"claude-oauth",
+				"claude-console-api",
+			])
+				for (const source of ["manual", "discovered"] as const) {
+					const account = { id: "a", provider };
+					expect(
+						isModelPermitted(
+							listing([bare], source),
+							account,
+							`${bare}[1m]`,
+							null,
+						),
+					).toBe(true);
+					expect(
+						isModelPermitted(
+							listing(["claude-opus-5-5"], source),
+							account,
+							`${bare}[1m]`,
+							null,
+						),
+					).toBe(false);
+				}
+			for (const provider of [
+				"anthropic-compatible",
+				"openrouter",
+				"zai",
+				"codex",
+				"openai-compatible",
+			])
+				for (const source of ["manual", "discovered"] as const)
+					expect(
+						isModelPermitted(
+							listing([bare], source),
+							{ id: "a", provider },
+							`${bare}[1m]`,
+							null,
+						),
+					).toBe(false);
+		}
 	});
 	it("only asserts an unknown exact account/model pair through the winning literal account rule", () => {
 		const assertion = rule({

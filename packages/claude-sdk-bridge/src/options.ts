@@ -142,6 +142,9 @@ export function buildQueryOptions(input: QueryOptionsInput): Options {
 		strictMcpConfig: true,
 		settingSources: [],
 		settings: { autoMemoryEnabled: false, includeGitInstructions: false },
+		// Agent SDK 0.3.358's default; leaving it unset logs a deprecation. These
+		// settings hold nothing secret.
+		settingsDelivery: "argv",
 		skills: [],
 		plugins: [],
 		verbatimPrompts: true,

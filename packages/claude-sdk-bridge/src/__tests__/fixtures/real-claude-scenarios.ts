@@ -2455,6 +2455,241 @@ await scenario("structuredOutput", async () => {
 	return { ok, bad, cut };
 });
 
+// The 5.6 models' stop reason for a structured output that missed its
+// schema, on a structured turn: what the client is answered.
+await scenario("structuredSchemaEnforcement", async () => {
+	const model = "claude-opus-5-6";
+	const format = {
+		type: "json_schema",
+		schema: {
+			type: "object",
+			properties: { city: { type: "string" }, temps: { type: "array" } },
+			required: ["city"],
+			additionalProperties: false,
+		},
+	};
+	const run = async (name: string, text: string, stream = true) => {
+		const marker = `[S:sef-${name}]`;
+		mock.addRule({
+			marker,
+			shape: { stopReason: "schema_enforcement_failed" },
+		});
+		const p = {
+			...plan(),
+			candidates: [
+				{
+					accountId: "acct-a",
+					provider: "anthropic" as const,
+					upstreamModel: model,
+				},
+			],
+		};
+		const from = mock.requests.length;
+		const reply = await read(
+			bridge.startTurn({
+				request: new Request("http://bridge.test/v1/messages", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						model,
+						stream,
+						system: "You are pi, a coding agent.",
+						tools: [],
+						messages: [{ role: "user", content: `${marker} ${text}` }],
+						max_tokens: 1024,
+						output_config: { format },
+					}),
+				}),
+				plan: p,
+				meta: meta({ model }),
+				signal: new AbortController().signal,
+			}),
+		);
+		await settled();
+		// A failed turn's finish is written after its query closes.
+		const until = Date.now() + 5_000;
+		while (repo.turns.get(p.turnId)?.status === "running" && Date.now() < until)
+			await Bun.sleep(20);
+		const calls = mock.requests
+			.slice(from)
+			.filter(
+				(q) =>
+					q.path.startsWith("/v1/messages") &&
+					JSON.stringify(q.body).includes(marker),
+			);
+		const first = calls[0]?.body as
+			| {
+					tools?: Array<{ name: string; strict?: unknown }>;
+					output_config?: unknown;
+			  }
+			| undefined;
+		const row = repo.turns.get(p.turnId);
+		return {
+			reply,
+			turnStatus: row?.status,
+			turnHttpStatus: row?.httpStatus ?? null,
+			turnStopReason: row?.stopReason ?? null,
+			turnError: row?.errorMessage ?? null,
+			upstreamCalls: calls.length,
+			upstreamStatuses: calls.map((q) => q.status),
+			upstreamModels: calls.map((q) => (q.body as { model?: unknown }).model),
+			structuredToolStrict:
+				first?.tools?.find((t) => t.name === "StructuredOutput")?.strict ??
+				null,
+			upstreamOutputConfig: first?.output_config ?? null,
+		};
+	};
+	return {
+		// Every call stops on schema_enforcement_failed, its StructuredOutput
+		// input complete and valid.
+		valid: await run("valid", "STRUCTOK weather in Zürich"),
+		validJson: await run("validJson", "STRUCTOK weather in Bern", false),
+		// The same, with the input cut off mid-string.
+		partial: await run("partial", "STRUCTCUT weather in Zürich"),
+		// The same, with an input that does not match the schema.
+		mismatch: await run("mismatch", "STRUCTBAD weather in Basel"),
+	};
+});
+
+// The 5.6 models reject `thinking` of type disabled, between_tools or enabled
+// with a budget, and any sampling field. Each run: a tool round, then a
+// resumed turn.
+await scenario("model56RequestShape", async () => {
+	const own = makeBridge({
+		maxProcesses: 8,
+		parkedTimeoutMs: 60_000,
+		turnDeadlineMs: 120_000,
+	});
+	type Body = Record<string, unknown> & {
+		thinking?: unknown;
+		output_config?: { effort?: unknown } & Record<string, unknown>;
+	};
+	const run = async (model: string, effort: string | null) => {
+		const marker = `[S:shape-${model}-${effort ?? "none"}]`;
+		const header = {
+			model,
+			reasoningEffort: effort,
+			affinityScope: "client_session" as const,
+			affinityKey: `conv-${crypto.randomUUID()}`,
+		};
+		const req = (messages: Msg[]) =>
+			new Request("http://bridge.test/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model,
+					stream: true,
+					system: "You are pi, a coding agent.",
+					tools: [READ_TOOL],
+					messages,
+					max_tokens: 4096,
+				}),
+			});
+		const p = {
+			...plan(),
+			candidates: [
+				{
+					accountId: "acct-a",
+					provider: "anthropic" as const,
+					upstreamModel: model,
+				},
+			],
+		};
+		const history: Msg[] = [{ role: "user", content: `${marker} TOOL read` }];
+		const r1 = await read(
+			own.startTurn({
+				request: req(history),
+				plan: p,
+				meta: meta(header),
+				signal: new AbortController().signal,
+			}),
+		);
+		const tu = (r1.content ?? []).find((b) => b.type === "tool_use");
+		history.push(
+			{ role: "assistant", content: r1.content as Block[] },
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: String(tu?.id),
+						content: "SHAPE-RESULT",
+					},
+				],
+			},
+		);
+		const r2 = await read(
+			own.continueTurn({
+				turnId: p.turnId,
+				request: req(history),
+				meta: meta(header),
+				signal: new AbortController().signal,
+			}),
+		);
+		await settled(own);
+		history.push(
+			{ role: "assistant", content: r2.content as Block[] },
+			{ role: "user", content: "second turn" },
+		);
+		const p3 = { ...p, turnId: crypto.randomUUID() };
+		const r3 = await read(
+			own.startTurn({
+				request: req(history),
+				plan: p3,
+				meta: meta(header),
+				signal: new AbortController().signal,
+			}),
+		);
+		await settled(own);
+		const calls = mock.requests
+			.filter(
+				(q) =>
+					q.path.startsWith("/v1/messages") &&
+					JSON.stringify(q.body).includes(marker),
+			)
+			.map((q) => {
+				const body = q.body as Body;
+				return {
+					status: q.status ?? null,
+					model: body.model ?? null,
+					thinking: body.thinking ?? null,
+					outputConfig: body.output_config ?? null,
+					sampling: ["temperature", "top_p", "top_k"].filter((k) =>
+						Object.hasOwn(body, k),
+					),
+					maxTokens: body.max_tokens ?? null,
+					betas: (q.headers["anthropic-beta"] ?? "")
+						.split(",")
+						.map((b) => b.trim())
+						.filter(Boolean),
+					bodyKeys: Object.keys(body).sort(),
+				};
+			});
+		return {
+			stops: [r1.stop, r2.stop, r3.stop],
+			statuses: [r1.status, r2.status, r3.status],
+			historyModes: [
+				repo.turns.get(p.turnId)?.historyMode,
+				repo.turns.get(p3.turnId)?.historyMode,
+			],
+			calls,
+		};
+	};
+	try {
+		const runs: Record<string, unknown> = {};
+		await Promise.all(
+			["claude-opus-5-6", "claude-sonnet-5-6"].flatMap((model) =>
+				[null, "xhigh", "max"].map(async (effort) => {
+					runs[`${model} ${effort ?? "none"}`] = await run(model, effort);
+				}),
+			),
+		);
+		return runs;
+	} finally {
+		await own.dispose();
+	}
+});
+
 await scenario("rssAtCap", async () => {
 	const turns = await Promise.all(
 		[1, 2, 3, 4].map((i) =>

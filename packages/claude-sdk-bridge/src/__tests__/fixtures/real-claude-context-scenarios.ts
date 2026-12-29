@@ -160,6 +160,8 @@ function describeCall(q: MockRequest) {
 			.map((b) => b.trim())
 			.filter(Boolean),
 		bodyKeys: Object.keys(body ?? {}).sort(),
+		/** Digest of the serialized body, to tell an unchanged resend from a rewritten one. */
+		bodyHash: Bun.hash(raw).toString(16),
 		messageCount: body.messages?.length ?? 0,
 		roles: (body.messages ?? []).map((m) => m.role).join(","),
 		contextManagement: body.context_management ?? null,
@@ -189,6 +191,23 @@ function describeCall(q: MockRequest) {
 		lastUserChars: JSON.stringify(
 			(body.messages ?? []).filter((m) => m.role === "user").at(-1) ?? null,
 		).length,
+		/** The last user message's `<system-reminder>` texts, which `conversation` leaves out. */
+		lastUserReminders: (() => {
+			const last = (body.messages ?? [])
+				.filter((m) => m.role === "user")
+				.at(-1);
+			if (!last) return [];
+			return (
+				typeof last.content === "string"
+					? [{ type: "text", text: last.content }]
+					: (last.content as Block[])
+			)
+				.filter(
+					(b) =>
+						b.type === "text" && String(b.text).startsWith("<system-reminder>"),
+				)
+				.map((b) => String(b.text));
+		})(),
 		toolResults: results.length,
 		toolResultChars: results.map((b) =>
 			typeof b.content === "string"
@@ -400,6 +419,14 @@ function rule(marker: string, r: Omit<MockRule, "marker">) {
  * (Sonnet 5, Opus 5.5, Fable 5.x) run at 1M bare from CLI 2.1.290 on.
  */
 const WINDOW_200K_MODEL = "claude-sonnet-4-6";
+
+/** Opus and Sonnet 5.6, bare and `[1m]`. */
+const MODELS_5_6 = [
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+	"claude-opus-5-6[1m]",
+	"claude-sonnet-5-6[1m]",
+];
 
 // (a) Usage past the window: the tool call's reply reports 250k input tokens
 // on a 200k model. The call that would answer the tool result, and the next
@@ -648,6 +675,9 @@ await scenario("window", async () => {
 		["claude-opus-5-5[1m]", 1_020_000],
 		["claude-fable-5-2[1m]", 900_000],
 		["claude-fable-5-2[1m]", 1_020_000],
+		...MODELS_5_6.flatMap((model) =>
+			[900_000, 1_020_000].map((tokens) => [model, tokens] as [string, number]),
+		),
 	];
 	const runs = await Promise.all(
 		cases.map(async ([model, tokens]) => {
@@ -779,24 +809,26 @@ await scenario("refusal", async () => {
 // `[1m]`: the id and betas of every call of a tool round and a resumed turn.
 await scenario("oneMillion", async () => {
 	const runs = await Promise.all(
-		["claude-opus-5-5[1m]", "claude-fable-5-2[1m]"].map(async (model) => {
-			const marker = `[S:1m-${model}]`;
-			const first = await runQuery({
-				marker,
-				env: "bridge",
-				model,
-				prompt: `${marker} LOOP1 read one`,
-			});
-			const second = await runQuery({
-				marker,
-				env: "bridge",
-				model,
-				prompt: `${marker} next turn`,
-				sessionId: first.sessionId,
-				resume: true,
-			});
-			return [model, { first, second }] as const;
-		}),
+		["claude-opus-5-5[1m]", "claude-fable-5-2[1m]", ...MODELS_5_6].map(
+			async (model) => {
+				const marker = `[S:1m-${model}]`;
+				const first = await runQuery({
+					marker,
+					env: "bridge",
+					model,
+					prompt: `${marker} LOOP1 read one`,
+				});
+				const second = await runQuery({
+					marker,
+					env: "bridge",
+					model,
+					prompt: `${marker} next turn`,
+					sessionId: first.sessionId,
+					resume: true,
+				});
+				return [model, { first, second }] as const;
+			},
+		),
 	);
 	return Object.fromEntries(runs);
 });

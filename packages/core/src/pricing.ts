@@ -173,6 +173,18 @@ const BUNDLED_PRICING: ApiResponse = {
 					cache_write: 2.5,
 				},
 			},
+			// Sonnet 5.6 keeps Sonnet 5.5's rates, 0.05x read included. Source: the
+			// pricing docs' model table, 2026-12-26.
+			[CLAUDE_MODEL_IDS.SONNET_5_6]: {
+				id: CLAUDE_MODEL_IDS.SONNET_5_6,
+				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.SONNET_5_6],
+				cost: {
+					input: 2,
+					output: 10,
+					cache_read: 0.1,
+					cache_write: 2.5,
+				},
+			},
 			[CLAUDE_MODEL_IDS.OPUS_4]: {
 				id: CLAUDE_MODEL_IDS.OPUS_4,
 				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.OPUS_4],
@@ -247,11 +259,23 @@ const BUNDLED_PRICING: ApiResponse = {
 				},
 			},
 			// Opus 5.5 drops the tier to $4/$20 and reads cache at $0.20/M — a
-			// 0.05x multiplier unique to it; writes stay at 1.25x. Source: the
+			// 0.05x multiplier; writes stay at 1.25x. Source: the
 			// pricing docs' model table, 2026-09-22.
 			[CLAUDE_MODEL_IDS.OPUS_5_5]: {
 				id: CLAUDE_MODEL_IDS.OPUS_5_5,
 				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.OPUS_5_5],
+				cost: {
+					input: 4,
+					output: 20,
+					cache_read: 0.2,
+					cache_write: 5,
+				},
+			},
+			// Opus 5.6 keeps Opus 5.5's rates, 0.05x read included. Source: the
+			// pricing docs' model table, 2026-12-26.
+			[CLAUDE_MODEL_IDS.OPUS_5_6]: {
+				id: CLAUDE_MODEL_IDS.OPUS_5_6,
+				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.OPUS_5_6],
 				cost: {
 					input: 4,
 					output: 20,

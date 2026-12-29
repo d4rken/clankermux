@@ -893,7 +893,7 @@ describe("bundled Mythos-class pricing (offline fallback)", () => {
 
 describe("bundled Opus 5.5 pricing (offline fallback)", () => {
 	// $4/M input, $20/M output, $5/M cache write, and cache reads at $0.20/M —
-	// 0.05x, unique to Opus 5.5.
+	// 0.05x.
 	const ioTokens: TokenBreakdown = {
 		inputTokens: 1_000_000,
 		outputTokens: 1_000_000,
@@ -916,6 +916,56 @@ describe("bundled Opus 5.5 pricing (offline fallback)", () => {
 			6,
 		);
 	});
+});
+
+describe("bundled Opus 5.6 and Sonnet 5.6 pricing (offline fallback)", () => {
+	// Pricing docs, 2026-12-26: Opus 5.6 $4/M input, $20/M output, $5/M
+	// 5-minute write, $0.20/M read; Sonnet 5.6 $2/$10/$2.50/$0.10. Both read at
+	// 0.05x and carry no context tiers.
+	const ioTokens: TokenBreakdown = {
+		inputTokens: 1_000_000,
+		outputTokens: 1_000_000,
+	};
+	const cacheTokens: TokenBreakdown = {
+		cacheReadInputTokens: 1_000_000,
+		cacheCreationInputTokens: 1_000_000,
+	};
+	// 400K 5-minute + 600K 1-hour writes, 1M reads, 10K output: a 2.01M-token
+	// prompt, far past any 200K boundary.
+	const mixedLong: TokenBreakdown = {
+		inputTokens: 10_000,
+		cacheReadInputTokens: 1_000_000,
+		cacheCreationInputTokens: 1_000_000,
+		cacheCreation1hInputTokens: 600_000,
+		outputTokens: 10_000,
+	};
+
+	for (const [model, io, cache, mixed] of [
+		[
+			"claude-opus-5-6",
+			24,
+			5.2,
+			0.01 * 4 + 0.2 + 0.4 * 5 + 0.6 * 8 + 0.01 * 20,
+		],
+		[
+			"claude-sonnet-5-6",
+			12,
+			2.6,
+			0.01 * 2 + 0.1 + 0.4 * 2.5 + 0.6 * 4 + 0.01 * 10,
+		],
+	] as const) {
+		it(`prices ${model} input/output from bundled data`, async () => {
+			expect(await estimateCostUSD(model, ioTokens)).toBeCloseTo(io, 6);
+		});
+
+		it(`prices ${model} cache tokens from bundled data`, async () => {
+			expect(await estimateCostUSD(model, cacheTokens)).toBeCloseTo(cache, 6);
+		});
+
+		it(`prices ${model} 1-hour writes at 2x input with no long-prompt tier`, async () => {
+			expect(await estimateCostUSD(model, mixedLong)).toBeCloseTo(mixed, 6);
+		});
+	}
 });
 
 describe("bundled Fable/Mythos 5.1 pricing (offline fallback)", () => {
@@ -1130,6 +1180,19 @@ describe("getModelCacheRates", () => {
 		expect(getModelCacheRates("claude-sonnet-5")).toEqual({
 			inputPer1M: 2,
 			cacheReadPer1M: 0.2,
+			cacheWritePer1M: 2.5,
+		});
+	});
+
+	it("returns Opus 5.6 and Sonnet 5.6 rates from bundled data", () => {
+		expect(getModelCacheRates("claude-opus-5-6")).toEqual({
+			inputPer1M: 4,
+			cacheReadPer1M: 0.2,
+			cacheWritePer1M: 5,
+		});
+		expect(getModelCacheRates("claude-sonnet-5-6")).toEqual({
+			inputPer1M: 2,
+			cacheReadPer1M: 0.1,
 			cacheWritePer1M: 2.5,
 		});
 	});
