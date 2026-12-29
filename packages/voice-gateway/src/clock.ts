@@ -53,6 +53,14 @@ export class FakeClock implements Clock {
 		return this.timers.length;
 	}
 
+	/**
+	 * Moves the time on without running a timer, as a busy event loop delays
+	 * them: a due timer fires only at the next `advance`.
+	 */
+	jump(ms: number): void {
+		this.current += ms;
+	}
+
 	advance(ms: number): void {
 		const target = this.current + ms;
 		for (;;) {

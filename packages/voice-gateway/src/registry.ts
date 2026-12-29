@@ -120,6 +120,14 @@ function stoppingError(): VoiceHttpError {
 	);
 }
 
+function accountsUnreadableError(): VoiceHttpError {
+	return new VoiceHttpError(
+		503,
+		"backend_unavailable",
+		"the voice accounts could not be read",
+	);
+}
+
 function closedError(): VoiceHttpError {
 	return new VoiceHttpError(410, "session_closed", "the session has ended");
 }
@@ -260,15 +268,7 @@ export class VoiceRegistry {
 			this.stopping.signal,
 		);
 		if (picked.kind === "cancelled") return fail(stoppingError());
-		if (picked.kind === "failed") {
-			return fail(
-				new VoiceHttpError(
-					503,
-					"backend_unavailable",
-					"the voice accounts could not be read",
-				),
-			);
-		}
+		if (picked.kind === "failed") return fail(accountsUnreadableError());
 		if (picked.kind === "none") {
 			return fail(
 				picked.error === "no_voice_accounts"
@@ -452,7 +452,7 @@ export class VoiceRegistry {
 				`voice ${session.id}: call setup threw`,
 				redactForLog(error),
 			);
-			if (session.isClosing) return this.endedDuringSetup(session, null);
+			if (session.isClosing) return this.endedDuringSetup(session);
 			await session.setupFailed();
 			return fail(
 				new VoiceHttpError(
@@ -481,8 +481,10 @@ export class VoiceRegistry {
 				attempt === 0 ? session.accountId : undefined,
 				signal,
 			);
-			if (reserved.kind === "cancelled") {
-				return this.endedDuringSetup(session, last);
+			if (reserved.kind === "cancelled") return this.endedDuringSetup(session);
+			if (reserved.kind === "failed") {
+				await session.setupFailed();
+				return fail(accountsUnreadableError());
 			}
 			if (reserved.kind !== "reserved") break;
 			const accountId = reserved.choice.accountId;
@@ -490,10 +492,11 @@ export class VoiceRegistry {
 				deadlineAt,
 				signal,
 			});
+			this.expireIfDue(session, deadlineAt);
 			if (result.ok) {
 				if (session.isClosing || !this.isRegistered(session)) {
 					this.hangUp(accountId, result.callId, session.ids, session.id);
-					return this.endedDuringSetup(session, last);
+					return this.endedDuringSetup(session);
 				}
 				session.callCreated(result.callId);
 				return ok({ sdp: result.answerSdp });
@@ -501,11 +504,11 @@ export class VoiceRegistry {
 			if (result.kind === "unavailable" && result.orphanCallId) {
 				this.hangUp(accountId, result.orphanCallId, session.ids, session.id);
 			}
-			if (result.kind !== "cancelled") last = result;
 			// A failure that lands after cancellation proves nothing about the account.
 			if (result.kind === "cancelled" || session.isClosing) {
-				return this.endedDuringSetup(session, last);
+				return this.endedDuringSetup(session);
 			}
+			last = result;
 			this.log.warn(`voice ${session.id}: call setup failed`, {
 				accountId,
 				kind: result.kind,
@@ -518,25 +521,36 @@ export class VoiceRegistry {
 			}
 			if (result.kind === "invalid_offer") break;
 		}
-		if (session.isClosing) return this.endedDuringSetup(session, last);
+		if (session.isClosing) return this.endedDuringSetup(session);
 		await session.setupFailed();
 		return fail(setupError(last));
 	}
 
-	/** The answer to an offer whose session started closing during setup. */
+	/**
+	 * Ends the setup with `setup_timeout` once its deadline has passed, even
+	 * before the watchdog timer has run: a busy event loop can delay it past
+	 * an await that already observed the deadline.
+	 */
+	private expireIfDue(session: VoiceSession, deadlineAt: number): void {
+		if (this.clock.now() >= deadlineAt && !session.isClosing) {
+			void session.close("setup_timeout");
+		}
+	}
+
+	/**
+	 * The answer to an offer whose session started closing during setup. A
+	 * timeout is reported as one whatever earlier accounts answered.
+	 */
 	private endedDuringSetup(
 		session: VoiceSession,
-		last: CreateCallFailure | null,
 	): VoiceResult<{ sdp: string }> {
 		if (session.closingReason !== "setup_timeout") return fail(closedError());
 		return fail(
-			last === null
-				? new VoiceHttpError(
-						503,
-						"backend_unavailable",
-						"the call could not be set up within setup_timeout_s",
-					)
-				: setupError(last),
+			new VoiceHttpError(
+				503,
+				"backend_unavailable",
+				"the call could not be set up within setup_timeout_s",
+			),
 		);
 	}
 
@@ -797,11 +811,13 @@ export class VoiceRegistry {
 		if (this.shuttingDown) return true;
 		const { session } = owner;
 		if (!session) return false;
+		if (owner.deadlineAt !== undefined) {
+			this.expireIfDue(session, owner.deadlineAt);
+		}
 		return (
 			!this.isRegistered(session) ||
 			session.status !== "connecting" ||
-			session.isClosing ||
-			(owner.deadlineAt !== undefined && this.clock.now() >= owner.deadlineAt)
+			session.isClosing
 		);
 	}
 

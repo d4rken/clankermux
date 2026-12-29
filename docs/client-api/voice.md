@@ -149,7 +149,7 @@ response is `201` with the answer as `application/sdp`.
 | 413 | `payload_too_large` | the offer is over 64 KiB; the session is unchanged |
 | 502 | `backend_rejected` | the provider refused the call on every account tried (`upstream_status`; `upstream_code` for a few known codes) |
 | 503 | `account_unavailable` | no usable account is free, including when every one tried is out of quota |
-| 503 | `backend_unavailable` | the provider couldn't be reached or gave an unusable answer, or setup ran past `setup_timeout_s`. `upstream_status` is present when the provider answered. |
+| 503 | `backend_unavailable` | the provider couldn't be reached or gave an unusable answer, the voice accounts couldn't be read, or setup ran past `setup_timeout_s`. A timeout is reported as one whatever earlier accounts answered. `upstream_status` is present when the provider answered. |
 
 The secret or key is checked before the body is read. Error messages are
 fixed texts; the provider's own wording never reaches the client.

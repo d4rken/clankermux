@@ -809,6 +809,173 @@ describe("setup watchdogs", () => {
 		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
 	});
 
+	const TIMEOUT_BODY = {
+		type: "error",
+		error: {
+			type: "backend_unavailable",
+			message: "the call could not be set up within setup_timeout_s",
+		},
+	} as const;
+
+	it("a failure that crosses the deadline before the watchdog fires ends the setup with setup_timeout", async () => {
+		const h = harness(candidates("a", "b"));
+		h.backend.steps.push(() => {
+			// Past the deadline, but the watchdog timer has not run yet.
+			h.clock.jump(30_000);
+			return { ok: false, kind: "unavailable", status: 504, message: "slow" };
+		});
+		const body = await created(h);
+		const socket = new FakeSocket();
+		h.registry.attachController(body.session_id, "key-1", socket);
+		const answer = await h.registry.offer(
+			body.session_id,
+			offerAs("key-1"),
+			SDP,
+		);
+		expect(!answer.ok && answer.error.body()).toEqual(TIMEOUT_BODY);
+		await settle();
+		expect(h.backend.calls).toHaveLength(1);
+		expect(socket.of("session.closed")[0]?.reason).toBe("setup_timeout");
+		expect(h.registry.leasedAccountIds().size).toBe(0);
+		expect(h.registry.liveCount).toBe(0);
+	});
+
+	it("a success that crosses the deadline before the watchdog fires is hung up, not accepted", async () => {
+		const h = harness();
+		const body = await created(h);
+		const socket = new FakeSocket();
+		h.registry.attachController(body.session_id, "key-1", socket);
+		h.backend.steps.push(() => {
+			h.clock.jump(30_000);
+			return { ok: true, answerSdp: "v=0\r\nlate", callId: "rtc_late" };
+		});
+		const answer = await h.registry.offer(
+			body.session_id,
+			offerAs("key-1"),
+			SDP,
+		);
+		expect(!answer.ok && answer.error.body()).toEqual(TIMEOUT_BODY);
+		await settle();
+		expect(h.backend.attaches.map((a) => a.callId)).toEqual(["rtc_late"]);
+		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
+		expect(socket.of("session.closed")[0]?.reason).toBe("setup_timeout");
+		expect(h.registry.leasedAccountIds().size).toBe(0);
+	});
+
+	it("a picker that crosses the deadline before the watchdog fires ends the setup with setup_timeout", async () => {
+		const pool = candidates("a");
+		const h = harness(pool);
+		let picks = 0;
+		const registry = new VoiceRegistry({
+			backend: h.backend,
+			picker: {
+				pick: (ctx) => {
+					if (++picks > 1) h.clock.jump(30_000);
+					return selectVoiceAccount(pool, { exclude: ctx.exclude });
+				},
+			},
+			clock: h.clock,
+			log: quietLog,
+		});
+		const body = await createdOn(registry);
+		const socket = new FakeSocket();
+		registry.attachController(body.session_id, "key-1", socket);
+		const answer = await registry.offer(body.session_id, offerAs("key-1"), SDP);
+		expect(!answer.ok && answer.error.body()).toEqual(TIMEOUT_BODY);
+		await settle();
+		expect(h.backend.calls).toHaveLength(0);
+		expect(socket.of("session.closed")[0]?.reason).toBe("setup_timeout");
+		expect(registry.leasedAccountIds().size).toBe(0);
+	});
+
+	it("a setup timeout outranks an earlier account's refusal or quota answer", async () => {
+		for (const first of [
+			{
+				ok: false as const,
+				kind: "rejected" as const,
+				status: 403,
+				code: null,
+				message: "denied",
+			},
+			{
+				ok: false as const,
+				kind: "quota" as const,
+				status: 429,
+				code: null,
+				message: "limit",
+			},
+		]) {
+			const pool = candidates("a", "b");
+			const h = harness(pool);
+			h.backend.steps.push(first);
+			let picks = 0;
+			const registry = new VoiceRegistry({
+				backend: h.backend,
+				picker: {
+					// create, the offer's first pick, then a retry pick that hangs.
+					pick: (ctx) =>
+						++picks > 2
+							? new Promise(() => {})
+							: selectVoiceAccount(pool, {
+									exclude: ctx.exclude,
+									preferAccountId: ctx.preferAccountId,
+								}),
+				},
+				clock: h.clock,
+				log: quietLog,
+			});
+			const body = await createdOn(registry);
+			registry.attachController(body.session_id, "key-1", new FakeSocket());
+			const pending = registry.offer(body.session_id, offerAs("key-1"), SDP);
+			await settle();
+			expect(h.backend.calls).toHaveLength(1);
+			h.clock.advance(30_000);
+			const answer = await pending;
+			expect(!answer.ok && answer.error.body()).toEqual(TIMEOUT_BODY);
+		}
+	});
+
+	it("an offer whose picker throws answers backend_unavailable, not account_unavailable", async () => {
+		const pool = candidates("a", "b");
+		const h = harness(pool);
+		h.backend.steps.push({
+			ok: false,
+			kind: "rejected",
+			status: 403,
+			code: null,
+			message: "denied",
+		});
+		let picks = 0;
+		const registry = new VoiceRegistry({
+			backend: h.backend,
+			picker: {
+				pick: (ctx) => {
+					if (++picks > 2) throw new Error("database is locked");
+					return selectVoiceAccount(pool, {
+						exclude: ctx.exclude,
+						preferAccountId: ctx.preferAccountId,
+					});
+				},
+			},
+			clock: h.clock,
+			log: quietLog,
+		});
+		const body = await createdOn(registry);
+		const socket = new FakeSocket();
+		registry.attachController(body.session_id, "key-1", socket);
+		const answer = await registry.offer(body.session_id, offerAs("key-1"), SDP);
+		expect(!answer.ok && answer.error.body()).toEqual({
+			type: "error",
+			error: {
+				type: "backend_unavailable",
+				message: "the voice accounts could not be read",
+			},
+		});
+		await settle();
+		expect(socket.of("session.closed")[0]?.reason).toBe("backend_error");
+		expect(registry.leasedAccountIds().size).toBe(0);
+	});
+
 	it("a success that lands after the setup deadline is hung up", async () => {
 		const h = harness();
 		const body = await created(h);
