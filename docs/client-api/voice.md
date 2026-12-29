@@ -261,6 +261,9 @@ requested ──(progress)*──► exactly one of: completed | cancelled | tim
    - `extend_deadline_ms` adds to the current deadline, capped at that start
      plus `max_deadline_ms` (default 30000, ceiling 120000).
    - On timeout the model is told the work failed.
+   - A deadline that passes before `delegation.requested` was sent, such as
+     one shorter than that 1.5 s wait, gets only `delegation.closed`
+     (`timed_out`).
 3. Barge-in does not cancel delegations.
 4. A command for a closed delegation gets `ack rejected` with
    `delegation_closed`.

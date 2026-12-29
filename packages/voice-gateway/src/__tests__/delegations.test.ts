@@ -481,6 +481,30 @@ describe("DelegationManager", () => {
 		expect(clock.now()).toBe(madeAt + 10_000);
 	});
 
+	it("a deadline shorter than the transcript wait times out at the deadline, unannounced", () => {
+		make({ defaultDeadlineMs: 500 });
+		transcripts.started("u1", "user", " Please");
+		const madeAt = clock.now();
+		manager.onBackendDelegation({ backendId: "i1", task: "x", turnId: "u1" });
+		clock.advance(499);
+		expect(closed()).toEqual([]);
+		expect(notes).toEqual([]);
+		clock.advance(1);
+		expect(clock.now()).toBe(madeAt + 500);
+		expect(requested()).toEqual([]);
+		expect(notes).toEqual([
+			expect.objectContaining({ backendId: "i1", mode: "silent" }),
+		]);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_1", outcome: "timed_out" },
+		]);
+		clock.advance(5_000);
+		expect(requested()).toEqual([]);
+		expect(notes).toHaveLength(1);
+		expect(closed()).toHaveLength(1);
+		expect(clock.pending).toBe(0);
+	});
+
 	it("closeAll closes held delegations session_lost and announces none of them", () => {
 		make({ maxOpen: 1 });
 		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });

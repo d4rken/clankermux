@@ -109,7 +109,8 @@ export class DelegationManager {
 
 	/**
 	 * A delegation the backend created. It is announced once its user turn's
-	 * transcript is final, or after 1.5 s with `transcript_complete: false`.
+	 * transcript is final, or after 1.5 s with `transcript_complete: false`;
+	 * a deadline shorter than that wait times it out unannounced.
 	 */
 	onBackendDelegation(input: {
 		backendId: string;
@@ -124,10 +125,13 @@ export class DelegationManager {
 		}
 		const entry: Waiting = {
 			...arrival,
-			timer: this.deps.clock.setTimeout(() => {
-				this.waiting = this.waiting.filter((w) => w !== entry);
-				this.admit(entry, false);
-			}, GATEWAY_BOUNDS.transcriptWaitMs),
+			timer: this.deps.clock.setTimeout(
+				() => {
+					this.waiting = this.waiting.filter((w) => w !== entry);
+					this.admit(entry, false);
+				},
+				Math.min(GATEWAY_BOUNDS.transcriptWaitMs, this.deps.defaultDeadlineMs),
+			),
 		};
 		this.waiting.push(entry);
 	}
@@ -266,6 +270,10 @@ export class DelegationManager {
 		};
 		this.byId.set(delegation.id, delegation);
 		this.requested++;
+		if (delegation.deadlineAt <= this.deps.clock.now()) {
+			this.timeOut(delegation);
+			return;
+		}
 		this.arm(delegation);
 		this.held.push(delegation);
 		this.releaseHeld();
