@@ -142,16 +142,23 @@ response is `201` with the answer as `application/sdp`.
 
 | Status | `error.type` | Meaning |
 | --- | --- | --- |
+| 400 | `invalid_request` | not an SDP offer: the session is unchanged, post a corrected one. With `upstream_status`, the provider refused the offer and the session has ended. |
 | 401 | `authentication_error` | bad or expired secret |
 | 409 | `already_connected` | the call already has media |
-| 410 | `session_closed` | the session has ended |
-| 502 | `backend_rejected` | the provider refused the call (`upstream_status`, `upstream_code`) |
-| 503 | `account_unavailable`, `backend_unavailable` | no usable account or provider |
+| 410 | `session_closed` | the session has ended, also when it was closed while the call was being set up |
+| 413 | `payload_too_large` | the offer is over 64 KiB; the session is unchanged |
+| 502 | `backend_rejected` | the provider refused the call on every account tried (`upstream_status`; `upstream_code` for a few known codes) |
+| 503 | `account_unavailable` | no usable account is free, including when every one tried is out of quota |
+| 503 | `backend_unavailable` | the provider couldn't be reached or gave an unusable answer, or setup ran past `setup_timeout_s`. `upstream_status` is present when the provider answered. |
 
-During setup the gateway may retry on another eligible account. If the
-provider hasn't started the session within `setup_timeout_s` of the answer,
-the session closes with `setup_timeout`. A session is never moved to another
-account after `session.started`.
+The secret or key is checked before the body is read. Error messages are
+fixed texts; the provider's own wording never reaches the client.
+
+During setup the gateway may retry on another eligible account, for at most
+`setup_timeout_s` from the offer. After the answer, if the provider hasn't
+started the session within `setup_timeout_s`, it closes with
+`setup_timeout`. A session is never moved to another account after
+`session.started`.
 
 ### `GET /sessions/{id}`, `DELETE /sessions/{id}` (controller)
 
@@ -184,10 +191,16 @@ Controller to gateway:
 { "type": "delegation.result", "client_event_id": "c_77", "data": { } }
 ```
 
-- `client_event_id` is required and is the idempotency key.
+- `client_event_id` is required and is the idempotency key for the whole
+  session: a repeated id gets `duplicate` and runs nothing, however many
+  commands came in between. A rejected command uses up its id too, so send a
+  corrected command with a fresh one.
+- A session takes at most 10000 distinct ids. Past that, a new id is rejected
+  with `command_budget_exhausted`; `session.close` is still accepted.
 - Every controller message gets exactly one `ack {client_event_id, status,
   error?}`. `status` is `accepted`, `rejected` or `duplicate`, and `error` is
-  `{code, message}`.
+  `{code, message}`. For a spoken append or result, `accepted` means queued,
+  not voiced.
 
 **Attach, resume, absence:**
 - **Fresh attach:** starts with `session.state`.
@@ -253,16 +266,23 @@ requested ──(progress)*──► exactly one of: completed | cancelled | tim
      delegation, newest last, capped at 8 segments or 2000 characters.
    - `transcript_complete: false` means the triggering turn's transcript was
      still arriving.
-6. Up to `capabilities.max_open_delegations` can be open at once.
+6. Up to `capabilities.max_open_delegations` can be open at once. One beyond
+   that is held, unannounced, until an open one closes. Its deadline runs
+   from when the model made it; if it passes, or the session ends, while the
+   delegation is still held, it gets only `delegation.closed` (`timed_out` or
+   `session_lost`).
 7. **Answer every delegation, quickly.** The model also delegates plain
    questions it could answer itself. Reply "answer this yourself" to those.
    For slow work, return a result such as "started" at once and report later
    with `context.append`, `mode: "speak"`.
 
 **Speak delivery** (`proactive_speech`):
-- `speak` appends reach the model in the order sent.
-- They are held while a user turn is open, released after that turn's
-  `turn.done`, and held for at most 15 s.
+- `speak` appends, progress and results share one queue and reach the model
+  in the order sent. `silent` ones go at once.
+- The queue is held while the user is speaking. It is released after that
+  turn's `turn.done`, or once 3 s pass with no new user transcript.
+- Queued `speak` progress of a delegation that closes is dropped; its queued
+  result is kept.
 - The model decides when to voice them and words them itself. `best_effort`
   means none of this is guaranteed.
 
@@ -306,8 +326,8 @@ Values are fixed for the life of the session.
 | `idle_timeout` | the idle timer fired | doesn't occur with `idle_timeout_s: 0` |
 | `max_duration` | `max_duration_s` was reached | chain a successor |
 | `backend_expired` | the provider's cap was reached (GPT-Live: 2 h) | chain a successor |
-| `account_preempted` | the account was taken over mid-call | chain a successor; it lands on another account |
-| `quota_exhausted` | the account's allowance ran out | chain a successor; it lands on another account |
+| `account_preempted` | the provider reported the account taken over mid-call | chain a successor; it lands on another account |
+| `quota_exhausted` | the provider reported the account's allowance spent | chain a successor; it lands on another account |
 | `backend_error` | any other provider-side end | chain a successor |
 | `controller_lost` | no controller within `controller_grace_s` | new session |
 | `setup_timeout` | setup didn't finish in time | retry once, then report voice unavailable |
@@ -323,7 +343,7 @@ A successor session needs a fresh SDP exchange and is seeded through
 | 4003 | forbidden or scope mismatch | no |
 | 4004 | unknown session | no |
 | 4010 | resume gap | yes, as a fresh attach |
-| 1006 / 1011 | abnormal close or gateway error | yes, with `resume_from_seq` |
+| 1006 / 1011 | abnormal close or gateway error; 1011 also when an event couldn't be delivered | yes, with `resume_from_seq` |
 
 ## Capacity
 
