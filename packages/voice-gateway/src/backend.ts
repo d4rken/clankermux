@@ -22,13 +22,30 @@ export interface CreateCallInput {
 	sdp: string;
 	config: VoiceSessionConfig;
 	ids: BackendCallIds;
-	/** Epoch ms by which the attempt has to have an answer. */
+	/** Epoch ms by which the attempt has to have an answer; no POST starts after it. */
 	deadlineAt: number;
+	/** Aborted when the setup is cancelled; every await of the attempt honours it. */
+	signal?: AbortSignal;
 }
 
-export type CreateCallResult =
-	| { ok: true; answerSdp: string; callId: string }
-	/** The backend refused this account (any 4xx after the 401 retry). */
+export type CreateCallFailure =
+	/** The backend refused the offer itself (400, 422): no other account helps. */
+	| {
+			ok: false;
+			kind: "invalid_offer";
+			status: number;
+			code: string | null;
+			message: string;
+	  }
+	/** A 429, which the quota sink has classified for the account; try another. */
+	| {
+			ok: false;
+			kind: "quota";
+			status: number;
+			code: string | null;
+			message: string;
+	  }
+	/** An established refusal of this account: 403, or 401 after the refresh. */
 	| {
 			ok: false;
 			kind: "rejected";
@@ -36,8 +53,24 @@ export type CreateCallResult =
 			code: string | null;
 			message: string;
 	  }
-	/** Network failure, timeout or 5xx: another account may still work. */
-	| { ok: false; kind: "unavailable"; status: number | null; message: string };
+	/**
+	 * Network failure, timeout, 5xx, any other 4xx, a local token failure
+	 * (`status: null`) or an answer that cannot be used. `orphanCallId` is a
+	 * call the backend created anyway, which the caller has to hang up.
+	 */
+	| {
+			ok: false;
+			kind: "unavailable";
+			status: number | null;
+			message: string;
+			orphanCallId?: string;
+	  }
+	/** The signal aborted first. */
+	| { ok: false; kind: "cancelled" };
+
+export type CreateCallResult =
+	| { ok: true; answerSdp: string; callId: string }
+	| CreateCallFailure;
 
 export interface UsageLimitSignal {
 	status: string | null;
@@ -66,7 +99,8 @@ export type BackendSignal =
 	| { kind: "input.muted"; muted: boolean }
 	| {
 			kind: "closed";
-			reason: "client_request" | "expired" | "other";
+			/** `quota` and `preempted` only when the backend names that cause. */
+			reason: "client_request" | "expired" | "quota" | "preempted" | "other";
 			rawReason: string | null;
 			totalSeconds: number | null;
 	  }
@@ -101,6 +135,8 @@ export interface AttachInput {
 	accountId: string;
 	callId: string;
 	ids: BackendCallIds;
+	/** Aborting it ends a pending join: token read, handshake, 404 retry wait. */
+	signal?: AbortSignal;
 }
 
 export interface VoiceBackend {

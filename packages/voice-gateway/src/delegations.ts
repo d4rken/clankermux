@@ -1,11 +1,13 @@
 /**
  * The delegation lifecycle of contract section 9.1:
  *
- *   requested --(progress)*--> completed | cancelled | timed_out | session_lost
+ *   (held)? requested --(progress)*--> completed | cancelled | timed_out | session_lost
  *
  * Every `delegation.requested` is followed by exactly one `delegation.closed`.
  * The gateway owns the deadline and tells the model, silently, when a
- * delegation times out or is cancelled.
+ * delegation times out or is cancelled. Beyond `maxOpen` open delegations a
+ * new one is held, unannounced, until a slot frees; its deadline runs from
+ * the start, and one that ends while held gets only its `delegation.closed`.
  */
 import type { Clock, TimerHandle } from "./clock";
 import {
@@ -23,6 +25,16 @@ export type CommandOutcome =
 	| { ok: true; deadlineAt?: number }
 	| { ok: false; code: VoiceCommandErrorCode; message: string };
 
+/** A `delegation.context.append` to the backend delegation item. */
+export interface DelegationNote {
+	delegationId: string;
+	backendId: string;
+	text: string;
+	mode: SpeakMode;
+	/** `notice` is the gateway's own timeout or cancellation note. */
+	kind: "progress" | "result" | "notice";
+}
+
 export interface DelegationDeps {
 	clock: Clock;
 	transcripts: TranscriptWindow;
@@ -30,11 +42,14 @@ export interface DelegationDeps {
 		type: T,
 		data: VoiceEventMap[T],
 	): void;
-	/** A `delegation.context.append` to the backend delegation item. */
-	sendNote(backendId: string, text: string, mode: SpeakMode): void;
+	sendNote(note: DelegationNote): void;
+	/** The delegation reached its outcome; called before its `delegation.closed`. */
+	ended(delegationId: string): void;
 	defaultDeadlineMs: number;
 	maxDeadlineMs: number;
 	resultMaxChars: number;
+	/** `capabilities.max_open_delegations`. */
+	maxOpen: number;
 	newId(): string;
 }
 
@@ -47,6 +62,9 @@ interface Delegation {
 	deadlineAt: number;
 	timer: TimerHandle | null;
 	outcome: DelegationOutcome | null;
+	announced: boolean;
+	/** For an immediate announce; a held one is judged when it is released. */
+	transcriptComplete: boolean;
 }
 
 interface Waiting {
@@ -73,7 +91,9 @@ function speakMode(value: unknown): SpeakMode | null {
 export class DelegationManager {
 	private readonly byId = new Map<string, Delegation>();
 	private waiting: Waiting[] = [];
+	private held: Delegation[] = [];
 	private requested = 0;
+	private closing = false;
 
 	constructor(private readonly deps: DelegationDeps) {}
 
@@ -90,15 +110,16 @@ export class DelegationManager {
 		task: string | null;
 		turnId: string | null;
 	}): void {
+		if (this.closing) return;
 		if (input.turnId === null || this.deps.transcripts.isDone(input.turnId)) {
-			this.announce(input, input.turnId !== null);
+			this.admit(input, input.turnId !== null);
 			return;
 		}
 		const entry: Waiting = {
 			...input,
 			timer: this.deps.clock.setTimeout(() => {
 				this.waiting = this.waiting.filter((w) => w !== entry);
-				this.announce(entry, false);
+				this.admit(entry, false);
 			}, GATEWAY_BOUNDS.transcriptWaitMs),
 		};
 		this.waiting.push(entry);
@@ -111,7 +132,7 @@ export class DelegationManager {
 		this.waiting = this.waiting.filter((w) => w.turnId !== turnId);
 		for (const entry of ready) {
 			this.deps.clock.clearTimeout(entry.timer);
-			this.announce(entry, true);
+			this.admit(entry, true);
 		}
 	}
 
@@ -143,7 +164,7 @@ export class DelegationManager {
 			);
 		}
 		if (text !== undefined && text.length > 0 && mode) {
-			this.deps.sendNote(delegation.backendId, text, mode);
+			this.note(delegation, text, mode, "progress");
 		}
 		if (typeof extend === "number") {
 			const cap = delegation.requestedAt + this.deps.maxDeadlineMs;
@@ -175,7 +196,7 @@ export class DelegationManager {
 		}
 		const note =
 			status === "error" ? `The delegated task failed: ${text}` : text;
-		this.deps.sendNote(found.delegation.backendId, note, mode);
+		this.note(found.delegation, note, mode, "result");
 		this.finish(found.delegation, "completed");
 		return { ok: true };
 	}
@@ -188,21 +209,23 @@ export class DelegationManager {
 			return rejected("invalid_request", "reason must be a string");
 		}
 		const why = reason ? ` (${reason.slice(0, 200)})` : "";
-		this.deps.sendNote(
-			found.delegation.backendId,
+		this.note(
+			found.delegation,
 			`The delegated task was cancelled${why}. Do not wait for its result.`,
 			"silent",
+			"notice",
 		);
 		this.finish(found.delegation, "cancelled");
 		return { ok: true };
 	}
 
 	/**
-	 * The session is ending: every announced delegation still open closes with
-	 * `session_lost`; ones still waiting for a transcript were never announced
-	 * and are dropped.
+	 * The session is ending: every delegation still open, held ones included,
+	 * closes with `session_lost`, and nothing held is announced any more. Ones
+	 * still waiting for a transcript were never admitted and are dropped.
 	 */
 	closeAll(outcome: DelegationOutcome = "session_lost"): void {
+		this.closing = true;
 		for (const entry of this.waiting) this.deps.clock.clearTimeout(entry.timer);
 		this.waiting = [];
 		for (const delegation of this.byId.values()) {
@@ -212,7 +235,7 @@ export class DelegationManager {
 
 	openViews(): OpenDelegationView[] {
 		return [...this.byId.values()]
-			.filter((d) => d.outcome === null)
+			.filter((d) => d.announced && d.outcome === null)
 			.map((d) => ({
 				delegation_id: d.id,
 				turn_id: d.turnId,
@@ -221,7 +244,7 @@ export class DelegationManager {
 			}));
 	}
 
-	private announce(
+	private admit(
 		input: { backendId: string; task: string | null; turnId: string | null },
 		transcriptComplete: boolean,
 	): void {
@@ -235,21 +258,69 @@ export class DelegationManager {
 			deadlineAt: now + this.deps.defaultDeadlineMs,
 			timer: null,
 			outcome: null,
+			announced: false,
+			transcriptComplete,
 		};
 		this.byId.set(delegation.id, delegation);
 		this.requested++;
+		this.arm(delegation);
+		if (this.openCount() < Math.max(1, this.deps.maxOpen)) {
+			this.announce(delegation);
+		} else {
+			this.held.push(delegation);
+		}
+	}
+
+	private announce(delegation: Delegation): void {
+		delegation.announced = true;
+		const complete = delegation.transcriptComplete;
 		const context = this.deps.transcripts.take(
-			transcriptComplete ? null : input.turnId,
+			complete ? null : delegation.turnId,
 		);
 		this.deps.emit("delegation.requested", {
 			delegation_id: delegation.id,
 			turn_id: delegation.turnId,
 			task: delegation.task,
 			context,
-			transcript_complete: transcriptComplete,
+			transcript_complete: complete,
 			deadline_at: iso(delegation.deadlineAt),
 		});
-		this.arm(delegation);
+	}
+
+	private releaseHeld(): void {
+		while (
+			!this.closing &&
+			this.held.length > 0 &&
+			this.openCount() < Math.max(1, this.deps.maxOpen)
+		) {
+			const next = this.held.shift() as Delegation;
+			next.transcriptComplete =
+				next.turnId !== null && this.deps.transcripts.isDone(next.turnId);
+			this.announce(next);
+		}
+	}
+
+	private openCount(): number {
+		let open = 0;
+		for (const d of this.byId.values()) {
+			if (d.announced && d.outcome === null) open++;
+		}
+		return open;
+	}
+
+	private note(
+		delegation: Delegation,
+		text: string,
+		mode: SpeakMode,
+		kind: DelegationNote["kind"],
+	): void {
+		this.deps.sendNote({
+			delegationId: delegation.id,
+			backendId: delegation.backendId,
+			text,
+			mode,
+			kind,
+		});
 	}
 
 	private arm(delegation: Delegation): void {
@@ -257,7 +328,7 @@ export class DelegationManager {
 		delegation.timer = this.deps.clock.setTimeout(() => {
 			delegation.timer = null;
 			if (delegation.outcome !== null) return;
-			this.deps.sendNote(delegation.backendId, TIMEOUT_NOTE, "silent");
+			this.note(delegation, TIMEOUT_NOTE, "silent", "notice");
 			this.finish(delegation, "timed_out");
 		}, delegation.deadlineAt - this.deps.clock.now());
 	}
@@ -267,10 +338,13 @@ export class DelegationManager {
 		delegation.outcome = outcome;
 		if (delegation.timer) this.deps.clock.clearTimeout(delegation.timer);
 		delegation.timer = null;
+		this.held = this.held.filter((d) => d !== delegation);
+		this.deps.ended(delegation.id);
 		this.deps.emit("delegation.closed", {
 			delegation_id: delegation.id,
 			outcome,
 		});
+		this.releaseHeld();
 	}
 
 	private open(
@@ -286,7 +360,7 @@ export class DelegationManager {
 			};
 		}
 		const delegation = this.byId.get(id);
-		if (!delegation) {
+		if (!delegation || (!delegation.announced && delegation.outcome === null)) {
 			return {
 				ok: false,
 				outcome: rejected("unknown_delegation", `no delegation ${id}`),

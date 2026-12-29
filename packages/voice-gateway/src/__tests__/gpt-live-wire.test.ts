@@ -94,11 +94,13 @@ describe("GPT-Live wire", () => {
 	it("summarises an upstream refusal", () => {
 		expect(upstreamFailure("Voice session access denied")).toEqual({
 			code: null,
+			type: null,
 			message: "Voice session access denied",
 		});
 		expect(upstreamFailure('{"detail":"Voice session access denied"}')).toEqual(
 			{
 				code: null,
+				type: null,
 				message: "Voice session access denied",
 			},
 		);
@@ -106,7 +108,16 @@ describe("GPT-Live wire", () => {
 			upstreamFailure(
 				'{"error":{"code":"usage_not_included","message":"Upgrade to use voice."}}',
 			),
-		).toEqual({ code: "usage_not_included", message: "Upgrade to use voice." });
+		).toEqual({
+			code: "usage_not_included",
+			type: null,
+			message: "Upgrade to use voice.",
+		});
+		expect(
+			upstreamFailure(
+				'{"type":"error","error":{"type":"usage_not_included","message":"x"}}',
+			),
+		).toEqual({ code: null, type: "usage_not_included", message: "x" });
 		expect(upstreamFailure("").message).toBe("no body");
 		expect(upstreamFailure("x".repeat(500)).message).toHaveLength(200);
 	});

@@ -6,6 +6,7 @@
  */
 import { Logger } from "@clankermux/logger";
 import { codexRealtimeHeaders } from "@clankermux/providers/codex";
+import { ABORTED, sleep, untilAborted } from "../../abort";
 import type {
 	AttachInput,
 	AttachResult,
@@ -18,6 +19,7 @@ import type {
 import { type Clock, systemClock } from "../../clock";
 import type {
 	VoiceCallCreateObserver,
+	VoiceCallCreateResponse,
 	VoiceLog,
 	VoiceQuotaSink,
 	VoiceTokenSource,
@@ -28,6 +30,7 @@ import {
 	GPT_LIVE_LIMITS,
 	type SpeakMode,
 } from "../../protocol";
+import { redactForLog } from "../../redact";
 import {
 	delegationContextAppendEvents,
 	inputAudioEvent,
@@ -64,12 +67,12 @@ export interface GptLiveBackendOptions {
 }
 
 const DEFAULT_JOIN_TIMEOUT_MS = 15_000;
-/** The floor of a call-create attempt's timeout, however little setup time is left. */
-const MIN_CREATE_TIMEOUT_MS = 1_000;
 
 /** Audio mirror frames: skipped before JSON parsing, never forwarded. */
 const AUDIO_FRAME =
 	/^\{"type":"session\.(?:input_audio\.append|output_audio\.delta)"/;
+
+const CANCELLED = { ok: false, kind: "cancelled" } as const;
 
 type Handshake =
 	| { ok: true; socket: WebSocket }
@@ -79,6 +82,19 @@ type BunWebSocketConstructor = new (
 	url: string,
 	options: Bun.WebSocketOptions,
 ) => WebSocket;
+
+function settled<T>(
+	promise: Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> {
+	return promise.then(
+		(value) => ({ ok: true as const, value }),
+		(error: unknown) => ({ ok: false as const, error }),
+	);
+}
+
+function isSdp(text: string): boolean {
+	return text.trim().startsWith("v=");
+}
 
 export class GptLiveBackend implements VoiceBackend {
 	readonly name = GPT_LIVE_BACKEND;
@@ -105,22 +121,42 @@ export class GptLiveBackend implements VoiceBackend {
 		this.joinTimeoutMs = options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
 	}
 
+	/**
+	 * 2xx with an SDP answer and a call id is a call. 400/422 refuse the
+	 * offer, 429 is quota, 403 and a 401 that a refresh did not cure refuse
+	 * the account; everything else, a local token failure included, is
+	 * `unavailable`.
+	 */
 	async createCall(input: CreateCallInput): Promise<CreateCallResult> {
-		let token: string;
-		try {
-			token = await this.tokens.getAccessToken(input.accountId);
-		} catch (error) {
+		const { signal } = input;
+		const read = await untilAborted(
+			settled(this.tokens.getAccessToken(input.accountId)),
+			signal,
+		);
+		if (read === ABORTED) return CANCELLED;
+		if (!read.ok) {
 			return {
 				ok: false,
-				kind: "rejected",
-				status: 401,
-				code: "no_access_token",
-				message: `no usable access token: ${String(error)}`,
+				kind: "unavailable",
+				status: null,
+				message: `no usable access token: ${redactForLog(read.error)}`,
 			};
 		}
+		let token = read.value;
 		const body = JSON.stringify(callCreateBody(input.sdp, input.config));
 		for (let attempt = 0; ; attempt++) {
+			if (signal?.aborted) return CANCELLED;
+			const remainingMs = input.deadlineAt - this.clock.now();
+			if (remainingMs <= 0) {
+				return {
+					ok: false,
+					kind: "unavailable",
+					status: null,
+					message: "the setup deadline passed",
+				};
+			}
 			const observe = this.beginObservation(input.accountId);
+			const timeout = AbortSignal.timeout(remainingMs);
 			let response: Response;
 			try {
 				response = await this.fetchImpl(callCreateUrl(this.callsBaseUrl), {
@@ -132,58 +168,81 @@ export class GptLiveBackend implements VoiceBackend {
 					}),
 					body,
 					redirect: "manual",
-					signal: AbortSignal.timeout(
-						Math.max(
-							MIN_CREATE_TIMEOUT_MS,
-							input.deadlineAt - this.clock.now(),
-						),
-					),
+					signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 				});
 			} catch (error) {
+				if (signal?.aborted) return CANCELLED;
 				return {
 					ok: false,
 					kind: "unavailable",
 					status: null,
-					message: String(error),
+					message: redactForLog(error),
 				};
 			}
-			this.observe(observe, response);
-			const text = await response.text().catch(() => "");
-			if (response.status === 401 && attempt === 0) {
-				const fresh = await this.tokens
-					.refreshAfter401(input.accountId, token)
-					.catch(() => null);
+			const { status } = response;
+			const success = status >= 200 && status < 300;
+			// Read before the body: a call exists once there is a Location.
+			const callId = success
+				? callIdFromLocation(response.headers.get("location"))
+				: null;
+			const text = await settled(response.text());
+			const failure = upstreamFailure(text.ok ? text.value : "");
+			this.observe(observe, {
+				status,
+				headers: response.headers,
+				error:
+					success || (failure.code === null && failure.type === null)
+						? null
+						: { code: failure.code, type: failure.type },
+			});
+			if (status === 401 && attempt === 0) {
+				const fresh = await untilAborted(
+					this.tokens.refreshAfter401(input.accountId, token).catch(() => null),
+					signal,
+				);
+				if (fresh === ABORTED) return CANCELLED;
 				if (fresh && fresh !== token) {
 					token = fresh;
 					continue;
 				}
 			}
-			if (response.status >= 200 && response.status < 300) {
-				const callId = callIdFromLocation(response.headers.get("location"));
+			if (success) {
 				if (!callId) {
 					return {
 						ok: false,
 						kind: "unavailable",
-						status: response.status,
+						status,
 						message: "the answer carried no call id in Location",
 					};
 				}
-				return { ok: true, answerSdp: text, callId };
+				if (!text.ok || !isSdp(text.value)) {
+					return {
+						ok: false,
+						kind: "unavailable",
+						status,
+						message: text.ok
+							? "the answer is not an SDP answer"
+							: "the answer body could not be read",
+						orphanCallId: callId,
+					};
+				}
+				return { ok: true, answerSdp: text.value, callId };
 			}
-			const failure = upstreamFailure(text);
-			if (response.status >= 400 && response.status < 500) {
-				return {
-					ok: false,
-					kind: "rejected",
-					status: response.status,
-					...failure,
-				};
+			const { code, message } = failure;
+			if (status === 401 || status === 403) {
+				return { ok: false, kind: "rejected", status, code, message };
+			}
+			if (status === 400 || status === 422) {
+				return { ok: false, kind: "invalid_offer", status, code, message };
+			}
+			if (status === 429) {
+				return { ok: false, kind: "quota", status, code, message };
 			}
 			return {
 				ok: false,
 				kind: "unavailable",
-				status: response.status,
-				message: `HTTP ${response.status}: ${failure.message}`,
+				status,
+				message: `HTTP ${status}: ${message}`,
 			};
 		}
 	}
@@ -192,34 +251,46 @@ export class GptLiveBackend implements VoiceBackend {
 		input: AttachInput,
 		handlers: BackendHandlers,
 	): Promise<AttachResult> {
-		let token: string;
-		try {
-			token = await this.tokens.getAccessToken(input.accountId);
-		} catch (error) {
-			return { ok: false, message: `no usable access token: ${String(error)}` };
+		const { signal } = input;
+		const cancelled = { ok: false as const, message: "join cancelled" };
+		const read = await untilAborted(
+			settled(this.tokens.getAccessToken(input.accountId)),
+			signal,
+		);
+		if (read === ABORTED) return cancelled;
+		if (!read.ok) {
+			return {
+				ok: false,
+				message: `no usable access token: ${redactForLog(read.error)}`,
+			};
 		}
+		let token = read.value;
 		const url = sidebandUrl(this.sidebandBaseUrl, input.callId);
 		let refreshed = false;
 		let notFound = 0;
 		for (;;) {
+			if (signal?.aborted) return cancelled;
 			const headers = codexRealtimeHeaders({
 				...input.ids,
 				accessToken: token,
 				leg: "sideband",
 				callId: input.callId,
 			});
-			const handshake = await this.open(url, headers);
+			const handshake = await this.open(url, headers, signal);
 			if (handshake.ok) {
 				return {
 					ok: true,
 					upstream: new GptLiveUpstream(handshake.socket, handlers, this.log),
 				};
 			}
+			if (signal?.aborted) return cancelled;
 			if (handshake.status === 401 && !refreshed) {
 				refreshed = true;
-				const fresh = await this.tokens
-					.refreshAfter401(input.accountId, token)
-					.catch(() => null);
+				const fresh = await untilAborted(
+					this.tokens.refreshAfter401(input.accountId, token).catch(() => null),
+					signal,
+				);
+				if (fresh === ABORTED) return cancelled;
 				if (fresh && fresh !== token) {
 					token = fresh;
 					continue;
@@ -228,9 +299,7 @@ export class GptLiveBackend implements VoiceBackend {
 			const delay = SIDEBAND_404_RETRY_DELAYS_MS[notFound];
 			if (handshake.status === 404 && delay !== undefined) {
 				notFound++;
-				await new Promise<void>((resolve) =>
-					this.clock.setTimeout(resolve, delay),
-				);
+				if (!(await sleep(this.clock, delay, signal))) return cancelled;
 				continue;
 			}
 			return { ok: false, message: handshake.message };
@@ -241,47 +310,54 @@ export class GptLiveBackend implements VoiceBackend {
 		try {
 			return this.quota?.beginCallCreate(accountId) ?? null;
 		} catch (error) {
-			this.log.warn("voice quota observation failed", error);
+			this.log.warn("voice quota observation failed", redactForLog(error));
 			return null;
 		}
 	}
 
 	private observe(
 		observer: VoiceCallCreateObserver | null,
-		response: Response,
+		response: VoiceCallCreateResponse,
 	): void {
 		try {
-			observer?.(response.status, response.headers);
+			observer?.(response);
 		} catch (error) {
-			this.log.warn("voice quota observation failed", error);
+			this.log.warn("voice quota observation failed", redactForLog(error));
 		}
 	}
 
-	private open(url: string, headers: Headers): Promise<Handshake> {
+	private open(
+		url: string,
+		headers: Headers,
+		signal: AbortSignal | undefined,
+	): Promise<Handshake> {
 		return new Promise((resolve) => {
-			let settled = false;
+			let done = false;
 			let errorText = "";
-			const settle = (result: Handshake) => {
-				if (settled) return;
-				settled = true;
-				this.clock.clearTimeout(timer);
-				resolve(result);
-			};
 			const Socket = WebSocket as unknown as BunWebSocketConstructor;
 			const socket = new Socket(url, {
 				headers: Object.fromEntries(headers),
 				perMessageDeflate: false,
 			});
-			const timer = this.clock.setTimeout(() => {
+			const abandon = (message: string) => {
 				try {
 					socket.close();
 				} catch {}
-				settle({
-					ok: false,
-					status: null,
-					message: "control socket handshake timed out",
-				});
-			}, this.joinTimeoutMs);
+				settle({ ok: false, status: null, message });
+			};
+			const onAbort = () => abandon("join cancelled");
+			const timer = this.clock.setTimeout(
+				() => abandon("control socket handshake timed out"),
+				this.joinTimeoutMs,
+			);
+			const settle = (result: Handshake) => {
+				if (done) return;
+				done = true;
+				this.clock.clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+				resolve(result);
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
 			socket.addEventListener("open", () => settle({ ok: true, socket }));
 			socket.addEventListener("error", (event) => {
 				errorText = String((event as ErrorEvent).message ?? "websocket error");
@@ -295,6 +371,7 @@ export class GptLiveBackend implements VoiceBackend {
 					message: `${errorText || "closed before open"} (close ${event.code})`,
 				});
 			});
+			if (signal?.aborted) onAbort();
 		});
 	}
 }

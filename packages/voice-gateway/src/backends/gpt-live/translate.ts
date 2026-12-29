@@ -36,6 +36,32 @@ function usageLimit(value: unknown): UsageLimitSignal | null {
 		: { status, resetSeconds };
 }
 
+/**
+ * Close reasons that name the account's allowance or a takeover. The probe
+ * calls only ever saw `client_request`; these are Codex's usage-limit codes
+ * and the literal names, and anything else stays `other`.
+ */
+const QUOTA_CLOSE_REASONS: ReadonlySet<string> = new Set([
+	"usage_limit",
+	"usage_limit_reached",
+	"quota_exceeded",
+	"insufficient_quota",
+]);
+const PREEMPTED_CLOSE_REASONS: ReadonlySet<string> = new Set([
+	"preempted",
+	"session_preempted",
+]);
+
+function closeReason(
+	raw: string | null,
+): Extract<BackendSignal, { kind: "closed" }>["reason"] {
+	if (raw === "client_request" || raw === "expired") return raw;
+	const lower = raw?.toLowerCase() ?? "";
+	if (QUOTA_CLOSE_REASONS.has(lower)) return "quota";
+	if (PREEMPTED_CLOSE_REASONS.has(lower)) return "preempted";
+	return "other";
+}
+
 function turn(
 	msg: Record<string, unknown>,
 ): { id: string; role: VoiceRole; text: string } | null {
@@ -121,7 +147,7 @@ export function translateGptLiveEvent(msg: unknown): BackendSignal | null {
 			const raw = str(msg.reason);
 			return {
 				kind: "closed",
-				reason: raw === "client_request" || raw === "expired" ? raw : "other",
+				reason: closeReason(raw),
 				rawReason: raw,
 				totalSeconds: usageSeconds(msg.usage),
 			};

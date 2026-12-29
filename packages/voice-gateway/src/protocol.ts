@@ -75,6 +75,10 @@ export const GATEWAY_BOUNDS = Object.freeze({
 	instructionsMaxChars: 32_000,
 	initialItemsMaxCount: 128,
 	metadataMaxBytes: 4_096,
+	/** The largest SDP offer `/webrtc` reads. */
+	offerMaxBytes: 65_536,
+	/** Distinct `client_event_id`s one session remembers; past it new ids are refused. */
+	commandBudget: 10_000,
 });
 
 export const GPT_LIVE_BACKEND = "gpt-live";
@@ -158,6 +162,7 @@ export type VoiceHttpErrorType =
 	| "capability_unavailable"
 	| "already_connected"
 	| "session_closed"
+	| "payload_too_large"
 	| "no_capacity"
 	| "backend_rejected"
 	| "backend_unavailable"
@@ -173,7 +178,8 @@ export type VoiceCommandErrorCode =
 	| "unknown_delegation"
 	| "delegation_closed"
 	| "result_too_large"
-	| "context_too_large";
+	| "context_too_large"
+	| "command_budget_exhausted";
 
 export type VoiceWarningCode =
 	| "option_ignored"

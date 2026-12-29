@@ -8,7 +8,9 @@
 import {
 	isAccountAllowedByPin,
 	isAccountAvailable,
+	isCodexSubscriptionLapse,
 	PAUSE_REASON_NEEDS_REAUTH,
+	PAUSE_REASON_SUBSCRIPTION_EXPIRED,
 	type RoutingPin,
 } from "@clankermux/core";
 import { Logger } from "@clankermux/logger";
@@ -23,7 +25,15 @@ import { targetsChatGptCodexBackend } from "@clankermux/providers/codex";
 import type { Account } from "@clankermux/types";
 import { chatGptCloudflareCookieJar } from "./chatgpt-cloudflare-cookies";
 import { getCodexObservationEpoch } from "./codex-observation-fence";
-import { applyCodexObservation } from "./handlers/codex-observation";
+import { resolveLiveCodexAccountQuota429 } from "./handlers/codex-account-quota";
+import {
+	applyCodexObservation,
+	type CodexRateLimitAction,
+} from "./handlers/codex-observation";
+import {
+	capResidualRung429Cooldown,
+	extractCooldownUntil,
+} from "./handlers/proxy-operations";
 import type { ProxyContext } from "./handlers/proxy-types";
 import {
 	getValidAccessToken,
@@ -83,18 +93,64 @@ export function createVoiceTokenSource(ctx: ProxyContext) {
 	};
 }
 
+/** What the voice gateway reports of one call-create response. */
+export interface VoiceCallCreateEvidence {
+	status: number;
+	headers: Headers;
+	error: { code: string | null; type: string | null } | null;
+}
+
+/**
+ * What a call-create 429 does to the account, by the agent path's own rules:
+ *
+ *   `usage_not_included` (code or type)  -> pause subscription_expired, no cooldown
+ *   x-codex-* window at 100%             -> that window's reason, its reset or none
+ *   anything else                        -> model_fallback_429, a capped
+ *                                           retry header or none
+ *
+ * "None" is `noReset`: the adaptive ramp, never a synthesized deadline.
+ */
+function codex429Action(
+	account: Account,
+	response: Response,
+	now: number,
+): CodexRateLimitAction {
+	const quota = resolveLiveCodexAccountQuota429(account, response, now);
+	if (quota) {
+		return quota.resetTime === undefined
+			? { kind: "apply", reason: quota.reason, noReset: true }
+			: { kind: "apply", reason: quota.reason, cooldownUntil: quota.resetTime };
+	}
+	const extracted = extractCooldownUntil(
+		response,
+		account.id,
+		usageCache.getRateLimitedUntil.bind(usageCache),
+	);
+	const capped = capResidualRung429Cooldown(
+		account,
+		response,
+		extracted.until,
+		now,
+	);
+	if (capped === null) return { kind: "skip" };
+	return extracted.source === "header"
+		? { kind: "apply", reason: "model_fallback_429", cooldownUntil: capped }
+		: { kind: "apply", reason: "model_fallback_429", noReset: true };
+}
+
 /**
  * Feeds every call-create response into the Codex observation pipeline, so
- * voice calls move the usage cache, rate-limit state and 429 cooldowns the
- * same way a manual usage refresh does. The reset epoch and issue instant
- * are captured when the request is sent.
+ * voice calls move the usage cache, rate-limit state, 429 cooldowns and the
+ * subscription pause the way agent traffic does. The reset epoch and issue
+ * instant are captured when the request is sent.
  */
 export function createVoiceQuotaSink(ctx: ProxyContext) {
 	return {
 		beginCallCreate(accountId: string) {
 			const observationEpoch = getCodexObservationEpoch(accountId);
 			const observationStartedAtMs = Date.now();
-			return (status: number, headers: Headers): void => {
+			return (evidence: VoiceCallCreateEvidence): void => {
+				const { status, headers } = evidence;
 				// `new Response` refuses informational statuses.
 				if (status < 200 || status > 599) return;
 				const provider = getProvider("codex");
@@ -102,6 +158,13 @@ export function createVoiceQuotaSink(ctx: ProxyContext) {
 				void (async () => {
 					const account = await ctx.dbOps.getAccount(accountId);
 					if (!account) return;
+					if (
+						status === 429 &&
+						isCodexSubscriptionLapse({ error: evidence.error })
+					) {
+						await pauseForSubscriptionLapse(ctx, account);
+						return;
+					}
 					const response = new Response(null, { status, headers });
 					applyCodexObservation(account, response, ctx, {
 						source: "manual-refresh",
@@ -109,7 +172,9 @@ export function createVoiceQuotaSink(ctx: ProxyContext) {
 						rateLimitInfo: provider.parseRateLimit(response),
 						requestAccounting: "none",
 						rateLimitAction:
-							status === 429 ? { kind: "apply" } : { kind: "skip" },
+							status === 429
+								? codex429Action(account, response, Date.now())
+								: { kind: "skip" },
 						successRecovery: "standard",
 						observationStartedAtMs,
 					});
@@ -119,6 +184,29 @@ export function createVoiceQuotaSink(ctx: ProxyContext) {
 			};
 		},
 	};
+}
+
+/** Compare-and-set, so an operator's resume while the call was placed stands. */
+async function pauseForSubscriptionLapse(
+	ctx: ProxyContext,
+	account: Account,
+): Promise<void> {
+	try {
+		if (
+			await ctx.dbOps.pauseAccountIfActive(
+				account.id,
+				PAUSE_REASON_SUBSCRIPTION_EXPIRED,
+			)
+		) {
+			log.warn(
+				`Paused account ${account.name}: a voice call-create said its plan does not include Codex`,
+			);
+		}
+	} catch {
+		log.warn(
+			`Could not pause account ${account.name} after a subscription lapse`,
+		);
+	}
 }
 
 /** `fetch` with ChatGPT's Cloudflare cookies, as the proxy's own upstream calls carry them. */

@@ -87,15 +87,43 @@ export class FakeUpstream implements VoiceUpstream {
 
 type CreateStep =
 	| CreateCallResult
-	| ((input: CreateCallInput) => CreateCallResult);
+	| ((input: CreateCallInput) => CreateCallResult | Promise<CreateCallResult>);
+
+type AttachStep = (
+	input: AttachInput,
+	handlers: BackendHandlers,
+) => Promise<AttachResult>;
+
+/** Resolves when `signal` aborts; for fakes that honour cancellation. */
+export function whenAborted(signal: AbortSignal | undefined): Promise<void> {
+	return new Promise((resolve) => {
+		if (!signal) return;
+		if (signal.aborted) resolve();
+		else signal.addEventListener("abort", () => resolve(), { once: true });
+	});
+}
+
+/** A promise plus its resolver, for holding an await open in a test. */
+export function gate<T = void>(): {
+	promise: Promise<T>;
+	release(value: T): void;
+} {
+	let release: (value: T) => void = () => {};
+	const promise = new Promise<T>((r) => {
+		release = r;
+	});
+	return { promise, release };
+}
 
 export class FakeBackend implements VoiceBackend {
 	readonly name = "gpt-live";
 	readonly capabilities = GPT_LIVE_CAPABILITIES;
 	readonly limits = GPT_LIVE_LIMITS;
 	readonly calls: CreateCallInput[] = [];
+	readonly attaches: AttachInput[] = [];
 	readonly upstreams: FakeUpstream[] = [];
 	readonly steps: CreateStep[] = [];
+	readonly attachSteps: AttachStep[] = [];
 	attachResult: AttachResult | null = null;
 	private callN = 0;
 
@@ -111,10 +139,17 @@ export class FakeBackend implements VoiceBackend {
 	}
 
 	async attach(
-		_input: AttachInput,
+		input: AttachInput,
 		handlers: BackendHandlers,
 	): Promise<AttachResult> {
+		this.attaches.push(input);
+		const step = this.attachSteps.shift();
+		if (step) return step(input, handlers);
 		if (this.attachResult) return this.attachResult;
+		return this.newUpstream(handlers);
+	}
+
+	newUpstream(handlers: BackendHandlers): AttachResult {
 		const upstream = new FakeUpstream(handlers);
 		this.upstreams.push(upstream);
 		return { ok: true, upstream };

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { SPEAK_QUEUE_MAX_HOLD_MS } from "../speak-queue";
+import { GATEWAY_BOUNDS } from "../protocol";
+import { SPEAK_HOLD_INACTIVITY_MS } from "../speak-queue";
 import {
 	BASE_URL,
 	createBody,
@@ -21,6 +22,34 @@ describe("control channel", () => {
 			expect(new Date(e.ts).toISOString()).toBe(e.ts);
 		}
 		expect(new Set(events.map((e) => e.event_id)).size).toBe(events.length);
+	});
+
+	it("reports the backend's model in session.started and the snapshot", async () => {
+		const h = harness();
+		const created = await h.registry.createSession({
+			apiKeyId: "key-1",
+			body: createBody(),
+			baseUrl: BASE_URL,
+		});
+		if (!created.ok) throw new Error("create failed");
+		const id = created.value.session_id;
+		const socket = new FakeSocket();
+		h.registry.attachController(id, "key-1", socket);
+		const snap = () => {
+			const r = h.registry.getSnapshot(id, "key-1");
+			if (!r.ok) throw new Error("snapshot failed");
+			return r.value;
+		};
+		expect(snap().model).toBeNull();
+		await h.registry.offer(id, { kind: "api_key", apiKeyId: "key-1" }, "v=0");
+		await settle();
+		h.backend.upstream.signal({
+			kind: "started",
+			expiresAt: null,
+			model: "gpt-live-1",
+		});
+		expect(socket.of("session.started")[0]?.model).toBe("gpt-live-1");
+		expect(snap().model).toBe("gpt-live-1");
 	});
 
 	it("announces session.started with the data policy and the earlier hard end", async () => {
@@ -426,7 +455,7 @@ describe("speak queue and commands", () => {
 		]);
 	});
 
-	it("releases a held append after the hold cap", async () => {
+	it("releases a held append once the user's transcript goes quiet", async () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
@@ -435,9 +464,115 @@ describe("speak queue and commands", () => {
 			text: " Wait",
 		});
 		s.send("context.append", { text: "Update.", mode: "speak" });
-		s.clock.advance(SPEAK_QUEUE_MAX_HOLD_MS);
+		s.clock.advance(SPEAK_HOLD_INACTIVITY_MS - 1);
+		expect(s.upstream.ops).toEqual([]);
+		s.clock.advance(1);
 		expect(s.upstream.ops).toEqual([
 			{ op: "session", text: "Update.", mode: "speak" },
+		]);
+	});
+
+	it("keeps holding through a long user turn that is still producing text", async () => {
+		const s = await liveSession();
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId: "u1",
+			role: "user",
+			text: " So",
+		});
+		s.send("context.append", { text: "Update.", mode: "speak" });
+		for (let i = 0; i < 10; i++) {
+			s.clock.advance(2_000);
+			s.upstream.signal({ kind: "turn.delta", turnId: "u1", text: " and" });
+		}
+		// 20 s into the turn: still held.
+		expect(s.upstream.ops).toEqual([]);
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u1",
+			role: "user",
+			text: " So and",
+		});
+		expect(s.upstream.ops).toEqual([
+			{ op: "session", text: "Update.", mode: "speak" },
+		]);
+	});
+
+	it("a lost turn.done neither wedges the queue nor lets a late transcript re-hold it for good", async () => {
+		const s = await liveSession();
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId: "u1",
+			role: "user",
+			text: " Hey",
+		});
+		s.send("context.append", { text: "One.", mode: "speak" });
+		s.clock.advance(SPEAK_HOLD_INACTIVITY_MS);
+		expect(s.upstream.ops).toEqual([
+			{ op: "session", text: "One.", mode: "speak" },
+		]);
+		// The transcript was not final: delegations still see it as incomplete.
+		s.upstream.signal({
+			kind: "delegation",
+			backendId: "item_1",
+			task: "x",
+			turnId: "u1",
+		});
+		s.clock.advance(1_500);
+		expect(s.socket.of("delegation.requested")[0]?.transcript_complete).toBe(
+			false,
+		);
+		// A late delta holds again, but only until it goes quiet.
+		s.upstream.signal({ kind: "turn.delta", turnId: "u1", text: " there" });
+		s.send("context.append", { text: "Two.", mode: "speak" });
+		expect(s.upstream.ops).toHaveLength(1);
+		s.clock.advance(SPEAK_HOLD_INACTIVITY_MS);
+		expect(s.upstream.ops.at(-1)).toEqual({
+			op: "session",
+			text: "Two.",
+			mode: "speak",
+		});
+		// A late turn.done for the stale turn changes nothing.
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u1",
+			role: "user",
+			text: " Hey there",
+		});
+		s.send("context.append", { text: "Three.", mode: "speak" });
+		expect(s.upstream.ops.at(-1)).toMatchObject({ text: "Three." });
+	});
+
+	it("a new user turn supersedes the hold of an earlier one", async () => {
+		const s = await liveSession();
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId: "u1",
+			role: "user",
+			text: " A",
+		});
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId: "u2",
+			role: "user",
+			text: " B",
+		});
+		s.send("context.append", { text: "Held.", mode: "speak" });
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u1",
+			role: "user",
+			text: " A",
+		});
+		expect(s.upstream.ops).toEqual([]);
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u2",
+			role: "user",
+			text: " B",
+		});
+		expect(s.upstream.ops).toEqual([
+			{ op: "session", text: "Held.", mode: "speak" },
 		]);
 	});
 
@@ -549,7 +684,7 @@ describe("timers, usage and close mapping", () => {
 		});
 	});
 
-	it("warns on a usage limit once and maps the backend's later close to quota_exhausted", async () => {
+	it("warns on a usage limit once and maps a quota close to quota_exhausted", async () => {
 		const s = await liveSession();
 		const limit = { status: "limited", resetSeconds: 600 };
 		s.upstream.signal({ kind: "usage", totalSeconds: 10, usageLimit: limit });
@@ -565,7 +700,7 @@ describe("timers, usage and close mapping", () => {
 		]);
 		s.upstream.signal({
 			kind: "closed",
-			reason: "other",
+			reason: "quota",
 			rawReason: "usage_limit",
 			totalSeconds: 26,
 		});
@@ -654,5 +789,261 @@ describe("timers, usage and close mapping", () => {
 		expect(s.registry.attachController(s.id, "key-1", late)).toBeNull();
 		expect(late.types()).toEqual(["session.closed"]);
 		expect(late.closed?.code).toBe(1000);
+	});
+});
+
+describe("client_event_id idempotency", () => {
+	it("still answers duplicate after more than 1024 intervening commands", async () => {
+		const s = await liveSession();
+		s.send("context.append", { text: "Once.", mode: "speak" }, "first");
+		for (let i = 0; i < 1_500; i++) s.send("session.keepalive", {}, `k${i}`);
+		s.send("context.append", { text: "Once.", mode: "speak" }, "first");
+		expect(s.socket.of("ack").at(-1)).toEqual({
+			client_event_id: "first",
+			status: "duplicate",
+		});
+		expect(
+			s.upstream.ops.filter((op) => op.op === "session" && op.text === "Once."),
+		).toHaveLength(1);
+	});
+
+	it("a rejected command consumes its id: the corrected retry needs a fresh one", async () => {
+		const s = await liveSession();
+		s.send("context.append", { text: "x", mode: "shout" }, "c1");
+		s.send("context.append", { text: "x", mode: "speak" }, "c1");
+		s.send("context.append", { text: "x", mode: "speak" }, "c2");
+		expect(
+			s.socket.of("ack").map((a) => [a.client_event_id, a.status]),
+		).toEqual([
+			["c1", "rejected"],
+			["c1", "duplicate"],
+			["c2", "accepted"],
+		]);
+	});
+
+	it("refuses new ids past the command budget but still accepts session.close", async () => {
+		const s = await liveSession();
+		for (let i = 0; i < GATEWAY_BOUNDS.commandBudget; i++) {
+			s.send("session.keepalive", {}, `k${i}`);
+		}
+		s.send("session.keepalive", {}, "over");
+		expect(s.socket.of("ack").at(-1)).toMatchObject({
+			client_event_id: "over",
+			status: "rejected",
+			error: { code: "command_budget_exhausted" },
+		});
+		// A remembered id is still recognised.
+		s.send("session.keepalive", {}, "k0");
+		expect(s.socket.of("ack").at(-1)?.status).toBe("duplicate");
+		s.send("session.close", {}, "bye");
+		await settle();
+		expect(s.socket.of("ack").at(-1)).toEqual({
+			client_event_id: "bye",
+			status: "accepted",
+		});
+		expect(s.socket.of("session.closed")[0]?.reason).toBe("controller_closed");
+	});
+});
+
+type Live = Awaited<ReturnType<typeof liveSession>>;
+
+describe("spoken delegation updates", () => {
+	async function withDelegation() {
+		const s = await liveSession();
+		s.upstream.signal({
+			kind: "delegation",
+			backendId: "item_1",
+			task: "x",
+			turnId: null,
+		});
+		const id = s.socket.of("delegation.requested")[0]?.delegation_id as string;
+		// The user is speaking from here on, so spoken items wait.
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId: "u1",
+			role: "user",
+			text: " Hm",
+		});
+		return { s, id };
+	}
+
+	function endUserTurn(s: Live) {
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u1",
+			role: "user",
+			text: " Hm",
+		});
+	}
+
+	it("queues spoken progress behind the user's turn, in order with spoken appends", async () => {
+		const { s, id } = await withDelegation();
+		s.send("delegation.progress", {
+			delegation_id: id,
+			text: "Halfway.",
+			mode: "speak",
+		});
+		s.send("context.append", { text: "Also this.", mode: "speak" });
+		s.send("delegation.progress", {
+			delegation_id: id,
+			text: "Quietly.",
+			mode: "silent",
+		});
+		expect(s.upstream.ops).toEqual([
+			{ op: "delegation", id: "item_1", text: "Quietly.", mode: "silent" },
+		]);
+		endUserTurn(s);
+		expect(s.upstream.ops.slice(1)).toEqual([
+			{ op: "delegation", id: "item_1", text: "Halfway.", mode: "speak" },
+			{ op: "session", text: "Also this.", mode: "speak" },
+		]);
+	});
+
+	const endings: Array<[string, (s: Live, id: string) => void]> = [
+		[
+			"cancellation",
+			(s, id) => s.send("delegation.cancel", { delegation_id: id }),
+		],
+		[
+			"timeout",
+			(s) => {
+				// Speech keeps the hold alive across the deadline.
+				for (let t = 0; t < 10_000; t += 2_000) {
+					s.clock.advance(2_000);
+					s.upstream.signal({ kind: "turn.delta", turnId: "u1", text: "." });
+				}
+			},
+		],
+		[
+			"a silent result",
+			(s, id) =>
+				s.send("delegation.result", {
+					delegation_id: id,
+					status: "ok",
+					text: "Done.",
+					mode: "silent",
+				}),
+		],
+	];
+	for (const [how, end] of endings) {
+		it(`drops queued spoken progress on ${how}`, async () => {
+			const { s, id } = await withDelegation();
+			s.send("delegation.progress", {
+				delegation_id: id,
+				text: "Still working.",
+				mode: "speak",
+			});
+			end(s, id);
+			expect(s.socket.of("delegation.closed")).toHaveLength(1);
+			endUserTurn(s);
+			expect(
+				s.upstream.ops.some(
+					(op) => "text" in op && op.text === "Still working.",
+				),
+			).toBe(false);
+		});
+	}
+
+	it("keeps an accepted spoken result queued after its delegation.closed", async () => {
+		const { s, id } = await withDelegation();
+		s.send("delegation.progress", {
+			delegation_id: id,
+			text: "Almost.",
+			mode: "speak",
+		});
+		s.send(
+			"delegation.result",
+			{ delegation_id: id, status: "ok", text: "It passed.", mode: "speak" },
+			"r1",
+		);
+		expect(s.socket.of("ack").at(-1)).toEqual({
+			client_event_id: "r1",
+			status: "accepted",
+		});
+		expect(s.socket.of("delegation.closed")[0]?.outcome).toBe("completed");
+		expect(s.upstream.ops).toEqual([]);
+		endUserTurn(s);
+		expect(s.upstream.ops).toEqual([
+			{ op: "delegation", id: "item_1", text: "It passed.", mode: "speak" },
+		]);
+	});
+
+	it("drops everything queued when the session closes", async () => {
+		const { s, id } = await withDelegation();
+		s.send("delegation.result", {
+			delegation_id: id,
+			status: "ok",
+			text: "It passed.",
+			mode: "speak",
+		});
+		await s.registry.closeSession(s.id, "key-1");
+		expect(s.upstream.ops).toEqual([{ op: "close" }]);
+	});
+});
+
+describe("max_open_delegations", () => {
+	function delegate(s: Live, n: number) {
+		s.upstream.signal({
+			kind: "delegation",
+			backendId: `item_${n}`,
+			task: `task ${n}`,
+			turnId: null,
+		});
+	}
+
+	it("holds a third delegation unannounced until a slot frees", async () => {
+		const s = await liveSession();
+		delegate(s, 1);
+		delegate(s, 2);
+		s.clock.advance(1_000);
+		delegate(s, 3);
+		const announced = () => s.socket.of("delegation.requested");
+		expect(announced().map((r) => r.task)).toEqual(["task 1", "task 2"]);
+		expect(s.snapshot().open_delegations).toHaveLength(2);
+		s.clock.advance(2_000);
+		s.send("delegation.result", {
+			delegation_id: announced()[0]?.delegation_id,
+			status: "ok",
+			text: "one",
+			mode: "silent",
+		});
+		expect(announced().map((r) => r.task)).toEqual([
+			"task 1",
+			"task 2",
+			"task 3",
+		]);
+		// Its deadline ran from when it arrived, not from the release.
+		expect(announced()[2]?.deadline_at).toBe(
+			new Date(s.clock.now() + 8_000).toISOString(),
+		);
+		expect(s.socket.types().slice(-3)).toEqual([
+			"ack",
+			"delegation.closed",
+			"delegation.requested",
+		]);
+	});
+
+	it("times a held delegation out without announcing it", async () => {
+		const s = await liveSession();
+		delegate(s, 1);
+		delegate(s, 2);
+		s.clock.advance(1_000);
+		delegate(s, 3);
+		for (const requested of s.socket.of("delegation.requested")) {
+			s.send("delegation.progress", {
+				delegation_id: requested.delegation_id,
+				extend_deadline_ms: 20_000,
+			});
+		}
+		s.clock.advance(10_000);
+		expect(s.socket.of("delegation.requested")).toHaveLength(2);
+		const closed = s.socket.of("delegation.closed");
+		expect(closed).toHaveLength(1);
+		expect(closed[0]?.outcome).toBe("timed_out");
+		expect(s.upstream.ops.at(-1)).toMatchObject({
+			op: "delegation",
+			id: "item_3",
+			mode: "silent",
+		});
 	});
 });

@@ -24,14 +24,22 @@ export interface VoiceTokenSource {
 export interface VoiceQuotaSink {
 	/**
 	 * Called as a call-create is sent, so the server can capture what has to
-	 * predate the request; the returned function receives its response.
+	 * predate the request; the returned function receives its response once
+	 * the body has been read.
 	 */
 	beginCallCreate(accountId: string): VoiceCallCreateObserver;
 }
 
+/** What a call-create response says, without its body. */
+export interface VoiceCallCreateResponse {
+	status: number;
+	headers: Headers;
+	/** `error.code` / `error.type` of a JSON error body, or null for any other body. */
+	error: { code: string | null; type: string | null } | null;
+}
+
 export type VoiceCallCreateObserver = (
-	status: number,
-	headers: Headers,
+	response: VoiceCallCreateResponse,
 ) => void;
 
 export interface VoiceAccountChoice {

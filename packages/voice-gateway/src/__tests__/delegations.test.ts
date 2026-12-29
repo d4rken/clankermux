@@ -10,18 +10,24 @@ let clock: FakeClock;
 let transcripts: TranscriptWindow;
 let emitted: Emitted[];
 let notes: Array<{ backendId: string; text: string; mode: SpeakMode }>;
+let ended: string[];
 let manager: DelegationManager;
 let ids: number;
 
-function make(overrides: Partial<{ defaultDeadlineMs: number }> = {}) {
+function make(
+	overrides: Partial<{ defaultDeadlineMs: number; maxOpen: number }> = {},
+) {
 	manager = new DelegationManager({
 		clock,
 		transcripts,
 		emit: (type, data) => emitted.push({ type, data }),
-		sendNote: (backendId, text, mode) => notes.push({ backendId, text, mode }),
+		sendNote: ({ backendId, text, mode }) =>
+			notes.push({ backendId, text, mode }),
+		ended: (id) => ended.push(id),
 		defaultDeadlineMs: overrides.defaultDeadlineMs ?? 10_000,
 		maxDeadlineMs: 30_000,
 		resultMaxChars: 1_600,
+		maxOpen: overrides.maxOpen ?? 8,
 		newId: () => `del_${++ids}`,
 	});
 }
@@ -31,6 +37,7 @@ beforeEach(() => {
 	transcripts = new TranscriptWindow();
 	emitted = [];
 	notes = [];
+	ended = [];
 	ids = 0;
 	make();
 });
@@ -54,14 +61,12 @@ function userTurn(id: string, text: string) {
 }
 
 describe("TranscriptWindow", () => {
-	it("tracks roles, open user turns and completion", () => {
+	it("tracks roles and completion", () => {
 		transcripts.started("t1", "user", " Hello");
 		expect(transcripts.delta("t1", ", there")).toBe("user");
 		expect(transcripts.delta("unknown", "x")).toBeNull();
-		expect(transcripts.openUserTurns()).toBe(1);
 		expect(transcripts.isDone("t1")).toBe(false);
 		transcripts.done("t1", "user", " Hello, there");
-		expect(transcripts.openUserTurns()).toBe(0);
 		expect(transcripts.isDone("t1")).toBe(true);
 	});
 
@@ -380,6 +385,50 @@ describe("DelegationManager", () => {
 		clock.advance(60_000);
 		expect(requested()).toHaveLength(2);
 		expect(manager.requestedCount).toBe(2);
+	});
+
+	it("reports every outcome to ended() before its delegation.closed", () => {
+		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });
+		manager.cancel({ delegation_id: "del_1" });
+		expect(ended).toEqual(["del_1"]);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_1", outcome: "cancelled" },
+		]);
+	});
+
+	it("holds delegations beyond maxOpen and announces them as slots free", () => {
+		make({ maxOpen: 1 });
+		userTurn("u1", "first words");
+		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: "u1" });
+		manager.onBackendDelegation({ backendId: "i2", task: "b", turnId: "u1" });
+		expect(requested().map((r) => r.task)).toEqual(["a"]);
+		// Commands for a held delegation find nothing: its id is not public yet.
+		expect(manager.progress({ delegation_id: "del_2" })).toMatchObject({
+			ok: false,
+			code: "unknown_delegation",
+		});
+		manager.result({
+			delegation_id: "del_1",
+			status: "ok",
+			text: "done",
+			mode: "silent",
+		});
+		expect(requested().map((r) => r.task)).toEqual(["a", "b"]);
+		expect(requested()[1]?.transcript_complete).toBe(true);
+	});
+
+	it("closeAll closes held delegations session_lost and announces none of them", () => {
+		make({ maxOpen: 1 });
+		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });
+		manager.onBackendDelegation({ backendId: "i2", task: "b", turnId: null });
+		manager.closeAll();
+		expect(requested()).toHaveLength(1);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_1", outcome: "session_lost" },
+			{ delegation_id: "del_2", outcome: "session_lost" },
+		]);
+		manager.onBackendDelegation({ backendId: "i3", task: "c", turnId: null });
+		expect(requested()).toHaveLength(1);
 	});
 
 	it("lists open delegations for the snapshot", () => {

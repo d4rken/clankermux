@@ -138,6 +138,21 @@ describe("translateGptLiveEvent on the recorded first call", () => {
 		});
 	});
 
+	it("names quota and preemption only for a reason that says so", () => {
+		const reason = (raw: unknown) =>
+			(
+				translateGptLiveEvent({ type: "session.closed", reason: raw }) as {
+					reason: string;
+				}
+			).reason;
+		expect(reason("usage_limit_reached")).toBe("quota");
+		expect(reason("USAGE_LIMIT")).toBe("quota");
+		expect(reason("insufficient_quota")).toBe("quota");
+		expect(reason("preempted")).toBe("preempted");
+		expect(reason("limit_maybe")).toBe("other");
+		expect(reason(null)).toBe("other");
+	});
+
 	it("ignores context acks and unknown types", () => {
 		expect(
 			translateGptLiveEvent({

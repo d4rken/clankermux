@@ -1,57 +1,82 @@
 /**
- * Delivery of `context.append` with `mode: "speak"` (contract 9.2): one FIFO
- * per session, held while a user turn is open and released after that turn's
- * `turn.done`.
+ * Delivery of everything the model is asked to voice (contract 9.2): spoken
+ * `context.append`, spoken delegation progress and spoken delegation results
+ * share one FIFO per session. It is held while the user is speaking and
+ * released when that turn's `turn.done` arrives, or once the user's transcript
+ * has been quiet for `SPEAK_HOLD_INACTIVITY_MS`.
  */
 import type { Clock, TimerHandle } from "./clock";
 
 /**
- * The longest a held append waits for the user's turn to end. Transcript
- * events lag the audio and a turn's `turn.done` could be lost, so the queue
- * never holds forever.
+ * How long a hold outlives the user's last transcript event. A `turn.done`
+ * can be lost, and a long turn that is still producing text stays held.
  */
-export const SPEAK_QUEUE_MAX_HOLD_MS = 15_000;
+export const SPEAK_HOLD_INACTIVITY_MS = 3_000;
+
+export type SpeakItem =
+	| { kind: "context"; text: string }
+	| {
+			kind: "progress" | "result";
+			delegationId: string;
+			backendId: string;
+			text: string;
+	  };
 
 export class SpeakQueue {
-	private readonly items: string[] = [];
-	private userTurnOpen = false;
+	private items: SpeakItem[] = [];
+	/** The user turn the queue is held for, or null. */
+	private holdTurnId: string | null = null;
 	private holdTimer: TimerHandle | null = null;
 
 	constructor(
-		private readonly deps: { clock: Clock; send(text: string): void },
+		private readonly deps: { clock: Clock; send(item: SpeakItem): void },
 	) {}
 
 	get held(): boolean {
-		return this.userTurnOpen;
+		return this.holdTurnId !== null;
 	}
 
 	get length(): number {
 		return this.items.length;
 	}
 
-	enqueue(text: string): void {
-		this.items.push(text);
-		if (this.userTurnOpen) this.armHold();
-		else this.flush();
+	enqueue(item: SpeakItem): void {
+		this.items.push(item);
+		if (!this.held) this.flush();
 	}
 
-	setUserTurnOpen(open: boolean): void {
-		this.userTurnOpen = open;
-		if (!open) this.flush();
-		else if (this.items.length > 0) this.armHold();
+	/** User speech in `turnId` (a start or new text): hold, superseding any earlier turn. */
+	userSpeaking(turnId: string): void {
+		this.holdTurnId = turnId;
+		this.disarm();
+		this.holdTimer = this.deps.clock.setTimeout(() => {
+			this.holdTimer = null;
+			this.release();
+		}, SPEAK_HOLD_INACTIVITY_MS);
+	}
+
+	/** A user turn ended; releases the hold only when it is the one held for. */
+	userTurnDone(turnId: string): void {
+		if (this.holdTurnId === turnId) this.release();
+	}
+
+	/** Spoken progress of a delegation that just ended would be stale; its result stays. */
+	dropProgress(delegationId: string): void {
+		this.items = this.items.filter(
+			(item) => item.kind !== "progress" || item.delegationId !== delegationId,
+		);
 	}
 
 	clear(): void {
-		this.items.length = 0;
+		this.items = [];
+		this.holdTurnId = null;
 		this.disarm();
 	}
 
-	private armHold(): void {
-		if (this.holdTimer) return;
-		this.holdTimer = this.deps.clock.setTimeout(() => {
-			this.holdTimer = null;
-			this.flush();
-		}, SPEAK_QUEUE_MAX_HOLD_MS);
+	private release(): void {
+		this.holdTurnId = null;
+		this.disarm();
+		this.flush();
 	}
 
 	private disarm(): void {
@@ -60,7 +85,8 @@ export class SpeakQueue {
 	}
 
 	private flush(): void {
-		this.disarm();
-		for (const text of this.items.splice(0)) this.deps.send(text);
+		const items = this.items;
+		this.items = [];
+		for (const item of items) this.deps.send(item);
 	}
 }

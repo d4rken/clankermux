@@ -48,14 +48,6 @@ export class TranscriptWindow {
 		return this.turns.get(turnId)?.done === true;
 	}
 
-	openUserTurns(): number {
-		let open = 0;
-		for (const turn of this.turns.values()) {
-			if (turn.role === "user" && !turn.done) open++;
-		}
-		return open;
-	}
-
 	/**
 	 * The segments since the last call, newest last, at most 8 segments or
 	 * 2000 characters with the oldest dropped first. `partialTurnId` adds that

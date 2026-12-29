@@ -83,12 +83,17 @@ export function callIdFromLocation(location: string | null): string | null {
 
 const FAILURE_MESSAGE_MAX_CHARS = 200;
 
-/** A refusal body's code and a short message: JSON `error.{code,message}`, `detail`, or the text. */
+/**
+ * A refusal body's code, type and a short message: JSON
+ * `error.{code,type,message}`, `detail`, or the text.
+ */
 export function upstreamFailure(body: string): {
 	code: string | null;
+	type: string | null;
 	message: string;
 } {
 	let code: string | null = null;
+	let type: string | null = null;
 	let message = body.trim();
 	try {
 		const parsed: unknown = JSON.parse(body);
@@ -97,6 +102,9 @@ export function upstreamFailure(body: string): {
 			const detail = isRecord(parsed.detail) ? parsed.detail : null;
 			const c = error.code ?? detail?.code;
 			code = typeof c === "string" ? c : null;
+			if (isRecord(parsed.error) && typeof parsed.error.type === "string") {
+				type = parsed.error.type;
+			}
 			const m =
 				error.message ??
 				(typeof parsed.detail === "string" ? parsed.detail : detail?.message);
@@ -106,5 +114,5 @@ export function upstreamFailure(body: string): {
 		// Plain text, as GPT-Live's own 403 is.
 	}
 	if (message.length === 0) message = "no body";
-	return { code, message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS) };
+	return { code, type, message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS) };
 }

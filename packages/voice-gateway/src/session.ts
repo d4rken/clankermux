@@ -4,6 +4,8 @@
  * timers and the close procedure. Account choice and setup retries belong to
  * the registry.
  */
+
+import { bounded } from "./abort";
 import type {
 	BackendCallIds,
 	BackendSignal,
@@ -11,7 +13,11 @@ import type {
 	VoiceUpstream,
 } from "./backend";
 import type { Clock, TimerHandle } from "./clock";
-import { type CommandOutcome, DelegationManager } from "./delegations";
+import {
+	type CommandOutcome,
+	DelegationManager,
+	type DelegationNote,
+} from "./delegations";
 import type { ControllerSocket, VoiceLog } from "./deps";
 import {
 	DATA_POLICY,
@@ -31,14 +37,15 @@ import {
 	type VoiceWarning,
 	WS_CLOSE,
 } from "./protocol";
+import { redactForLog } from "./redact";
 import { ReplayBuffer } from "./replay-buffer";
-import { SpeakQueue } from "./speak-queue";
+import { type SpeakItem, SpeakQueue } from "./speak-queue";
 import { TranscriptWindow } from "./transcript";
 
 /** Envelopes kept for replay regardless of age: transcript deltas dominate. */
 const REPLAY_MAX_EVENTS = 4_096;
-/** Remembered `client_event_id`s for duplicate detection. */
-const SEEN_CLIENT_IDS_MAX = 1_024;
+/** The furthest ahead a reported usage-limit reset is believed (one week). */
+const USAGE_LIMIT_RESET_MAX_S = 7 * 24 * 60 * 60;
 
 export interface SessionDeps {
 	clock: Clock;
@@ -86,17 +93,26 @@ export class VoiceSession {
 	accountName: string;
 	callId: string | null = null;
 	status: VoiceSessionStatus = "created";
+	/** The backend's model, once `started` named one. */
+	model: string | null = null;
 	startedAt: number | null = null;
 	expiresAt: number | null = null;
 	closedAt: number | null = null;
 	closeReason: VoiceCloseReason | null = null;
+	/** The reason `close()` was first called with, from that moment on. */
+	closingReason: VoiceCloseReason | null = null;
+	/** Epoch ms of the latest usage-limit reset the backend reported, or null. */
+	usageLimitResetAt: number | null = null;
 
 	private seq = 0;
 	private readonly replay: ReplayBuffer;
 	private controller: Controller | null = null;
+	/** Every `client_event_id` of this session; cleared once it is closed. */
 	private readonly seenClientIds = new Set<string>();
 	private upstream: VoiceUpstream | null = null;
 	private upstreamClosed = false;
+	private join: Promise<void> | null = null;
+	private readonly closing = new AbortController();
 	private readonly transcripts = new TranscriptWindow();
 	private readonly delegations: DelegationManager;
 	private readonly speakQueue: SpeakQueue;
@@ -104,7 +120,6 @@ export class VoiceSession {
 	private usageSeconds: number | null = null;
 	private lastUsageEmitAt: number | null = null;
 	private lastUsageLimit: string | null = null;
-	private usageLimitSeen = false;
 	private closedEmitted = false;
 	private deferred: Array<() => void> | null = null;
 	private closePromise: Promise<void> | null = null;
@@ -134,16 +149,17 @@ export class VoiceSession {
 			clock: deps.clock,
 			transcripts: this.transcripts,
 			emit: (type, data) => this.emit(type, data),
-			sendNote: (backendId, text, mode) =>
-				this.upstream?.appendDelegationContext(backendId, text, mode),
+			sendNote: (note) => this.delegationNote(note),
+			ended: (delegationId) => this.speakQueue.dropProgress(delegationId),
 			defaultDeadlineMs: init.config.delegation.defaultDeadlineMs,
 			maxDeadlineMs: init.config.delegation.maxDeadlineMs,
 			resultMaxChars: init.limits.delegation_result_max_chars,
+			maxOpen: deps.backend.capabilities.max_open_delegations,
 			newId: () => deps.newId("del"),
 		});
 		this.speakQueue = new SpeakQueue({
 			clock: deps.clock,
-			send: (text) => this.upstream?.appendSessionContext(text, "speak"),
+			send: (item) => this.speak(item),
 		});
 		this.arm("setup", init.limits.setup_timeout_s * 1000, () => {
 			if (this.status === "created" || this.status === "connecting") {
@@ -159,6 +175,11 @@ export class VoiceSession {
 
 	get isClosing(): boolean {
 		return this.closePromise !== null;
+	}
+
+	/** Aborts the moment the session starts closing; setup work in flight ends with it. */
+	get closingSignal(): AbortSignal {
+		return this.closing.signal;
 	}
 
 	get delegationCount(): number {
@@ -188,13 +209,23 @@ export class VoiceSession {
 		this.arm("setup", this.limits.setup_timeout_s * 1000, () => {
 			if (this.status === "connecting") void this.close("setup_timeout");
 		});
-		void this.joinUpstream(callId);
+		this.join = this.joinUpstream(callId);
 	}
 
+	/**
+	 * Owned by the session: a close aborts it and waits for it, so a join that
+	 * lands late is hung up before the account is released. It never waits on
+	 * `close()` itself.
+	 */
 	private async joinUpstream(callId: string): Promise<void> {
 		const result = await this.deps.backend
 			.attach(
-				{ accountId: this.accountId, callId, ids: this.ids },
+				{
+					accountId: this.accountId,
+					callId,
+					ids: this.ids,
+					signal: this.closing.signal,
+				},
 				{
 					onSignal: (signal) => this.onSignal(signal),
 					onDisconnect: (info) => this.onUpstreamDisconnect(info),
@@ -202,11 +233,12 @@ export class VoiceSession {
 			)
 			.catch((error: unknown) => ({
 				ok: false as const,
-				message: String(error),
+				message: redactForLog(error),
 			}));
 		if (!result.ok) {
+			if (this.isClosing) return;
 			this.deps.log.warn(`voice ${this.id}: upstream join failed`, {
-				message: result.message,
+				message: redactForLog(result.message),
 			});
 			void this.close("backend_error");
 			return;
@@ -288,7 +320,20 @@ export class VoiceSession {
 			});
 			return;
 		}
-		this.rememberClientId(command.client_event_id);
+		// Past the budget an id could not be remembered, so a retransmission
+		// would run again: only session.close still gets through.
+		if (
+			this.seenClientIds.size >= GATEWAY_BOUNDS.commandBudget &&
+			command.type !== "session.close"
+		) {
+			this.ack(command.client_event_id, {
+				ok: false,
+				code: "command_budget_exhausted",
+				message: `this session has used its ${GATEWAY_BOUNDS.commandBudget} commands; only session.close is accepted`,
+			});
+			return;
+		}
+		this.seenClientIds.add(command.client_event_id);
 		if (this.isClosing) {
 			this.ack(command.client_event_id, {
 				ok: false,
@@ -390,9 +435,39 @@ export class VoiceSession {
 		}
 		const live = this.requireUpstream();
 		if (live) return live;
-		if (mode === "speak") this.speakQueue.enqueue(text);
+		if (mode === "speak") this.speakQueue.enqueue({ kind: "context", text });
 		else this.upstream?.appendSessionContext(text, "silent");
 		return { ok: true };
+	}
+
+	/** Spoken progress and results wait in the speak queue; every other note goes at once. */
+	private delegationNote(note: DelegationNote): void {
+		if (note.mode === "speak" && note.kind !== "notice") {
+			this.speakQueue.enqueue({
+				kind: note.kind,
+				delegationId: note.delegationId,
+				backendId: note.backendId,
+				text: note.text,
+			});
+			return;
+		}
+		this.upstream?.appendDelegationContext(
+			note.backendId,
+			note.text,
+			note.mode,
+		);
+	}
+
+	private speak(item: SpeakItem): void {
+		if (item.kind === "context") {
+			this.upstream?.appendSessionContext(item.text, "speak");
+		} else {
+			this.upstream?.appendDelegationContext(
+				item.backendId,
+				item.text,
+				"speak",
+			);
+		}
 	}
 
 	private requireUpstream(): CommandOutcome | null {
@@ -417,21 +492,13 @@ export class VoiceSession {
 		});
 	}
 
-	private rememberClientId(id: string): void {
-		this.seenClientIds.add(id);
-		if (this.seenClientIds.size > SEEN_CLIENT_IDS_MAX) {
-			const oldest = this.seenClientIds.values().next().value;
-			if (oldest !== undefined) this.seenClientIds.delete(oldest);
-		}
-	}
-
 	// -------------------------------------------------------------- upstream
 
 	private onSignal(signal: BackendSignal): void {
 		if (this.closedEmitted) return;
 		switch (signal.kind) {
 			case "started":
-				this.onStarted(signal.expiresAt);
+				this.onStarted(signal.expiresAt, signal.model);
 				return;
 			case "turn.started":
 				this.activity();
@@ -444,7 +511,7 @@ export class VoiceSession {
 						text: signal.text,
 					});
 				}
-				this.syncSpeakHold();
+				if (signal.role === "user") this.speakQueue.userSpeaking(signal.turnId);
 				return;
 			case "turn.delta": {
 				this.activity();
@@ -456,6 +523,9 @@ export class VoiceSession {
 						segment_id: signal.turnId,
 						text: signal.text,
 					});
+				}
+				if (role === "user" && !this.transcripts.isDone(signal.turnId)) {
+					this.speakQueue.userSpeaking(signal.turnId);
 				}
 				return;
 			}
@@ -476,7 +546,7 @@ export class VoiceSession {
 					interrupted: false,
 				});
 				this.delegations.onTurnDone(signal.turnId);
-				this.syncSpeakHold();
+				if (signal.role === "user") this.speakQueue.userTurnDone(signal.turnId);
 				return;
 			case "transcript.activity":
 				this.activity();
@@ -507,11 +577,15 @@ export class VoiceSession {
 		}
 	}
 
-	private onStarted(backendExpiresAt: number | null): void {
+	private onStarted(
+		backendExpiresAt: number | null,
+		model: string | null,
+	): void {
 		if (this.status !== "connecting") return;
 		const now = this.deps.clock.now();
 		this.status = "live";
 		this.startedAt = now;
+		this.model = model;
 		this.disarm("setup");
 		const durationEnd = now + this.limits.max_duration_s * 1000;
 		const backendFirst =
@@ -523,7 +597,7 @@ export class VoiceSession {
 			: "max_duration";
 		this.emit("session.started", {
 			backend: this.deps.backend.name,
-			model: null,
+			model,
 			capabilities: { ...this.deps.backend.capabilities },
 			limits: { ...this.limits },
 			data_policy: { ...DATA_POLICY },
@@ -552,7 +626,17 @@ export class VoiceSession {
 	): void {
 		this.usageSeconds = totalSeconds;
 		if (limit) {
-			this.usageLimitSeen = true;
+			const reset = limit.resetSeconds;
+			// Stored as an instant now: the same reset_seconds read at the close
+			// would be stale by however long the call ran on.
+			if (
+				reset !== null &&
+				Number.isFinite(reset) &&
+				reset > 0 &&
+				reset <= USAGE_LIMIT_RESET_MAX_S
+			) {
+				this.usageLimitResetAt = this.deps.clock.now() + reset * 1000;
+			}
 			const key = JSON.stringify(limit);
 			if (key !== this.lastUsageLimit) {
 				this.lastUsageLimit = key;
@@ -597,9 +681,11 @@ export class VoiceSession {
 		const reason: VoiceCloseReason =
 			signal.reason === "expired"
 				? "backend_expired"
-				: signal.reason === "other" && this.usageLimitSeen
+				: signal.reason === "quota"
 					? "quota_exhausted"
-					: "backend_error";
+					: signal.reason === "preempted"
+						? "account_preempted"
+						: "backend_error";
 		if (signal.reason !== "client_request") {
 			this.deps.log.info(`voice ${this.id}: backend closed the call`, {
 				reason: signal.rawReason,
@@ -620,10 +706,6 @@ export class VoiceSession {
 			info,
 		);
 		void this.close("backend_error");
-	}
-
-	private syncSpeakHold(): void {
-		this.speakQueue.setUserTurnOpen(this.transcripts.openUserTurns() > 0);
 	}
 
 	// ---------------------------------------------------------------- timers
@@ -659,13 +741,17 @@ export class VoiceSession {
 	// ----------------------------------------------------------------- close
 
 	/**
-	 * End the session. Idempotent: every call returns the same promise. The
-	 * backend is asked to close and given up to 5 s for its final usage;
-	 * open delegations close `session_lost`; `session.closed` is the last
-	 * event; then the controller socket closes with 1000.
+	 * End the session. Idempotent: every call returns the same promise. Open
+	 * delegations close `session_lost` at once; a pending join is cancelled
+	 * and awaited; the backend is asked to close and given up to 5 s for its
+	 * final usage; `session.closed` is the last event; then the controller
+	 * socket closes with 1000.
 	 */
 	close(reason: VoiceCloseReason): Promise<void> {
-		this.closePromise ??= this.runClose(reason);
+		if (!this.closePromise) {
+			this.closingReason = reason;
+			this.closePromise = this.runClose(reason);
+		}
 		return this.closePromise;
 	}
 
@@ -673,6 +759,15 @@ export class VoiceSession {
 		this.status = "closing";
 		for (const name of [...this.timers.keys()]) this.disarm(name);
 		this.speakQueue.clear();
+		this.delegations.closeAll();
+		this.closing.abort();
+		if (this.join) {
+			await bounded(
+				this.deps.clock,
+				this.join,
+				GATEWAY_BOUNDS.finalUsageWaitMs,
+			);
+		}
 		const upstream = this.upstream;
 		if (upstream && !this.upstreamClosed) {
 			await new Promise<void>((resolve) => {
@@ -688,7 +783,6 @@ export class VoiceSession {
 				upstream.requestClose();
 			});
 		}
-		this.delegations.closeAll();
 		const now = this.deps.clock.now();
 		this.status = "closed";
 		this.closedAt = now;
@@ -704,6 +798,7 @@ export class VoiceSession {
 		controller?.socket.close(WS_CLOSE.normal, "session closed");
 		this.upstream?.disconnect();
 		this.upstream = null;
+		this.seenClientIds.clear();
 		this.deps.onClosed(this);
 	}
 
@@ -723,7 +818,7 @@ export class VoiceSession {
 			session_id: this.id,
 			status: this.status,
 			backend: this.deps.backend.name,
-			model: null,
+			model: this.model,
 			created_at: iso(this.createdAt),
 			started_at: this.startedAt === null ? null : iso(this.startedAt),
 			expires_at: this.expiresAt === null ? null : iso(this.expiresAt),

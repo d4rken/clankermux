@@ -46,8 +46,11 @@ class Tokens implements VoiceTokenSource {
 	]);
 	readonly onRefresh = new Map<string, string>();
 	readonly refreshes: string[] = [];
+	/** Token reads that never answer, by account. */
+	readonly hang = new Set<string>();
 
 	async getAccessToken(accountId: string): Promise<string> {
+		if (this.hang.has(accountId)) return new Promise(() => {});
 		const token = this.current.get(accountId);
 		if (!token) throw new Error(`no token for ${accountId}`);
 		return token;
@@ -67,7 +70,12 @@ class Tokens implements VoiceTokenSource {
 let mock: MockGptLive;
 let clock: FakeClock;
 let tokens: Tokens;
-let quota: Array<{ accountId: string; status: number; primary: string | null }>;
+let quota: Array<{
+	accountId: string;
+	status: number;
+	primary: string | null;
+	error: { code: string | null; type: string | null } | null;
+}>;
 let registry: VoiceRegistry;
 let recorder: ReturnType<typeof recordingRecorder>;
 
@@ -80,11 +88,12 @@ beforeEach(() => {
 	const backend = new GptLiveBackend({
 		tokens,
 		quota: {
-			beginCallCreate: (accountId) => (status, headers) =>
+			beginCallCreate: (accountId) => (response) =>
 				quota.push({
 					accountId,
-					status,
-					primary: headers.get("x-codex-primary-used-percent"),
+					status: response.status,
+					primary: response.headers.get("x-codex-primary-used-percent"),
+					error: response.error,
 				}),
 		},
 		callsBaseUrl: mock.callsBaseUrl,
@@ -167,7 +176,9 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		expect(request?.headers.get("authorization")).toBe(
 			`Bearer ${tokens.current.get("a")}`,
 		);
-		expect(quota).toEqual([{ accountId: "a", status: 201, primary: "12" }]);
+		expect(quota).toEqual([
+			{ accountId: "a", status: 201, primary: "12", error: null },
+		]);
 
 		// The control socket joins with the call id and sends nothing on join.
 		await waitFor(() => mock.connected("rtc_test"), "sideband join");
@@ -397,7 +408,7 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		]);
 	});
 
-	it("answers 502 backend_rejected with the upstream status when every account refuses", async () => {
+	it("answers 502 backend_rejected with the upstream status, not the provider's text, when every account refuses", async () => {
 		mock.callStatus.set(tokens.current.get("a") as string, 403);
 		mock.callStatus.set(tokens.current.get("b") as string, 403);
 		const call = await startCall();
@@ -405,10 +416,144 @@ describe("GPT-Live backend against a loopback upstream", () => {
 			type: "error",
 			error: {
 				type: "backend_rejected",
-				message: "the backend refused the call: Voice session access denied",
+				message: "the provider refused the call",
 				upstream_status: 403,
 			},
 		});
+	});
+
+	it("hangs up a 2xx whose body is not an SDP answer and moves on", async () => {
+		mock.callReply.set(
+			tokens.current.get("a") as string,
+			() =>
+				new Response("   ", {
+					status: 201,
+					headers: { location: "/v1/realtime/calls/rtc_blank" },
+				}),
+		);
+		const call = await startCall();
+		expect(call.answer.ok).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		await waitFor(
+			() =>
+				mock
+					.sent("rtc_blank")
+					.some((e) => (e as { type: string }).type === "session.close"),
+			"orphan hang-up",
+		);
+		expect(registry.voiceCooldowns().size).toBe(0);
+	});
+
+	it("answers 400 to an offer the provider refused and tries no other account", async () => {
+		mock.callReply.set(tokens.current.get("a") as string, () =>
+			Response.json(
+				{ error: { code: "invalid_sdp", message: "bad offer from 10.0.0.1" } },
+				{ status: 400 },
+			),
+		);
+		const call = await startCall();
+		expect(!call.answer.ok && call.answer.error.body()).toEqual({
+			type: "error",
+			error: {
+				type: "invalid_request",
+				message: "the provider refused the SDP offer",
+				upstream_status: 400,
+			},
+		});
+		expect(mock.calls).toHaveLength(1);
+		expect(registry.voiceCooldowns().size).toBe(0);
+	});
+
+	for (const envelope of [
+		{ error: { code: "usage_not_included" } },
+		{ error: { type: "usage_not_included" } },
+	]) {
+		it(`hands a 429's error evidence (${JSON.stringify(envelope)}) to the quota sink and moves on without a voice cooldown`, async () => {
+			mock.callReply.set(tokens.current.get("a") as string, () =>
+				Response.json(envelope, { status: 429 }),
+			);
+			const call = await startCall();
+			expect(call.answer.ok).toBe(true);
+			expect(quota[0]).toEqual({
+				accountId: "a",
+				status: 429,
+				primary: null,
+				error: {
+					code: envelope.error.code ?? null,
+					type: envelope.error.type ?? null,
+				},
+			});
+			expect(registry.voiceCooldowns().size).toBe(0);
+		});
+	}
+
+	it("treats a 404 as unavailable: the next account, no cooldown", async () => {
+		mock.callReply.set(
+			tokens.current.get("a") as string,
+			() => new Response("not here", { status: 404 }),
+		);
+		const call = await startCall();
+		expect(call.answer.ok).toBe(true);
+		expect(registry.voiceCooldowns().size).toBe(0);
+	});
+
+	it("ends a setup stuck on a token read at the deadline, before any POST", async () => {
+		tokens.hang.add("a");
+		const created = await registry.createSession({
+			apiKeyId: "key-1",
+			body: createBody({ controller_grace_s: 120 }),
+			baseUrl: BASE_URL,
+		});
+		if (!created.ok) throw new Error(created.error.message);
+		const socket = new FakeSocket();
+		registry.attachController(created.value.session_id, "key-1", socket);
+		const pending = registry.offer(
+			created.value.session_id,
+			{ kind: "api_key", apiKeyId: "key-1" },
+			"v=0\r\noffer\r\n",
+		);
+		await settle();
+		clock.advance(30_000);
+		const answer = await pending;
+		expect(!answer.ok && answer.error.status).toBe(503);
+		expect(mock.calls).toHaveLength(0);
+		await waitFor(() => socket.closed !== null, "close");
+		expect(socket.of("session.closed")[0]?.reason).toBe("setup_timeout");
+	});
+
+	it("sends no second POST after the deadline, even when the 401 refresh comes back", async () => {
+		const stale = tokens.current.get("a") as string;
+		mock.callStatus.set(stale, 401);
+		let refreshed: (token: string | null) => void = () => {};
+		tokens.refreshAfter401 = (accountId) => {
+			tokens.refreshes.push(accountId);
+			return new Promise((r) => {
+				refreshed = r;
+			});
+		};
+		const created = await registry.createSession({
+			apiKeyId: "key-1",
+			body: createBody(),
+			baseUrl: BASE_URL,
+		});
+		if (!created.ok) throw new Error(created.error.message);
+		registry.attachController(
+			created.value.session_id,
+			"key-1",
+			new FakeSocket(),
+		);
+		const pending = registry.offer(
+			created.value.session_id,
+			{ kind: "api_key", apiKeyId: "key-1" },
+			"v=0\r\noffer\r\n",
+		);
+		await waitFor(() => tokens.refreshes.length === 1, "refresh");
+		clock.advance(30_000);
+		refreshed(jwt("ws-a", "2"));
+		const answer = await pending;
+		expect(answer.ok).toBe(false);
+		await settle();
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("refreshes once on a 401 and retries with the new token", async () => {

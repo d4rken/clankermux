@@ -50,6 +50,8 @@ export class MockGptLive {
 	readonly received = new Map<string, unknown[]>();
 	/** Per-token call-create answer; unlisted tokens get 201. */
 	readonly callStatus = new Map<string, 401 | 403 | 500>();
+	/** Per-token call-create response, ahead of `callStatus`; `rtc_test_n` is the n-th call. */
+	readonly callReply = new Map<string, (n: number) => Response>();
 	/** Upgrades still to refuse with 404, per call id. */
 	readonly join404 = new Map<string, number>();
 	/** Added to every answered call-create, after the quota headers. */
@@ -157,6 +159,8 @@ export class MockGptLive {
 				body: (await req.json()) as MockCallRequest["body"],
 				token,
 			});
+			const reply = this.callReply.get(token);
+			if (reply) return reply(++this.callN);
 			const status = this.callStatus.get(token);
 			if (status === 403) {
 				return new Response("Voice session access denied", {

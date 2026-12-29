@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { FakeClock } from "../clock";
 import { ReplayBuffer } from "../replay-buffer";
-import { SPEAK_QUEUE_MAX_HOLD_MS, SpeakQueue } from "../speak-queue";
+import {
+	SPEAK_HOLD_INACTIVITY_MS,
+	type SpeakItem,
+	SpeakQueue,
+} from "../speak-queue";
 
 let clock: FakeClock;
 let sent: string[];
@@ -10,48 +14,72 @@ let queue: SpeakQueue;
 beforeEach(() => {
 	clock = new FakeClock();
 	sent = [];
-	queue = new SpeakQueue({ clock, send: (text) => sent.push(text) });
+	queue = new SpeakQueue({ clock, send: (item) => sent.push(item.text) });
+});
+
+const context = (text: string): SpeakItem => ({ kind: "context", text });
+const progress = (delegationId: string, text: string): SpeakItem => ({
+	kind: "progress",
+	delegationId,
+	backendId: `item_${delegationId}`,
+	text,
+});
+const result = (delegationId: string, text: string): SpeakItem => ({
+	kind: "result",
+	delegationId,
+	backendId: `item_${delegationId}`,
+	text,
 });
 
 describe("SpeakQueue", () => {
-	it("sends at once when no user turn is open", () => {
-		queue.enqueue("one");
-		queue.enqueue("two");
+	it("sends at once when the user is not speaking", () => {
+		queue.enqueue(context("one"));
+		queue.enqueue(context("two"));
 		expect(sent).toEqual(["one", "two"]);
 		expect(queue.length).toBe(0);
 	});
 
-	it("holds while a user turn is open and releases in order after it ends", () => {
-		queue.setUserTurnOpen(true);
-		queue.enqueue("one");
-		queue.enqueue("two");
+	it("holds while the user speaks and releases in order after that turn ends", () => {
+		queue.userSpeaking("u1");
+		queue.enqueue(context("one"));
+		queue.enqueue(progress("d1", "two"));
 		expect(sent).toEqual([]);
 		expect(queue.held).toBe(true);
 		expect(queue.length).toBe(2);
-		queue.setUserTurnOpen(false);
+		queue.userTurnDone("u0");
+		expect(sent).toEqual([]);
+		queue.userTurnDone("u1");
 		expect(sent).toEqual(["one", "two"]);
-		queue.enqueue("three");
+		queue.enqueue(context("three"));
 		expect(sent).toEqual(["one", "two", "three"]);
 	});
 
-	it("releases anyway after the hold cap when a turn never ends", () => {
-		queue.setUserTurnOpen(true);
-		queue.enqueue("one");
-		clock.advance(SPEAK_QUEUE_MAX_HOLD_MS - 1);
+	it("releases after the user's transcript is quiet, and a new speech event restarts that wait", () => {
+		queue.userSpeaking("u1");
+		queue.enqueue(context("one"));
+		clock.advance(SPEAK_HOLD_INACTIVITY_MS - 1);
+		queue.userSpeaking("u1");
+		clock.advance(SPEAK_HOLD_INACTIVITY_MS - 1);
 		expect(sent).toEqual([]);
 		clock.advance(1);
 		expect(sent).toEqual(["one"]);
-		queue.enqueue("two");
-		expect(sent).toEqual(["one"]);
-		clock.advance(SPEAK_QUEUE_MAX_HOLD_MS);
-		expect(sent).toEqual(["one", "two"]);
+		expect(queue.held).toBe(false);
+	});
+
+	it("drops a delegation's queued progress but keeps its result", () => {
+		queue.userSpeaking("u1");
+		queue.enqueue(progress("d1", "p1"));
+		queue.enqueue(progress("d2", "p2"));
+		queue.enqueue(result("d1", "r1"));
+		queue.dropProgress("d1");
+		queue.userTurnDone("u1");
+		expect(sent).toEqual(["p2", "r1"]);
 	});
 
 	it("clear drops held items and their timer", () => {
-		queue.setUserTurnOpen(true);
-		queue.enqueue("one");
+		queue.userSpeaking("u1");
+		queue.enqueue(context("one"));
 		queue.clear();
-		queue.setUserTurnOpen(false);
 		clock.advance(60_000);
 		expect(sent).toEqual([]);
 		expect(clock.pending).toBe(0);

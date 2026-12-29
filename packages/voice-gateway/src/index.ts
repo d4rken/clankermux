@@ -4,6 +4,7 @@ export type {
 	BackendCallIds,
 	BackendHandlers,
 	BackendSignal,
+	CreateCallFailure,
 	CreateCallInput,
 	CreateCallResult,
 	UsageLimitSignal,
@@ -28,6 +29,7 @@ export type {
 	VoiceAccountPicker,
 	VoiceAccountPickResult,
 	VoiceCallCreateObserver,
+	VoiceCallCreateResponse,
 	VoiceLog,
 	VoiceQuotaSink,
 	VoiceSessionCreatedRow,
@@ -50,6 +52,7 @@ export {
 export {
 	type CreateSessionInput,
 	VOICE_COOLDOWN_MS,
+	VOICE_PREEMPTED_COOLDOWN_MS,
 	VoiceRegistry,
 	type VoiceRegistryOptions,
 	type VoiceResult,
