@@ -576,6 +576,37 @@ describe("speak queue and commands", () => {
 		]);
 	});
 
+	it("a late delta of a superseded user turn does not take the hold from the newer one", async () => {
+		const s = await liveSession();
+		for (const turnId of ["u1", "u2"]) {
+			s.upstream.signal({
+				kind: "turn.started",
+				turnId,
+				role: "user",
+				text: " A",
+			});
+		}
+		s.send("context.append", { text: "Held.", mode: "speak" });
+		s.upstream.signal({ kind: "turn.delta", turnId: "u1", text: " late" });
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u1",
+			role: "user",
+			text: " A late",
+		});
+		// u2 is still the turn being spoken.
+		expect(s.upstream.ops).toEqual([]);
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId: "u2",
+			role: "user",
+			text: " A",
+		});
+		expect(s.upstream.ops).toEqual([
+			{ op: "session", text: "Held.", mode: "speak" },
+		]);
+	});
+
 	it("validates context.append", async () => {
 		const s = await liveSession();
 		s.send("context.append", { text: "x".repeat(1601), mode: "speak" }, "big");

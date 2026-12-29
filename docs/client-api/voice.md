@@ -284,7 +284,10 @@ requested ──(progress)*──► exactly one of: completed | cancelled | tim
 - `speak` appends, progress and results share one queue and reach the model
   in the order sent. `silent` ones go at once.
 - The queue is held while the user is speaking. It is released after that
-  turn's `turn.done`, or once 3 s pass with no new user transcript.
+  turn's `turn.done`, or once 3 s pass with no new user transcript. Only the
+  latest user turn holds it; late text of an earlier turn changes nothing.
+- There is no upper bound on the hold: while the user keeps talking, queued
+  items keep waiting.
 - Queued `speak` progress of a delegation that closes is dropped; its queued
   result is kept.
 - The model decides when to voice them and words them itself. `best_effort`

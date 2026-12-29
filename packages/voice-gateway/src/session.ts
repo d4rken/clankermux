@@ -530,7 +530,9 @@ export class VoiceSession {
 						text: signal.text,
 					});
 				}
-				if (signal.role === "user") this.speakQueue.userSpeaking(signal.turnId);
+				if (signal.role === "user") {
+					this.speakQueue.userTurnStarted(signal.turnId);
+				}
 				return;
 			case "turn.delta": {
 				this.activity();

@@ -1,9 +1,10 @@
 /**
  * Delivery of everything the model is asked to voice (contract 9.2): spoken
  * `context.append`, spoken delegation progress and spoken delegation results
- * share one FIFO per session. It is held while the user is speaking and
- * released when that turn's `turn.done` arrives, or once the user's transcript
- * has been quiet for `SPEAK_HOLD_INACTIVITY_MS`.
+ * share one FIFO per session. It is held while the user is speaking in the
+ * latest user turn and released when that turn's `turn.done` arrives, or once
+ * its transcript has been quiet for `SPEAK_HOLD_INACTIVITY_MS`. There is no
+ * absolute bound: a user who keeps talking keeps the queue held.
  */
 import type { Clock, TimerHandle } from "./clock";
 
@@ -26,6 +27,8 @@ export class SpeakQueue {
 	private items: SpeakItem[] = [];
 	/** The user turn the queue is held for, or null. */
 	private holdTurnId: string | null = null;
+	/** The most recently started user turn; speech in any other is stale. */
+	private latestTurnId: string | null = null;
 	private holdTimer: TimerHandle | null = null;
 
 	constructor(
@@ -45,8 +48,18 @@ export class SpeakQueue {
 		if (!this.held) this.flush();
 	}
 
-	/** User speech in `turnId` (a start or new text): hold, superseding any earlier turn. */
+	/** A user turn started: hold for it, superseding any earlier turn. */
+	userTurnStarted(turnId: string): void {
+		this.latestTurnId = turnId;
+		this.hold(turnId);
+	}
+
+	/** New user text in `turnId`: holds again only while it is the latest turn. */
 	userSpeaking(turnId: string): void {
+		if (turnId === this.latestTurnId) this.hold(turnId);
+	}
+
+	private hold(turnId: string): void {
 		this.holdTurnId = turnId;
 		this.disarm();
 		this.holdTimer = this.deps.clock.setTimeout(() => {

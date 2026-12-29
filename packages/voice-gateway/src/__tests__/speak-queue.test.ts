@@ -40,7 +40,7 @@ describe("SpeakQueue", () => {
 	});
 
 	it("holds while the user speaks and releases in order after that turn ends", () => {
-		queue.userSpeaking("u1");
+		queue.userTurnStarted("u1");
 		queue.enqueue(context("one"));
 		queue.enqueue(progress("d1", "two"));
 		expect(sent).toEqual([]);
@@ -55,7 +55,7 @@ describe("SpeakQueue", () => {
 	});
 
 	it("releases after the user's transcript is quiet, and a new speech event restarts that wait", () => {
-		queue.userSpeaking("u1");
+		queue.userTurnStarted("u1");
 		queue.enqueue(context("one"));
 		clock.advance(SPEAK_HOLD_INACTIVITY_MS - 1);
 		queue.userSpeaking("u1");
@@ -66,8 +66,23 @@ describe("SpeakQueue", () => {
 		expect(queue.held).toBe(false);
 	});
 
-	it("drops a delegation's queued progress but keeps its result", () => {
+	it("ignores speech in a turn that a newer user turn superseded", () => {
+		queue.userTurnStarted("u1");
+		queue.userTurnStarted("u2");
+		queue.enqueue(context("one"));
 		queue.userSpeaking("u1");
+		queue.userTurnDone("u1");
+		expect(sent).toEqual([]);
+		// u1's late text did not restart the inactivity wait either.
+		clock.advance(SPEAK_HOLD_INACTIVITY_MS);
+		expect(sent).toEqual(["one"]);
+		queue.userSpeaking("u1");
+		queue.enqueue(context("two"));
+		expect(sent).toEqual(["one", "two"]);
+	});
+
+	it("drops a delegation's queued progress but keeps its result", () => {
+		queue.userTurnStarted("u1");
 		queue.enqueue(progress("d1", "p1"));
 		queue.enqueue(progress("d2", "p2"));
 		queue.enqueue(result("d1", "r1"));
@@ -77,7 +92,7 @@ describe("SpeakQueue", () => {
 	});
 
 	it("clear drops held items and their timer", () => {
-		queue.userSpeaking("u1");
+		queue.userTurnStarted("u1");
 		queue.enqueue(context("one"));
 		queue.clear();
 		clock.advance(60_000);
