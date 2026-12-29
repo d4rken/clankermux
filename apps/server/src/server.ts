@@ -34,6 +34,7 @@ import {
 import {
 	APIRouter,
 	AuthService,
+	admitSseStreams,
 	ClientRouter,
 	closeAllSseStreams,
 	issueSetupCodeAtStartup,
@@ -42,6 +43,7 @@ import {
 	refreshOpenRouterAccountsOnStartup,
 	SessionAuthService,
 	SetupCodeService,
+	stopAdmittingSseStreams,
 	terminateAnalyticsWorker,
 } from "@clankermux/http-api";
 import { LeastUsedStrategy, SessionStrategy } from "@clankermux/load-balancer";
@@ -167,6 +169,7 @@ import {
 	runHourlyRetentionMaintenance,
 	runStartupRetentionCleanup,
 } from "./retention-maintenance";
+import { createServingStopper } from "./serving-stop";
 import { SubscriptionPaymentRecorder } from "./subscription-payment-recorder";
 import {
 	startUsagePollingFor,
@@ -315,9 +318,6 @@ function serveDashboardFile(
 
 // Module-level server instance
 let serverInstance: ReturnType<typeof serve> | null = null;
-/** One per `serve()`: a stop handle stops only the server it was returned with. */
-let serverGeneration = 0;
-let servingStop: { generation: number; done: Promise<void> } | null = null;
 let registeredServerId: string | null = null;
 let stopOAuthCleanupJob: (() => void) | null = null;
 let stopManagementSessionSweepJob: (() => void) | null = null;
@@ -343,6 +343,24 @@ let quotaDriftScheduler: QuotaDriftScheduler | null = null;
 let affinityPinPersistence: AffinityPinPersistence | null = null;
 let sdkBridge: SdkBridgeWiring | null = null;
 let voiceGateway: VoiceGateway | null = null;
+
+/** One per `serve()`: a stop handle stops only the server it was returned with. */
+const servingStopper = createServingStopper(() => ({
+	stopAdmittingSse: stopAdmittingSseStreams,
+	closeSseStreams: closeAllSseStreams,
+	shutdownVoice: () => {
+		const voice = voiceGateway;
+		voiceGateway = null;
+		return voice ? voice.shutdown() : null;
+	},
+	beginBridgeShutdown: () => sdkBridge?.beginShutdown(),
+	drainHttp,
+	log: {
+		info: (message) => console.log(message),
+		warn: (message, error) => console.warn(message, error),
+	},
+}));
+
 let strategyGeneration = 0;
 let memoryMonitorInterval: Timer | null = null;
 // Track usage polling retry timeouts for cleanup
@@ -649,10 +667,9 @@ export default async function startServer(options?: {
 		if (typeof existingPort !== "number") {
 			throw new Error("Server instance has no valid port");
 		}
-		const generation = serverGeneration;
 		return {
 			port: existingPort,
-			stop: () => stopServing(generation),
+			stop: servingStopper.handle(servingStopper.generation),
 		};
 	}
 
@@ -1609,7 +1626,8 @@ export default async function startServer(options?: {
 		};
 
 		serverInstance = serve(serverConfig);
-		serverGeneration++;
+		servingStopper.begin();
+		admitSseStreams();
 		// Make the live Server reachable from the proxy for idle-timer re-arming.
 		// The fetch handler also assigns this per-request (covers the type), but
 		// stashing it here too keeps non-request callers (e.g. schedulers driving
@@ -2031,63 +2049,13 @@ Available endpoints:
 		throw new Error("Server instance has no valid port");
 	}
 
-	const generation = serverGeneration;
 	return {
 		port: serverPort,
-		stop: () => stopServing(generation),
+		stop: servingStopper.handle(servingStopper.generation),
 	};
 }
 
-/**
- * Stops serving for one server generation, shared by the signal path and the
- * programmatic `stop()`. Idempotent per generation, and a handle from an
- * earlier server never stops a later one. Every step runs even when an
- * earlier one throws, so the HTTP drain is always attempted.
- */
-function stopServing(generation: number): Promise<void> {
-	if (servingStop?.generation === generation) return servingStop.done;
-	if (generation !== serverGeneration) return Promise.resolve();
-	const done = runStopServing();
-	servingStop = { generation, done };
-	return done;
-}
-
-async function runStopServing(): Promise<void> {
-	// Endless dashboard SSE streams (requests/logs heartbeats) would hold
-	// the drain below until the watchdog; close them proactively —
-	// EventSource auto-reconnects through the front proxy once we're back.
-	const closedSseStreams = closeAllSseStreams();
-	if (closedSseStreams > 0) {
-		console.log(
-			`Closed ${closedSseStreams} dashboard SSE stream(s) before drain`,
-		);
-	}
-
-	// Live voice calls end now: each controller gets `session.closed` and a
-	// 1000 close, and each upstream call is hung up, so no WebSocket holds
-	// the drain below. The session rows are written before it starts.
-	if (voiceGateway) {
-		const voice = voiceGateway;
-		voiceGateway = null;
-		try {
-			await voice.shutdown();
-		} catch (err) {
-			console.warn("⚠️ Voice gateway shutdown threw:", err);
-		}
-	}
-
-	// No new bridged turns from here on. Parked ones are released: their
-	// sessions wait on disk and the client's tool results resume them after
-	// the restart (one that cannot be released ends now). Turns still
-	// running finish during the drain, and any that park then are released
-	// too; their Claude Code model calls use the bridge's own loopback
-	// listener.
-	try {
-		sdkBridge?.beginShutdown();
-	} catch (err) {
-		console.warn("⚠️ SDK bridge beginShutdown threw:", err);
-	}
-
+async function drainHttp(): Promise<void> {
 	// Stop accepting new connections and wait for in-flight HTTP requests
 	// (including streaming responses) to complete. stop() without args is
 	// Bun's graceful variant; stop(true) would force-close active conns.
@@ -2306,7 +2274,7 @@ async function handleGracefulShutdown(signal: string) {
 		usageCache.clear(); // Stop all usage polling
 
 		// SSE streams, voice calls, new bridged turns, then the HTTP drain.
-		await stopServing(serverGeneration);
+		await servingStopper.stop(servingStopper.generation);
 
 		// Stop dashboard analytics first; HTTP drain above guarantees no new
 		// analytics calls are being accepted.
