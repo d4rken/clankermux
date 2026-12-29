@@ -674,8 +674,80 @@ describe("offer cancellation", () => {
 		await h.registry.closeSession(body.session_id, "key-1");
 		expect(h.backend.attaches[0]?.signal?.aborted).toBe(true);
 		expect(socket.of("session.closed")[0]?.reason).toBe("controller_closed");
-		expect(h.backend.upstreams).toHaveLength(0);
 		expect(h.registry.leasedAccountIds().size).toBe(0);
+	});
+
+	it("a call whose join was cancelled is hung up on its own, and its account waits for that", async () => {
+		const h = harness(candidates("a"));
+		const joinEntered = gate<void>();
+		h.backend.attachSteps.push(async (input) => {
+			joinEntered.release();
+			await whenAborted(input.signal);
+			return { ok: false, message: "join cancelled" };
+		});
+		const hangUp = gate<void>();
+		h.backend.attachSteps.push(async (_input, handlers) => {
+			await hangUp.promise;
+			return h.backend.newUpstream(handlers);
+		});
+		const body = await created(h);
+		expect(
+			(await h.registry.offer(body.session_id, offerAs("key-1"), SDP)).ok,
+		).toBe(true);
+		await joinEntered.promise;
+		await h.registry.closeSession(body.session_id, "key-1");
+		await settle();
+		expect(h.backend.attaches.map((a) => a.callId)).toEqual(["rtc_1", "rtc_1"]);
+		expect(h.backend.attaches[1]?.signal?.aborted).toBe(false);
+		// No lease, but the call is not known to be over: "a" is not offered.
+		expect(h.registry.leasedAccountIds().size).toBe(0);
+		const blocked = await create(h, "key-2");
+		expect(!blocked.ok && blocked.error.status).toBe(429);
+		hangUp.release();
+		await settle();
+		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
+		expect(h.backend.upstream.disconnected).toBe(true);
+		expect((await create(h, "key-2")).ok).toBe(true);
+	});
+
+	it("a call whose join failed is hung up on its own", async () => {
+		const h = harness(candidates("a"));
+		h.backend.attachSteps.push(async () => ({
+			ok: false,
+			message: "handshake timed out",
+		}));
+		const body = await created(h);
+		const socket = new FakeSocket();
+		h.registry.attachController(body.session_id, "key-1", socket);
+		expect(
+			(await h.registry.offer(body.session_id, offerAs("key-1"), SDP)).ok,
+		).toBe(true);
+		await settle();
+		expect(socket.of("session.closed")[0]?.reason).toBe("backend_error");
+		expect(h.backend.attaches.map((a) => a.callId)).toEqual(["rtc_1", "rtc_1"]);
+		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
+		expect((await create(h, "key-2")).ok).toBe(true);
+	});
+
+	it("frees the account of a join that never ends after the hang-up bound", async () => {
+		const h = harness(candidates("a"));
+		h.backend.attachSteps.push(() => new Promise(() => {}));
+		const body = await created(h);
+		expect(
+			(await h.registry.offer(body.session_id, offerAs("key-1"), SDP)).ok,
+		).toBe(true);
+		const closing = h.registry.closeSession(body.session_id, "key-1");
+		await settle();
+		// The close waits out its own 5 s bound on the join.
+		h.clock.advance(5_000);
+		await closing;
+		await settle();
+		expect(h.registry.leasedAccountIds().size).toBe(0);
+		expect(!(await create(h, "key-2")).ok).toBe(true);
+		h.clock.advance(5_000);
+		await settle();
+		expect((await create(h, "key-2")).ok).toBe(true);
+		expect(h.backend.attaches).toHaveLength(1);
 	});
 
 	it("a join that lands during the close is hung up before the account is released", async () => {
@@ -704,6 +776,9 @@ describe("offer cancellation", () => {
 		expect(hungUpAtRelease).toBe(true);
 		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
 		expect(h.registry.leasedAccountIds().size).toBe(0);
+		await settle();
+		// The late join closed the call itself: no second hang-up.
+		expect(h.backend.attaches).toHaveLength(1);
 	});
 
 	it("closeAll waits for a pending hang-up and gives up after its bound", async () => {

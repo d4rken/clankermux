@@ -5,7 +5,7 @@
  * In memory only; a restart ends every call with `gateway_shutdown`.
  */
 import { Logger } from "@clankermux/logger";
-import { ABORTED, bounded, untilAborted } from "./abort";
+import { ABORTED, bounded, sleep, untilAborted } from "./abort";
 import type {
 	BackendCallIds,
 	CreateCallFailure,
@@ -35,7 +35,11 @@ import {
 	WS_CLOSE,
 } from "./protocol";
 import { redactForLog } from "./redact";
-import { type ControllerAttachment, VoiceSession } from "./session";
+import {
+	type ControllerAttachment,
+	type JoinOutcome,
+	VoiceSession,
+} from "./session";
 
 /**
  * How long an account is skipped for voice after it refused a call, or after
@@ -495,14 +499,19 @@ export class VoiceRegistry {
 			this.expireIfDue(session, deadlineAt);
 			if (result.ok) {
 				if (session.isClosing || !this.isRegistered(session)) {
-					this.hangUp(accountId, result.callId, session.ids, session.id);
+					void this.hangUp(accountId, result.callId, session.ids, session.id);
 					return this.endedDuringSetup(session);
 				}
-				session.callCreated(result.callId);
+				this.ownCall(accountId, result.callId, session);
 				return ok({ sdp: result.answerSdp });
 			}
 			if (result.kind === "unavailable" && result.orphanCallId) {
-				this.hangUp(accountId, result.orphanCallId, session.ids, session.id);
+				void this.hangUp(
+					accountId,
+					result.orphanCallId,
+					session.ids,
+					session.id,
+				);
 			}
 			// A failure that lands after cancellation proves nothing about the account.
 			if (result.kind === "cancelled" || session.isClosing) {
@@ -576,6 +585,49 @@ export class VoiceRegistry {
 	}
 
 	/**
+	 * A created call stays the registry's to end until the session's join
+	 * takes it over. A join that fails or is cancelled leaves it to a hang-up
+	 * of its own. The account settles until then, and at most
+	 * `HANGUP_TIMEOUT_MS` past the start of the close for a join that never
+	 * ends.
+	 */
+	private ownCall(
+		accountId: string,
+		callId: string,
+		session: VoiceSession,
+	): void {
+		const join = session.callCreated(callId);
+		const done = new AbortController();
+		const abandoned = new Promise<void>((resolve) => {
+			const signal = session.closingSignal;
+			if (signal.aborted) resolve();
+			else signal.addEventListener("abort", () => resolve(), { once: true });
+		})
+			.then(() => sleep(this.clock, HANGUP_TIMEOUT_MS, done.signal))
+			.then(() => "abandoned" as const);
+		const hangUp = (outcome: JoinOutcome) => {
+			if (outcome === "orphaned") {
+				return this.hangUp(accountId, callId, session.ids, session.id);
+			}
+		};
+		this.settle(accountId, 1);
+		const work: Promise<void> = Promise.race([join, abandoned])
+			.then((outcome) => {
+				if (outcome !== "abandoned") return hangUp(outcome);
+				this.log.warn(`voice ${session.id}: join of ${callId} never ended`, {
+					accountId,
+				});
+				void join.then(hangUp);
+			})
+			.finally(() => {
+				done.abort();
+				this.settle(accountId, -1);
+				this.pendingHangUps.delete(work);
+			});
+		this.pendingHangUps.add(work);
+	}
+
+	/**
 	 * A call nobody will use: join and close it. The account stays out of
 	 * selection until the hang-up ends, and is freed after
 	 * `HANGUP_TIMEOUT_MS` even when it never does.
@@ -585,7 +637,7 @@ export class VoiceRegistry {
 		callId: string,
 		ids: BackendCallIds,
 		sessionId: string,
-	): void {
+	): Promise<void> {
 		const controller = new AbortController();
 		const timer = this.clock.setTimeout(
 			() => controller.abort(),
@@ -618,6 +670,7 @@ export class VoiceRegistry {
 				this.pendingHangUps.delete(work);
 			});
 		this.pendingHangUps.add(work);
+		return work;
 	}
 
 	private checkWebrtcAuth(

@@ -54,6 +54,8 @@ export class MockGptLive {
 	readonly callReply = new Map<string, (n: number) => Response>();
 	/** Upgrades still to refuse with 404, per call id. */
 	readonly join404 = new Map<string, number>();
+	/** The next upgrade of a call id waits for this before it is answered. */
+	readonly joinHold = new Map<string, Promise<void>>();
 	/** Added to every answered call-create, after the quota headers. */
 	answerHeaders: Record<string, string> = {};
 	/** Usage reported in the session.closed that answers session.close. */
@@ -140,6 +142,11 @@ export class MockGptLive {
 			if (refusals > 0) {
 				this.join404.set(callId, refusals - 1);
 				return new Response("not found", { status: 404 });
+			}
+			const hold = this.joinHold.get(callId);
+			if (hold) {
+				this.joinHold.delete(callId);
+				await hold;
 			}
 			this.joins.push({ callId, headers: req.headers });
 			if (server.upgrade(req, { data: { callId } })) return undefined;

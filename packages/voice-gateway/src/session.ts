@@ -70,6 +70,13 @@ export interface SessionInit {
 	ids: BackendCallIds;
 }
 
+/**
+ * How a join ended: the session holds the upstream connection (`live`), it
+ * hung up a join that landed during its close (`disposed`), or it never got
+ * a connection, so the call still has to be ended (`orphaned`).
+ */
+export type JoinOutcome = "live" | "disposed" | "orphaned";
+
 /** What the server calls for each frame and close of one controller socket. */
 export interface ControllerAttachment {
 	message(text: string): void;
@@ -111,7 +118,7 @@ export class VoiceSession {
 	private readonly seenClientIds = new Set<string>();
 	private upstream: VoiceUpstream | null = null;
 	private upstreamClosed = false;
-	private join: Promise<void> | null = null;
+	private join: Promise<JoinOutcome> | null = null;
 	private readonly closing = new AbortController();
 	private readonly transcripts = new TranscriptWindow();
 	private readonly delegations: DelegationManager;
@@ -202,14 +209,18 @@ export class VoiceSession {
 	/**
 	 * The backend answered the offer. The control connection is joined in the
 	 * background; the session goes live on the backend's `started` signal, and
-	 * ends with `setup_timeout` if that never comes.
+	 * ends with `setup_timeout` if that never comes. The returned join says
+	 * whether the session took the call over: until it does, ending the call
+	 * is the caller's job.
 	 */
-	callCreated(callId: string): void {
+	callCreated(callId: string): Promise<JoinOutcome> {
 		this.callId = callId;
 		this.arm("setup", this.limits.setup_timeout_s * 1000, () => {
 			if (this.status === "connecting") void this.close("setup_timeout");
 		});
-		this.join = this.joinUpstream(callId);
+		const join = this.joinUpstream(callId);
+		this.join = join;
+		return join;
 	}
 
 	/**
@@ -217,7 +228,7 @@ export class VoiceSession {
 	 * lands late is hung up before the account is released. It never waits on
 	 * `close()` itself.
 	 */
-	private async joinUpstream(callId: string): Promise<void> {
+	private async joinUpstream(callId: string): Promise<JoinOutcome> {
 		const result = await this.deps.backend
 			.attach(
 				{
@@ -236,19 +247,21 @@ export class VoiceSession {
 				message: redactForLog(error),
 			}));
 		if (!result.ok) {
-			if (this.isClosing) return;
-			this.deps.log.warn(`voice ${this.id}: upstream join failed`, {
-				message: redactForLog(result.message),
-			});
-			void this.close("backend_error");
-			return;
+			if (!this.isClosing) {
+				this.deps.log.warn(`voice ${this.id}: upstream join failed`, {
+					message: redactForLog(result.message),
+				});
+				void this.close("backend_error");
+			}
+			return "orphaned";
 		}
 		if (this.isClosing) {
 			result.upstream.requestClose();
 			result.upstream.disconnect();
-			return;
+			return "disposed";
 		}
 		this.upstream = result.upstream;
+		return "live";
 	}
 
 	// ------------------------------------------------------------ controller

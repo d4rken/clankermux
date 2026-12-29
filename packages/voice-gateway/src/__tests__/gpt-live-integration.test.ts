@@ -48,8 +48,12 @@ class Tokens implements VoiceTokenSource {
 	readonly refreshes: string[] = [];
 	/** Token reads that never answer, by account. */
 	readonly hang = new Set<string>();
+	/** Token reads that never answer, by their 1-based position across accounts. */
+	readonly hangRead = new Set<number>();
+	private reads = 0;
 
 	async getAccessToken(accountId: string): Promise<string> {
+		if (this.hangRead.has(++this.reads)) return new Promise(() => {});
 		if (this.hang.has(accountId)) return new Promise(() => {});
 		const token = this.current.get(accountId);
 		if (!token) throw new Error(`no token for ${accountId}`);
@@ -597,6 +601,30 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		clock.advance(300);
 		await waitFor(() => mock.connected("rtc_test"), "join after retries");
 	});
+
+	for (const [phase, arrange] of [
+		// Read 1 is the call-create's, read 2 the join's.
+		["token read", () => tokens.hangRead.add(2)],
+		["handshake", () => mock.joinHold.set("rtc_test", new Promise(() => {}))],
+		["404 retry wait", () => mock.join404.set("rtc_test", 1)],
+	] as const) {
+		it(`hangs up a call whose session was deleted during the join's ${phase}`, async () => {
+			arrange();
+			const call = await startCall();
+			expect(call.answer.ok).toBe(true);
+			await settle();
+			expect(mock.connected("rtc_test")).toBe(false);
+			const closed = await registry.closeSession(call.id, "key-1");
+			expect(closed.ok && closed.value.close_reason).toBe("controller_closed");
+			await waitFor(
+				() =>
+					mock
+						.sent("rtc_test")
+						.some((e) => (e as { type: string }).type === "session.close"),
+				"hang-up of the created call",
+			);
+		});
+	}
 
 	it("resumes, supersedes and loses the controller over a live upstream", async () => {
 		const call = await startCall({ controller_grace_s: 5 });
