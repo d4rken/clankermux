@@ -398,6 +398,41 @@ describe("transcripts and delegations", () => {
 		});
 	});
 
+	it("a result after the deadline is rejected, then the delegation closes timed_out", async () => {
+		const s = await liveSession(harness(), {
+			delegation: { default_deadline_ms: 5_000 },
+		});
+		s.upstream.signal({
+			kind: "delegation",
+			backendId: "item_9",
+			task: "x",
+			turnId: null,
+		});
+		const id = s.socket.of("delegation.requested")[0]?.delegation_id as string;
+		s.clock.jump(5_000);
+		s.send(
+			"delegation.result",
+			{ delegation_id: id, status: "ok", text: "late", mode: "speak" },
+			"r1",
+		);
+		expect(s.socket.types().slice(-2)).toEqual(["ack", "delegation.closed"]);
+		expect(s.socket.of("ack").at(-1)).toMatchObject({
+			client_event_id: "r1",
+			status: "rejected",
+			error: { code: "delegation_closed" },
+		});
+		expect(s.socket.of("delegation.closed")).toEqual([
+			{ delegation_id: id, outcome: "timed_out" },
+		]);
+		const notes = () => s.upstream.ops.filter((op) => op.op === "delegation");
+		expect(notes()).toEqual([
+			expect.objectContaining({ id: "item_9", mode: "silent" }),
+		]);
+		s.clock.advance(1);
+		expect(s.socket.of("delegation.closed")).toHaveLength(1);
+		expect(notes()).toHaveLength(1);
+	});
+
 	it("closes open delegations with session_lost before session.closed", async () => {
 		const s = await liveSession();
 		s.upstream.signal({

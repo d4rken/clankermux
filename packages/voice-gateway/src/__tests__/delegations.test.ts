@@ -505,6 +505,64 @@ describe("DelegationManager", () => {
 		expect(clock.pending).toBe(0);
 	});
 
+	describe("a command that arrives after the deadline, before its timer runs", () => {
+		function announcedThenLate() {
+			manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });
+			expect(requested()).toHaveLength(1);
+			clock.jump(10_000);
+		}
+
+		function expectTimedOutOnce() {
+			expect(closed()).toEqual([
+				{ delegation_id: "del_1", outcome: "timed_out" },
+			]);
+			expect(ended).toEqual(["del_1"]);
+			expect(notes).toEqual([
+				expect.objectContaining({ backendId: "i1", mode: "silent" }),
+			]);
+			clock.advance(60_000);
+			expect(closed()).toHaveLength(1);
+			expect(notes).toHaveLength(1);
+			expect(clock.pending).toBe(0);
+		}
+
+		it("a result is refused and the delegation times out", () => {
+			announcedThenLate();
+			expect(
+				manager.result({
+					delegation_id: "del_1",
+					status: "ok",
+					text: "late",
+					mode: "speak",
+				}),
+			).toMatchObject({ ok: false, code: "delegation_closed" });
+			expectTimedOutOnce();
+		});
+
+		it("a cancel is refused and the delegation times out", () => {
+			announcedThenLate();
+			expect(manager.cancel({ delegation_id: "del_1" })).toMatchObject({
+				ok: false,
+				code: "delegation_closed",
+			});
+			expectTimedOutOnce();
+		});
+
+		it("a progress extension cannot revive it", () => {
+			announcedThenLate();
+			expect(
+				manager.progress({
+					delegation_id: "del_1",
+					text: "Still going.",
+					mode: "speak",
+					extend_deadline_ms: 5_000,
+				}),
+			).toMatchObject({ ok: false, code: "delegation_closed" });
+			expect(manager.openViews()).toEqual([]);
+			expectTimedOutOnce();
+		});
+	});
+
 	it("closeAll closes held delegations session_lost and announces none of them", () => {
 		make({ maxOpen: 1 });
 		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });

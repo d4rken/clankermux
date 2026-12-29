@@ -265,8 +265,8 @@ requested ──(progress)*──► exactly one of: completed | cancelled | tim
      one shorter than that 1.5 s wait, gets only `delegation.closed`
      (`timed_out`).
 3. Barge-in does not cancel delegations.
-4. A command for a closed delegation gets `ack rejected` with
-   `delegation_closed`.
+4. A command for a closed delegation, or one whose deadline has passed, gets
+   `ack rejected` with `delegation_closed`.
 5. **Fields:**
    - `task` is the provider's own text of the request (capability
      `delegation_task_text`).

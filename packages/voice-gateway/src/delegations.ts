@@ -388,6 +388,10 @@ export class DelegationManager {
 				outcome: rejected("unknown_delegation", `no delegation ${id}`),
 			};
 		}
+		// Past its deadline it times out here, before its timer gets to run.
+		if (delegation.deadlineAt <= this.deps.clock.now()) {
+			this.timeOut(delegation);
+		}
 		if (delegation.outcome !== null) {
 			return {
 				ok: false,
