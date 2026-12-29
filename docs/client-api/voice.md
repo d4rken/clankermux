@@ -151,8 +151,9 @@ response is `201` with the answer as `application/sdp`.
 | 503 | `account_unavailable` | no usable account is free, including when every one tried is out of quota |
 | 503 | `backend_unavailable` | the provider couldn't be reached or gave an unusable answer, the voice accounts couldn't be read, or setup ran past `setup_timeout_s`. A timeout is reported as one whatever earlier accounts answered. `upstream_status` is present when the provider answered. |
 
-The secret or key is checked before the body is read. Error messages are
-fixed texts; the provider's own wording never reaches the client.
+The secret or key is checked before the body is read. The messages of these
+setup errors are fixed texts and never carry the provider's wording. An
+`error` event on the control channel can.
 
 During setup the gateway may retry on another eligible account, for at most
 `setup_timeout_s` from the offer. After the answer, if the provider hasn't
@@ -229,7 +230,7 @@ Controller to gateway:
 | `session.expiring` | `{time_left_s, reason}` | at least 60 s before `expires_at` |
 | `usage` | `{seconds: {total}, measured}` | cumulative connected time, at most one every 15 s |
 | `warning` | `{code, message}` | for example `usage_limit` |
-| `error` | `{code, message, fatal}` | `fatal: true` is followed by `session.closed` |
+| `error` | `{code, message, fatal}` | `fatal: true` is followed by `session.closed`. `message` can carry the provider's own text. |
 | `ack` | `{client_event_id, status, error?}` | one per controller message |
 | `session.closed` | `{reason, usage, closed_at}` | always last; the socket then closes with 1000 |
 
