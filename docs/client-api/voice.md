@@ -193,10 +193,12 @@ Controller to gateway:
 
 - `client_event_id` is required and is the idempotency key for the whole
   session: a repeated id gets `duplicate` and runs nothing, however many
-  commands came in between. A rejected command uses up its id too, so send a
+  commands came in between. A rejected command uses up its id too, including
+  one rejected for a missing `type` or a non-object `data`, so send a
   corrected command with a fresh one.
 - A session takes at most 10000 distinct ids. Past that, a new id is rejected
-  with `command_budget_exhausted`; `session.close` is still accepted.
+  with `command_budget_exhausted` and is not used up; `session.close` is still
+  accepted.
 - Every controller message gets exactly one `ack {client_event_id, status,
   error?}`. `status` is `accepted`, `rejected` or `duplicate`, and `error` is
   `{code, message}`. For a spoken append or result, `accepted` means queued,

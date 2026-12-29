@@ -317,8 +317,35 @@ export class VoiceSession {
 	private onControllerMessage(text: string): void {
 		this.activity();
 		const parsed = parseControllerMessage(text);
+		// Any usable id is consumed, also by a message rejected for its shape.
+		const clientEventId = parsed.ok
+			? parsed.command.client_event_id
+			: parsed.clientEventId;
+		if (clientEventId !== null) {
+			if (this.seenClientIds.has(clientEventId)) {
+				this.emit("ack", {
+					client_event_id: clientEventId,
+					status: "duplicate",
+				});
+				return;
+			}
+			// Past the budget an id could not be remembered, so a retransmission
+			// would run again: only session.close still gets through.
+			if (
+				this.seenClientIds.size >= GATEWAY_BOUNDS.commandBudget &&
+				!(parsed.ok && parsed.command.type === "session.close")
+			) {
+				this.ack(clientEventId, {
+					ok: false,
+					code: "command_budget_exhausted",
+					message: `this session has used its ${GATEWAY_BOUNDS.commandBudget} commands; only session.close is accepted`,
+				});
+				return;
+			}
+			this.seenClientIds.add(clientEventId);
+		}
 		if (!parsed.ok) {
-			this.ack(parsed.clientEventId, {
+			this.ack(clientEventId, {
 				ok: false,
 				code: "invalid_request",
 				message: parsed.message,
@@ -326,27 +353,6 @@ export class VoiceSession {
 			return;
 		}
 		const { command } = parsed;
-		if (this.seenClientIds.has(command.client_event_id)) {
-			this.emit("ack", {
-				client_event_id: command.client_event_id,
-				status: "duplicate",
-			});
-			return;
-		}
-		// Past the budget an id could not be remembered, so a retransmission
-		// would run again: only session.close still gets through.
-		if (
-			this.seenClientIds.size >= GATEWAY_BOUNDS.commandBudget &&
-			command.type !== "session.close"
-		) {
-			this.ack(command.client_event_id, {
-				ok: false,
-				code: "command_budget_exhausted",
-				message: `this session has used its ${GATEWAY_BOUNDS.commandBudget} commands; only session.close is accepted`,
-			});
-			return;
-		}
-		this.seenClientIds.add(command.client_event_id);
 		if (this.isClosing) {
 			this.ack(command.client_event_id, {
 				ok: false,

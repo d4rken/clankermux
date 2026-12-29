@@ -821,6 +821,31 @@ describe("client_event_id idempotency", () => {
 		]);
 	});
 
+	it("an envelope rejection consumes a usable id too", async () => {
+		const s = await liveSession();
+		s.attachment.message(
+			JSON.stringify({
+				type: "context.append",
+				client_event_id: "e1",
+				data: 7,
+			}),
+		);
+		s.attachment.message(JSON.stringify({ client_event_id: "e2" }));
+		s.send("context.append", { text: "x", mode: "speak" }, "e1");
+		s.send("context.append", { text: "x", mode: "speak" }, "e2");
+		s.send("context.append", { text: "x", mode: "speak" }, "e3");
+		expect(
+			s.socket.of("ack").map((a) => [a.client_event_id, a.status]),
+		).toEqual([
+			["e1", "rejected"],
+			["e2", "rejected"],
+			["e1", "duplicate"],
+			["e2", "duplicate"],
+			["e3", "accepted"],
+		]);
+		expect(s.upstream.ops).toHaveLength(1);
+	});
+
 	it("refuses new ids past the command budget but still accepts session.close", async () => {
 		const s = await liveSession();
 		for (let i = 0; i < GATEWAY_BOUNDS.commandBudget; i++) {
