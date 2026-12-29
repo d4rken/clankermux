@@ -6,8 +6,9 @@
  * Every `delegation.requested` is followed by exactly one `delegation.closed`.
  * The gateway owns the deadline and tells the model, silently, when a
  * delegation times out or is cancelled. Beyond `maxOpen` open delegations a
- * new one is held, unannounced, until a slot frees; its deadline runs from
- * the start, and one that ends while held gets only its `delegation.closed`.
+ * new one is held, unannounced, until a slot frees. Every deadline runs from
+ * when the backend made the delegation, and one that ends while held gets
+ * only its `delegation.closed`.
  */
 import type { Clock, TimerHandle } from "./clock";
 import {
@@ -67,10 +68,15 @@ interface Delegation {
 	transcriptComplete: boolean;
 }
 
-interface Waiting {
+interface Arrival {
 	backendId: string;
 	task: string | null;
 	turnId: string | null;
+	/** When the backend made the delegation; its deadline runs from here. */
+	madeAt: number;
+}
+
+interface Waiting extends Arrival {
 	timer: TimerHandle;
 }
 
@@ -111,12 +117,13 @@ export class DelegationManager {
 		turnId: string | null;
 	}): void {
 		if (this.closing) return;
+		const arrival: Arrival = { ...input, madeAt: this.deps.clock.now() };
 		if (input.turnId === null || this.deps.transcripts.isDone(input.turnId)) {
-			this.admit(input, input.turnId !== null);
+			this.admit(arrival, input.turnId !== null);
 			return;
 		}
 		const entry: Waiting = {
-			...input,
+			...arrival,
 			timer: this.deps.clock.setTimeout(() => {
 				this.waiting = this.waiting.filter((w) => w !== entry);
 				this.admit(entry, false);
@@ -244,18 +251,14 @@ export class DelegationManager {
 			}));
 	}
 
-	private admit(
-		input: { backendId: string; task: string | null; turnId: string | null },
-		transcriptComplete: boolean,
-	): void {
-		const now = this.deps.clock.now();
+	private admit(input: Arrival, transcriptComplete: boolean): void {
 		const delegation: Delegation = {
 			id: this.deps.newId(),
 			backendId: input.backendId,
 			turnId: input.turnId,
 			task: input.task,
-			requestedAt: now,
-			deadlineAt: now + this.deps.defaultDeadlineMs,
+			requestedAt: input.madeAt,
+			deadlineAt: input.madeAt + this.deps.defaultDeadlineMs,
 			timer: null,
 			outcome: null,
 			announced: false,
@@ -264,11 +267,8 @@ export class DelegationManager {
 		this.byId.set(delegation.id, delegation);
 		this.requested++;
 		this.arm(delegation);
-		if (this.openCount() < Math.max(1, this.deps.maxOpen)) {
-			this.announce(delegation);
-		} else {
-			this.held.push(delegation);
-		}
+		this.held.push(delegation);
+		this.releaseHeld();
 	}
 
 	private announce(delegation: Delegation): void {
@@ -287,6 +287,11 @@ export class DelegationManager {
 		});
 	}
 
+	/**
+	 * Announces held delegations while slots are free. One whose deadline has
+	 * already passed, which its own timer may not have noticed yet, times out
+	 * instead, unannounced.
+	 */
 	private releaseHeld(): void {
 		while (
 			!this.closing &&
@@ -294,8 +299,13 @@ export class DelegationManager {
 			this.openCount() < Math.max(1, this.deps.maxOpen)
 		) {
 			const next = this.held.shift() as Delegation;
-			next.transcriptComplete =
-				next.turnId !== null && this.deps.transcripts.isDone(next.turnId);
+			if (next.deadlineAt <= this.deps.clock.now()) {
+				this.timeOut(next);
+				continue;
+			}
+			if (next.turnId !== null && !next.transcriptComplete) {
+				next.transcriptComplete = this.deps.transcripts.isDone(next.turnId);
+			}
 			this.announce(next);
 		}
 	}
@@ -327,10 +337,14 @@ export class DelegationManager {
 		if (delegation.timer) this.deps.clock.clearTimeout(delegation.timer);
 		delegation.timer = this.deps.clock.setTimeout(() => {
 			delegation.timer = null;
-			if (delegation.outcome !== null) return;
-			this.note(delegation, TIMEOUT_NOTE, "silent", "notice");
-			this.finish(delegation, "timed_out");
+			this.timeOut(delegation);
 		}, delegation.deadlineAt - this.deps.clock.now());
+	}
+
+	private timeOut(delegation: Delegation): void {
+		if (delegation.outcome !== null) return;
+		this.note(delegation, TIMEOUT_NOTE, "silent", "notice");
+		this.finish(delegation, "timed_out");
 	}
 
 	private finish(delegation: Delegation, outcome: DelegationOutcome): void {

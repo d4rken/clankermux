@@ -417,6 +417,70 @@ describe("DelegationManager", () => {
 		expect(requested()[1]?.transcript_complete).toBe(true);
 	});
 
+	it("never announces a held delegation whose deadline passed in the same instant a slot freed", () => {
+		make({ maxOpen: 2 });
+		for (const backendId of ["i1", "i2", "i3"]) {
+			manager.onBackendDelegation({ backendId, task: backendId, turnId: null });
+		}
+		expect(requested().map((r) => r.task)).toEqual(["i1", "i2"]);
+		// All three expire at 10 s; del_1's timer runs first and frees a slot.
+		clock.advance(10_000);
+		expect(requested().map((r) => r.task)).toEqual(["i1", "i2"]);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_1", outcome: "timed_out" },
+			{ delegation_id: "del_3", outcome: "timed_out" },
+			{ delegation_id: "del_2", outcome: "timed_out" },
+		]);
+		expect(notes.map((n) => n.backendId)).toEqual(["i1", "i3", "i2"]);
+		expect(clock.pending).toBe(0);
+	});
+
+	it("runs a delegation's deadline and extension cap from when the model made it, not from its transcript", () => {
+		transcripts.started("u1", "user", " Please");
+		const madeAt = clock.now();
+		manager.onBackendDelegation({ backendId: "i1", task: "x", turnId: "u1" });
+		clock.advance(1_500);
+		const [announced] = requested();
+		expect(announced?.deadline_at).toBe(
+			new Date(madeAt + 10_000).toISOString(),
+		);
+		const extended = manager.progress({
+			delegation_id: "del_1",
+			extend_deadline_ms: 60_000,
+		});
+		expect(extended).toEqual({ ok: true, deadlineAt: madeAt + 30_000 });
+		clock.advance(30_000 - 1_500 - 1);
+		expect(closed()).toEqual([]);
+		clock.advance(1);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_1", outcome: "timed_out" },
+		]);
+	});
+
+	it("a held delegation whose transcript took the full wait times out from when the model made it", () => {
+		make({ maxOpen: 1 });
+		const madeAt = clock.now();
+		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });
+		transcripts.started("u2", "user", " And");
+		manager.onBackendDelegation({ backendId: "i2", task: "b", turnId: "u2" });
+		clock.advance(1_500);
+		expect(requested().map((r) => r.task)).toEqual(["a"]);
+		manager.progress({ delegation_id: "del_1", extend_deadline_ms: 20_000 });
+		// del_2 was made at madeAt, so it is out of time at madeAt + 10 s while still held.
+		clock.advance(10_000 - 1_500);
+		expect(closed()).toEqual([
+			{ delegation_id: "del_2", outcome: "timed_out" },
+		]);
+		manager.result({
+			delegation_id: "del_1",
+			status: "ok",
+			text: "done",
+			mode: "silent",
+		});
+		expect(requested().map((r) => r.task)).toEqual(["a"]);
+		expect(clock.now()).toBe(madeAt + 10_000);
+	});
+
 	it("closeAll closes held delegations session_lost and announces none of them", () => {
 		make({ maxOpen: 1 });
 		manager.onBackendDelegation({ backendId: "i1", task: "a", turnId: null });

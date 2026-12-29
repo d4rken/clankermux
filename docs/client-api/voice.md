@@ -252,8 +252,10 @@ requested ──(progress)*──► exactly one of: completed | cancelled | tim
 
 1. Every `delegation.requested` is followed by exactly one `delegation.closed`.
 2. **Deadlines:**
+   - Deadlines run from when the model made the delegation, up to 1.5 s
+     before `delegation.requested` while its transcript is still arriving.
    - `default_deadline_ms` defaults to 10000.
-   - `extend_deadline_ms` adds to the current deadline, capped at request time
+   - `extend_deadline_ms` adds to the current deadline, capped at that start
      plus `max_deadline_ms` (default 30000, ceiling 120000).
    - On timeout the model is told the work failed.
 3. Barge-in does not cancel delegations.
