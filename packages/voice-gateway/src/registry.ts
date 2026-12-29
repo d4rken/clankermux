@@ -645,7 +645,8 @@ export class VoiceRegistry {
 		);
 		const noop = { onSignal() {}, onDisconnect() {} };
 		this.settle(accountId, 1);
-		const work: Promise<void> = this.backend
+		// Runs on past the bound, so a join that lands late is still closed.
+		const ended = this.backend
 			.attach({ accountId, callId, ids, signal: controller.signal }, noop)
 			.then((joined) => {
 				if (!joined.ok) {
@@ -663,7 +664,15 @@ export class VoiceRegistry {
 					`voice ${sessionId}: hang-up of ${callId} failed`,
 					redactForLog(error),
 				),
-			)
+			);
+		const work: Promise<void> = untilAborted(ended, controller.signal)
+			.then((outcome) => {
+				if (outcome !== ABORTED) return;
+				this.log.warn(
+					`voice ${sessionId}: hang-up of ${callId} did not end in time`,
+					{ accountId },
+				);
+			})
 			.finally(() => {
 				this.clock.clearTimeout(timer);
 				this.settle(accountId, -1);

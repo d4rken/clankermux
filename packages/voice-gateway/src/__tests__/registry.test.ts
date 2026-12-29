@@ -750,6 +750,39 @@ describe("offer cancellation", () => {
 		expect(h.backend.attaches).toHaveLength(1);
 	});
 
+	it("frees the account after the hang-up bound when the hang-up's own join ignores its abort, and still closes it if it lands", async () => {
+		const h = harness(candidates("a"));
+		const joinEntered = gate<void>();
+		h.backend.attachSteps.push(async (input) => {
+			joinEntered.release();
+			await whenAborted(input.signal);
+			return { ok: false, message: "join cancelled" };
+		});
+		const lands = gate<void>();
+		h.backend.attachSteps.push(async (_input, handlers) => {
+			await lands.promise;
+			return h.backend.newUpstream(handlers);
+		});
+		const body = await created(h);
+		expect(
+			(await h.registry.offer(body.session_id, offerAs("key-1"), SDP)).ok,
+		).toBe(true);
+		await joinEntered.promise;
+		await h.registry.closeSession(body.session_id, "key-1");
+		await settle();
+		expect(h.backend.attaches.map((a) => a.callId)).toEqual(["rtc_1", "rtc_1"]);
+		const blocked = await create(h, "key-2");
+		expect(!blocked.ok && blocked.error.status).toBe(429);
+		h.clock.advance(10_000);
+		await settle();
+		expect(h.backend.attaches[1]?.signal?.aborted).toBe(true);
+		expect((await create(h, "key-2")).ok).toBe(true);
+		lands.release();
+		await settle();
+		expect(h.backend.upstream.ops).toEqual([{ op: "close" }]);
+		expect(h.backend.upstream.disconnected).toBe(true);
+	});
+
 	it("a join that lands during the close is hung up before the account is released", async () => {
 		const h = harness();
 		const joinEntered = gate<void>();
