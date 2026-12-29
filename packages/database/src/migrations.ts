@@ -59,6 +59,7 @@ export function ensureSchema(db: Database): void {
 			codex_auto_apply_reset_credits_enabled INTEGER NOT NULL DEFAULT 0,
 			codex_auto_apply_reset_on_weekly_limit_enabled INTEGER NOT NULL DEFAULT 0,
 			codex_fast_mode_enabled INTEGER NOT NULL DEFAULT 0,
+			voice_enabled INTEGER NOT NULL DEFAULT 0,
 			anthropic_auto_apply_banked_resets_enabled INTEGER NOT NULL DEFAULT 0,
 			anthropic_auto_apply_banked_reset_on_weekly_limit_enabled INTEGER NOT NULL DEFAULT 0,
 			pause_reason TEXT,
@@ -245,7 +246,12 @@ export function ensureSchema(db: Database): void {
 			-- The bridge leg (sdk_bridge_turn_legs.id) an inner model call was
 			-- admitted under; NULL for one admitted while no leg was open. Not a
 			-- foreign key, for the same reason as sdk_bridge_turn_id.
-			sdk_bridge_leg_id TEXT
+			sdk_bridge_leg_id TEXT,
+			-- The client's x-clankermux-voice-session header (voice_sessions.id):
+			-- the voice session this request ran a delegation for. NULL when the
+			-- header was absent or refused. Not a foreign key: sessions and
+			-- requests are pruned independently.
+			voice_session_id TEXT
 		)
 	`);
 
@@ -285,6 +291,12 @@ export function ensureSchema(db: Database): void {
 		`CREATE INDEX IF NOT EXISTS idx_requests_sdk_bridge_leg
 			ON requests(sdk_bridge_leg_id)
 			WHERE sdk_bridge_leg_id IS NOT NULL`,
+	);
+	// A voice session's delegation requests. Partial: almost no row carries one.
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_requests_voice_session
+			ON requests(voice_session_id)
+			WHERE voice_session_id IS NOT NULL`,
 	);
 
 	// NOTE: do NOT add a partial index over failed rows here for the
@@ -1272,6 +1284,37 @@ export function ensureSchema(db: Database): void {
 		)
 	`);
 
+	// Realtime voice sessions (`/wire/voice`): one row per session, inserted at
+	// create and updated at connect and at close. Metadata only, never a
+	// transcript. account_id is the account the call last ran on and, like
+	// requests.account_used, not a foreign key. connected_seconds and ended_at
+	// stay NULL while the session is live. Retention is the request cutoff by
+	// started_at, in the cleanup worker.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS voice_sessions (
+			id TEXT PRIMARY KEY,
+			api_key_id TEXT NOT NULL,
+			api_key_name TEXT,
+			account_id TEXT NOT NULL,
+			account_name TEXT NOT NULL,
+			backend TEXT NOT NULL,
+			call_id TEXT,
+			started_at INTEGER NOT NULL,
+			connected_at INTEGER,
+			ended_at INTEGER,
+			close_reason TEXT,
+			connected_seconds REAL,
+			delegation_count INTEGER NOT NULL DEFAULT 0,
+			metadata_client_ref TEXT
+		)
+	`);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_voice_sessions_started ON voice_sessions(started_at)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_voice_sessions_api_key ON voice_sessions(api_key_id, started_at)`,
+	);
+
 	// Performance indexes (covering/partial indexes for hot query paths)
 	// Routing policy is additive: retired combo/mapping storage remains inert.
 	db.run(`CREATE TABLE IF NOT EXISTS model_aliases (
@@ -2246,6 +2289,20 @@ export const ADDITIVE_COLUMNS: ReadonlyArray<{
 		table: "accounts",
 		column: "usage_ceiling_weekly_pct",
 		ddl: "ALTER TABLE accounts ADD COLUMN usage_ceiling_weekly_pct INTEGER",
+	},
+	// Opt-in per-account toggle: this Codex account may serve realtime voice
+	// sessions. Default OFF.
+	{
+		table: "accounts",
+		column: "voice_enabled",
+		ddl: "ALTER TABLE accounts ADD COLUMN voice_enabled INTEGER NOT NULL DEFAULT 0",
+	},
+	// The voice session a request ran a delegation for, from the client's
+	// x-clankermux-voice-session header.
+	{
+		table: "requests",
+		column: "voice_session_id",
+		ddl: "ALTER TABLE requests ADD COLUMN voice_session_id TEXT",
 	},
 ];
 

@@ -769,6 +769,15 @@ export function AccountsTab() {
 		}
 	};
 
+	const handleVoiceToggle = async (account: Account) => {
+		try {
+			await api.updateAccountVoiceEnabled(account.id, !account.voiceEnabled);
+			await loadAccounts();
+		} catch (err) {
+			setActionError(formatError(err));
+		}
+	};
+
 	const handleAutoApplyResetOnWeeklyLimitToggle = async (account: Account) => {
 		try {
 			await api.updateAccountAutoApplyResetOnWeeklyLimit(
@@ -958,6 +967,7 @@ export function AccountsTab() {
 						onPeakHoursPauseToggle={handlePeakHoursPauseToggle}
 						onAutoApplyResetCreditsToggle={handleAutoApplyResetCreditsToggle}
 						onFastModeToggle={handleFastModeToggle}
+						onVoiceToggle={handleVoiceToggle}
 						onAutoApplyResetOnWeeklyLimitToggle={
 							handleAutoApplyResetOnWeeklyLimitToggle
 						}

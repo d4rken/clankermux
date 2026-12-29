@@ -37,4 +37,5 @@ export type TrafficTabProps = SharedFilterProps &
 export type ClientEfficiencyTabProps = SharedFilterProps & RangeProps;
 export type ModelsTabProps = SharedFilterProps & RangeProps;
 export type ProjectsReliabilityTabProps = SharedFilterProps & RangeProps;
-export type CachingTabProps = RangeProps; // (used by a later step; export it here for a single source of truth)
+export type CachingTabProps = RangeProps;
+export type VoiceTabProps = RangeProps; // (used by a later step; export it here for a single source of truth)

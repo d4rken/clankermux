@@ -84,6 +84,10 @@ export const queryKeys = {
 	// takes no filters.
 	sdkBridgeHealth: (range?: string) =>
 		[...queryKeys.all, "sdk-bridge-health", { range }] as const,
+	// Recent voice sessions; the pages are cursor-chained under one key.
+	voiceSessions: () => [...queryKeys.all, "voice", "sessions"] as const,
+	voiceSummary: (days: number) =>
+		[...queryKeys.all, "voice", "summary", { days }] as const,
 	// An SDK bridge turn, by turn id or by a leg's request id.
 	sdkBridgeTurn: (id: string) =>
 		[...queryKeys.all, "sdk-bridge-turns", { id }] as const,

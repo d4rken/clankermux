@@ -149,6 +149,9 @@ function makeDeps(): {
 		async handleModels() {
 			return new Response("{}", { status: 200 });
 		},
+		async handleVoice() {
+			return new Response("{}", { status: 200 });
+		},
 		// The dashboard is ON, so an unknown path that escaped the namespace
 		// would be answered with the SPA shell rather than a 404.
 		withDashboard: true,

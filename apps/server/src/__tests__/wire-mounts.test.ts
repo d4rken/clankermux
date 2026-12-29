@@ -18,7 +18,13 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { isDialectAllowed, matchWireMount, WIRE_MOUNTS } from "../wire-mounts";
+import {
+	isDialectAllowed,
+	matchVoiceRoute,
+	matchWireMount,
+	otherMount,
+	WIRE_MOUNTS,
+} from "../wire-mounts";
 
 describe("matchWireMount", () => {
 	it("mounts both dialects and hands back the logical path", () => {
@@ -102,6 +108,7 @@ describe("matchWireMount", () => {
 	it("exposes the mount prefixes it matches", () => {
 		expect(WIRE_MOUNTS.anthropic).toBe("/wire/anthropic");
 		expect(WIRE_MOUNTS.openai).toBe("/wire/openai");
+		expect(WIRE_MOUNTS.voice).toBe("/wire/voice");
 		for (const [dialect, mount] of Object.entries(WIRE_MOUNTS)) {
 			const match = matchWireMount(`${mount}/v1/thing`);
 			expect(match).toEqual({
@@ -258,5 +265,56 @@ describe("isDialectAllowed normalizes before comparing", () => {
 			isDialectAllowed("anthropic", "POST", "/v1/%zz"),
 		).not.toThrow();
 		expect(() => isDialectAllowed("openai", "POST", "/v1/%")).not.toThrow();
+	});
+});
+
+describe("the voice mount is a strict allowlist", () => {
+	const id = "vs_0123456789abcdefghjkmnpqrs";
+
+	it("admits exactly its five routes", () => {
+		expect(matchVoiceRoute("POST", "/v1/sessions")).toEqual({ kind: "create" });
+		expect(matchVoiceRoute("GET", `/v1/sessions/${id}`)).toEqual({
+			kind: "snapshot",
+			sessionId: id,
+		});
+		expect(matchVoiceRoute("DELETE", `/v1/sessions/${id}`)).toEqual({
+			kind: "close",
+			sessionId: id,
+		});
+		expect(matchVoiceRoute("POST", `/v1/sessions/${id}/webrtc`)).toEqual({
+			kind: "webrtc",
+			sessionId: id,
+		});
+		expect(matchVoiceRoute("GET", `/v1/sessions/${id}/control`)).toEqual({
+			kind: "control",
+			sessionId: id,
+		});
+		expect(isDialectAllowed("voice", "POST", "/v1/sessions")).toBe(true);
+	});
+
+	it("refuses other verbs, other paths and alternate spellings", () => {
+		for (const [method, path] of [
+			["GET", "/v1/sessions"],
+			["PATCH", `/v1/sessions/${id}`],
+			["GET", `/v1/sessions/${id}/webrtc`],
+			["POST", `/v1/sessions/${id}/control`],
+			["POST", "/v1/sessions/"],
+			["POST", "//v1/sessions"],
+			["POST", "/v1/%73essions"],
+			["GET", `/v1/sessions/${id}/control/`],
+			["GET", `/v1/sessions/${id}/other`],
+			["GET", "/v1/sessions/a.b"],
+			["POST", "/v1/responses"],
+			["GET", "/v1/models"],
+		] as const) {
+			expect(matchVoiceRoute(method, path)).toBeNull();
+			expect(isDialectAllowed("voice", method, path)).toBe(false);
+		}
+	});
+
+	it("points a refused voice path at the agent mounts", () => {
+		expect(otherMount("voice")).toBe("/wire/anthropic or /wire/openai");
+		expect(otherMount("openai")).toBe("/wire/anthropic");
+		expect(otherMount("anthropic")).toBe("/wire/openai");
 	});
 });

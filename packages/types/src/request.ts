@@ -233,6 +233,12 @@ export interface RequestRow {
 	 * already have been pruned.
 	 */
 	sdk_bridge_turn_id: string | null;
+	/**
+	 * The client's `x-clankermux-voice-session` (`voice_sessions.id`): the
+	 * voice session this request ran a delegation for. NULL when absent or
+	 * refused. Not a foreign key.
+	 */
+	voice_session_id: string | null;
 }
 
 /**
@@ -401,6 +407,8 @@ export interface RequestResponse extends GatewayHintMetadata {
 	fallbackFromModel?: string;
 	/** The SDK bridge turn this row is an inner model call of. */
 	sdkBridgeTurnId?: string;
+	/** The voice session this request ran a delegation for. */
+	voiceSessionId?: string;
 }
 
 // Detailed request with payload

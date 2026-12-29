@@ -47,3 +47,4 @@ export * from "./unified-summary-observation";
 export * from "./upstream-error";
 export * from "./usage-prediction";
 export * from "./usage-snapshot";
+export * from "./voice-session";

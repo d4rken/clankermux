@@ -46,16 +46,21 @@ import {
 	isIdentityBoundPath,
 } from "@clankermux/proxy";
 import { SDK_BRIDGE_HISTORY_HEADER } from "@clankermux/types";
+import { VoiceHttpError } from "@clankermux/voice-gateway";
 import { isClientApiPath } from "./client-api-mount";
 import { terminalForRequestError } from "./request-error-terminal";
+import type { VoiceCaller, VoiceUpgrade } from "./voice-gateway-wiring";
 import {
+	type AgentDialect,
 	CHAT_COMPLETIONS_PATH,
 	isDialectAllowed,
 	MODELS_PATH,
+	matchVoiceRoute,
 	matchWireMount,
 	otherMount,
+	type VoiceRoute,
+	WIRE_MOUNT_LIST,
 	WIRE_MOUNTS,
-	type WireDialect,
 } from "./wire-mounts";
 
 /**
@@ -133,8 +138,20 @@ export interface RequestRouterDeps {
 	handleModels(
 		url: URL,
 		apiKeyId: string,
-		dialect: WireDialect,
+		dialect: AgentDialect,
 	): Promise<Response>;
+	/**
+	 * A `/wire/voice` route, after the router authenticated the caller. Returns
+	 * undefined only when the control route upgraded the connection through
+	 * `upgrade`, which `routeRequest` passes through from the server.
+	 */
+	handleVoice(
+		req: Request,
+		url: URL,
+		route: VoiceRoute,
+		caller: VoiceCaller,
+		upgrade?: VoiceUpgrade,
+	): Promise<Response | undefined>;
 	withDashboard: boolean;
 	dashboardManifest: Record<string, string> | null;
 	serveDashboardFile(
@@ -190,11 +207,26 @@ const CLIENT_REQUEST_ID_HEADER = "x-clankermux-request-id";
 
 /**
  * Route one request. `fetch` is a thin wrapper around this.
+ *
+ * `upgrade` is the server's WebSocket upgrade for this request. Only the voice
+ * control route uses it, and only there can the result be undefined: the
+ * connection was upgraded and has no HTTP response. Without it, the control
+ * route answers 426 and every result is a Response.
  */
+export function routeRequest(
+	req: Request,
+	deps: RequestRouterDeps,
+): Promise<Response>;
+export function routeRequest(
+	req: Request,
+	deps: RequestRouterDeps,
+	upgrade: VoiceUpgrade,
+): Promise<Response | undefined>;
 export async function routeRequest(
 	req: Request,
 	deps: RequestRouterDeps,
-): Promise<Response> {
+	upgrade?: VoiceUpgrade,
+): Promise<Response | undefined> {
 	const url = new URL(req.url);
 	const match = matchWireMount(url.pathname);
 
@@ -202,9 +234,7 @@ export async function routeRequest(
 		return jsonError(
 			HTTP_STATUS.NOT_FOUND,
 			"not_found",
-			`${url.pathname} is not a wire mount. Point the client at ` +
-				`${WIRE_MOUNTS.anthropic} (Anthropic Messages) or ${WIRE_MOUNTS.openai} ` +
-				"(OpenAI Responses).",
+			`${url.pathname} is not a wire mount. Point the client at ${WIRE_MOUNT_LIST}.`,
 		);
 	}
 
@@ -213,6 +243,15 @@ export async function routeRequest(
 		// rewritten and everything else about the URL is carried through.
 		const canonicalUrl = new URL(url);
 		canonicalUrl.pathname = match.logicalPath;
+		if (match.dialect === "voice") {
+			return routeVoiceRequest(
+				req,
+				canonicalUrl,
+				match.logicalPath,
+				deps,
+				upgrade,
+			);
+		}
 		const response = await routeMountedRequest(
 			req,
 			canonicalUrl,
@@ -280,7 +319,7 @@ export async function routeRequest(
 async function routeMountedRequest(
 	req: Request,
 	canonicalUrl: URL,
-	dialect: WireDialect,
+	dialect: AgentDialect,
 	logicalPath: string,
 	deps: RequestRouterDeps,
 ): Promise<Response> {
@@ -349,6 +388,111 @@ async function routeMountedRequest(
 	}
 }
 
+/** The prefix of a voice session's device secret. */
+const DEVICE_SECRET_PREFIX = "vds_";
+
+/** The credential the auth service would read: `x-api-key`, else a bearer token. */
+function presentedCredential(req: Request): string | null {
+	const apiKey = req.headers.get("x-api-key");
+	if (apiKey) return apiKey;
+	const parts = req.headers.get("authorization")?.trim().split(/\s+/);
+	return parts?.length === 2 && parts[0]?.toLowerCase() === "bearer"
+		? (parts[1] ?? null)
+		: null;
+}
+
+function voiceErrorResponse(error: VoiceHttpError): Response {
+	return Response.json(error.body(), {
+		status: error.status,
+		headers: { "Cache-Control": "no-store" },
+	});
+}
+
+/**
+ * `/wire/voice`: realtime voice sessions, which never reach proxy dispatch.
+ *
+ * Its own authentication ordering. `/webrtc` accepts the session's `vds_`
+ * device secret, which the registry checks, because the controller may hand
+ * the SDP exchange to the device. Everything else, `/webrtc` presented with
+ * any other credential included, needs a client key, checked before the route
+ * gate like the agent mounts. Ownership (403 `session_scope_mismatch`) is the
+ * registry's, since only it knows which key created a session. GETs, the
+ * control upgrade among them, are reads and do not count as key usage.
+ */
+async function routeVoiceRequest(
+	req: Request,
+	canonicalUrl: URL,
+	logicalPath: string,
+	deps: RequestRouterDeps,
+	upgrade: VoiceUpgrade | undefined,
+): Promise<Response | undefined> {
+	const route = matchVoiceRoute(req.method, logicalPath);
+	const credential = presentedCredential(req);
+	let caller: VoiceCaller;
+	if (
+		route?.kind === "webrtc" &&
+		credential?.startsWith(DEVICE_SECRET_PREFIX)
+	) {
+		caller = { kind: "device_secret", secret: credential };
+	} else {
+		let authResult: AuthenticationResult;
+		try {
+			authResult = await deps.authenticate(
+				req,
+				logicalPath,
+				req.method,
+				"api_key",
+				req.method === "GET" ? { recordUsage: false } : undefined,
+			);
+		} catch (authError) {
+			return terminalForRequestError(
+				req,
+				authError,
+				"auth",
+				canonicalUrl.pathname,
+				WIRE_MOUNTS.voice,
+			);
+		}
+		if (!authResult.isAuthenticated || !authResult.apiKeyId) {
+			return voiceErrorResponse(
+				new VoiceHttpError(
+					401,
+					"authentication_error",
+					authResult.error || API_KEY_REQUIRED_ERROR,
+				),
+			);
+		}
+		caller = {
+			kind: "api_key",
+			apiKeyId: authResult.apiKeyId,
+			apiKeyName: authResult.apiKeyName ?? null,
+		};
+	}
+
+	if (!route) {
+		return voiceErrorResponse(
+			new VoiceHttpError(
+				HTTP_STATUS.NOT_FOUND,
+				"not_found",
+				`${req.method} ${logicalPath} is not served under ${WIRE_MOUNTS.voice}. ` +
+					`Try ${otherMount("voice")}.`,
+			),
+		);
+	}
+
+	try {
+		return await deps.handleVoice(req, canonicalUrl, route, caller, upgrade);
+	} catch (dispatchError) {
+		return terminalForRequestError(
+			req,
+			dispatchError,
+			"dispatch",
+			canonicalUrl.pathname,
+			WIRE_MOUNTS.voice,
+		);
+	}
+}
+
 /**
  * The root of the port: management REST, the dashboard, and 404s.
  *
@@ -390,9 +534,7 @@ async function routeRootRequest(
 		return jsonError(
 			HTTP_STATUS.NOT_FOUND,
 			"not_found",
-			`${p} is no longer served at the root. Point the client at ` +
-				`${WIRE_MOUNTS.anthropic} (Anthropic Messages) or ${WIRE_MOUNTS.openai} ` +
-				"(OpenAI Responses).",
+			`${p} is no longer served at the root. Point the client at ${WIRE_MOUNT_LIST}.`,
 		);
 	}
 
@@ -533,8 +675,7 @@ async function routeRootRequest(
 	return jsonError(
 		HTTP_STATUS.NOT_FOUND,
 		"not_found",
-		`Unknown route: ${p}. Agent traffic belongs under ${WIRE_MOUNTS.anthropic} ` +
-			`or ${WIRE_MOUNTS.openai}.`,
+		`Unknown route: ${p}. Client traffic belongs under ${WIRE_MOUNT_LIST}.`,
 	);
 }
 
@@ -637,7 +778,7 @@ async function serveAgentRequest(
 	req: Request,
 	url: URL,
 	authResult: AuthenticationResult,
-	dialect: WireDialect,
+	dialect: AgentDialect,
 	deps: RequestRouterDeps,
 ): Promise<Response> {
 	// The identity every handler below is entitled to assume. The auth gate

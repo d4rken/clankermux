@@ -58,7 +58,7 @@ function policyOf(account: AccountResponse, key: AccountPolicyKey) {
 }
 
 describe("deriveAccountPolicies — provider inventory", () => {
-	it("gives a codex account all six of its flags, in table order", () => {
+	it("gives a codex account all seven of its flags, in table order", () => {
 		expect(
 			deriveAccountPolicies(
 				makeAccount({ provider: "codex", fastModeAvailable: true }),
@@ -70,7 +70,36 @@ describe("deriveAccountPolicies — provider inventory", () => {
 			"autoApplyExpiry",
 			"autoApplyWeekly",
 			"fastMode",
+			"voice",
 		]);
+	});
+
+	it("offers voice off the ChatGPT backend only while it is on", () => {
+		const keysOf = (account: AccountResponse) =>
+			deriveAccountPolicies(account).map((p) => p.key);
+		expect(
+			keysOf(makeAccount({ provider: "codex", fastModeAvailable: false })),
+		).not.toContain("voice");
+		const stranded = makeAccount({
+			provider: "codex",
+			fastModeAvailable: false,
+			voiceEnabled: true,
+		});
+		expect(keysOf(stranded)).toContain("voice");
+		expect(policyOf(stranded, "voice").enabled).toBe(true);
+	});
+
+	it("never offers voice outside Codex", () => {
+		for (const provider of ["anthropic", "zai", "devin"])
+			expect(
+				deriveAccountPolicies(
+					makeAccount({
+						provider,
+						voiceEnabled: true,
+						fastModeAvailable: true,
+					}),
+				).map((p) => p.key),
+			).not.toContain("voice");
 	});
 
 	it("omits fastMode where it cannot take effect, even when enabled", () => {
@@ -167,6 +196,16 @@ describe("deriveAccountPolicies — flag polarity", () => {
 		expect(policyOf(off, "autoApplyExpiry").enabled).toBe(false);
 		expect(policyOf(off, "autoApplyWeekly").enabled).toBe(false);
 		expect(policyOf(off, "fastMode").enabled).toBe(false);
+		expect(policyOf(off, "voice").enabled).toBe(false);
+	});
+
+	it("reads voiceEnabled straight through", () => {
+		const on = makeAccount({
+			provider: "codex",
+			fastModeAvailable: true,
+			voiceEnabled: true,
+		});
+		expect(policyOf(on, "voice").enabled).toBe(true);
 	});
 
 	it("enables peakHoursPause only when the zai flag is set", () => {
@@ -329,6 +368,15 @@ describe("describeAccountPolicy — descriptions pinned to the menu copy", () =>
 	it("pins peak-hours pause", () => {
 		expect(describeAccountPolicy("peakHoursPause", "zai").description).toBe(
 			"Automatically pause this account during Zai peak hours (14:00–18:00 SGT)",
+		);
+	});
+
+	it("pins voice calls, naming the training data control", () => {
+		const voice = describeAccountPolicy("voice", "codex");
+		expect(voice.chipLabel).toBe("Voice");
+		expect(voice.menuLabel).toBe("Voice calls");
+		expect(voice.description).toBe(
+			"Let this account serve realtime voice sessions on /wire/voice. The calls run on this ChatGPT account, so enable it only if the account's ChatGPT data controls have model training turned off. When OFF (default), voice sessions never use this account.",
 		);
 	});
 

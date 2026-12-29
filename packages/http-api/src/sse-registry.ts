@@ -11,14 +11,30 @@
  */
 
 const closers = new Set<() => void>();
+let admitting = true;
 
 /**
  * Register a closer for an active SSE stream. Returns an unregister
  * function; call it on normal stream teardown (cancel/abort) so the
  * registry doesn't accumulate dead closers. Unregistering is idempotent
  * and safe after `closeAllSseStreams()` has already run.
+ *
+ * Once shutdown has stopped admitting streams, a reconnecting dashboard's
+ * stream is closed right after it registers instead, so it cannot hold the
+ * drain open.
  */
 export function registerSseCloser(close: () => void): () => void {
+	if (!admitting) {
+		// After the caller has stored the unregister function it gets back.
+		queueMicrotask(() => {
+			try {
+				close();
+			} catch {
+				// Best-effort, as in closeAllSseStreams.
+			}
+		});
+		return () => {};
+	}
 	closers.add(close);
 	return () => {
 		closers.delete(close);
@@ -41,4 +57,14 @@ export function closeAllSseStreams(): number {
 		}
 	}
 	return snapshot.length;
+}
+
+/** Shutdown: every stream registered from here on is closed at once. */
+export function stopAdmittingSseStreams(): void {
+	admitting = false;
+}
+
+/** A new server generation serves dashboard streams again. */
+export function admitSseStreams(): void {
+	admitting = true;
 }

@@ -139,6 +139,26 @@ describe("createRequestsSummaryHandler", () => {
 		expect(body[1]).not.toHaveProperty("sdkBridgeTurnId");
 	});
 
+	it("carries the voice session a request was attributed to, and nothing for other rows", async () => {
+		const row = {
+			timestamp: 1_700_000_000_000,
+			method: "POST",
+			path: "/v1/responses",
+			account_used: "acc1",
+			status_code: 200,
+			success: 1,
+			error_message: null,
+		};
+		const { db } = mockDb([
+			{ ...row, id: "voiced", voice_session_id: "vs_abc" },
+			{ ...row, id: "plain", voice_session_id: null },
+		]);
+		const res = await createRequestsSummaryHandler(db)();
+		const body = (await res.json()) as Array<Record<string, unknown>>;
+		expect(body[0].voiceSessionId).toBe("vs_abc");
+		expect(body[1]).not.toHaveProperty("voiceSessionId");
+	});
+
 	it("omits the refusal and fallback fields for a legacy row with all NULLs", async () => {
 		const { db } = mockDb([
 			{

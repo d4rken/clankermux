@@ -26,6 +26,7 @@ import {
 } from "@clankermux/types";
 import { extractCorrelationTag } from "./correlation-tag";
 import { extractGatewayHints } from "./gateway-hint-headers";
+import { extractVoiceSessionId } from "./voice-session-header";
 
 const log = new Logger("RequestRecorder");
 
@@ -355,6 +356,11 @@ interface SaveRequestData extends GatewayHintMetadata {
 	 */
 	correlationTag?: string | null;
 	/**
+	 * The client's voice session id — mirrors `RequestData.voiceSessionId`.
+	 * Read off the captured request headers like `correlationTag`.
+	 */
+	voiceSessionId?: string | null;
+	/**
 	 * Provenance of the token vector this row actually carries — mirrors
 	 * `RequestData.usageSource`. Derived at persist time, never supplied by a
 	 * caller. Absent/null only for the one recoverable state (see
@@ -523,6 +529,8 @@ interface InternalRecord {
 	 * are what carry it; nothing downstream re-reads them.
 	 */
 	correlationTag: string | null;
+	/** The client's voice session id, or null; captured like `correlationTag`. */
+	voiceSessionId: string | null;
 	meta: RecordMeta;
 	billingType: string;
 	/** Captured request body bytes, null when discarded. */
@@ -700,6 +708,7 @@ export class RequestRecorder {
 		const record: InternalRecord = {
 			gatewayHints: extractGatewayHints(meta.requestHeaders),
 			correlationTag: extractCorrelationTag(meta.requestHeaders),
+			voiceSessionId: extractVoiceSessionId(meta.requestHeaders),
 			meta,
 			billingType,
 			reqBytes,
@@ -966,6 +975,7 @@ export class RequestRecorder {
 			// A request that never reached a provider still has to be findable by
 			// its tag — that is the case a client most wants to look up.
 			correlationTag: extractCorrelationTag(meta.requestHeaders),
+			voiceSessionId: extractVoiceSessionId(meta.requestHeaders),
 			meta,
 			billingType,
 			reqBytes,
@@ -1297,6 +1307,7 @@ export class RequestRecorder {
 			fallbackCreditClaimed: meta.fallbackCreditClaimed ?? undefined,
 			fallbackFromModel: meta.fallbackFromModel ?? undefined,
 			correlationTag: record.correlationTag,
+			voiceSessionId: record.voiceSessionId,
 			usageSource,
 		};
 		const payloadFrame = frame;

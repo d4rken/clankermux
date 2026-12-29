@@ -122,6 +122,7 @@ import { UnifiedClaimObservationRepository } from "./repositories/unified-claim-
 import { UnifiedSummaryObservationRepository } from "./repositories/unified-summary-observation.repository";
 import { UsageScopedSnapshotRepository } from "./repositories/usage-scoped-snapshot.repository";
 import { UsageSnapshotRepository } from "./repositories/usage-snapshot.repository";
+import { VoiceSessionRepository } from "./repositories/voice-session.repository";
 import { withRetryingMethods } from "./retry";
 import { runStorageUsageScanInWorker } from "./storage-usage-runner";
 import { type EmbeddedWorker, spawnEmbeddedWorker } from "./worker-spawn";
@@ -427,6 +428,9 @@ const RETENTION_USAGE_TABLES: ReadonlyArray<{
 	// Riders on the requests retention (FK cascade) — no control of their own.
 	{ key: "tool_calls", table: "request_tool_calls" },
 	{ key: "tool_errors", table: "request_tool_errors" },
+	// Rides the requests retention cutoff, pruned by started_at in the cleanup
+	// worker — no control of its own.
+	{ key: "voice_sessions", table: "voice_sessions" },
 ];
 
 /**
@@ -663,6 +667,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	readonly sdkBridgeTurns: SdkBridgeTurnRepository;
 	/** Not wrapped in `retrying`: its transitions must fail loudly, once. */
 	readonly sdkBridgeReleasedParks: SdkBridgeReleasedParkRepository;
+	readonly voiceSessions: VoiceSessionRepository;
 	private accounts: AccountRepository;
 	private requests: RequestRepository;
 	private oauth: OAuthRepository;
@@ -788,6 +793,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		);
 		this.sdkBridgeReleasedParks = new SdkBridgeReleasedParkRepository(
 			this.adapter,
+		);
+		this.voiceSessions = retrying(
+			new VoiceSessionRepository(this.adapter),
+			"voiceSessions",
 		);
 		this.accounts = retrying(new AccountRepository(this.adapter), "accounts");
 		this.requests = retrying(new RequestRepository(this.adapter), "requests");
@@ -1984,6 +1993,13 @@ OAuth tokens will need to be re-authenticated.
 	): Promise<void> {
 		await this.adapter.run(
 			"UPDATE accounts SET codex_fast_mode_enabled = ? WHERE id = ?",
+			[enabled ? 1 : 0, accountId],
+		);
+	}
+
+	async setVoiceEnabled(accountId: string, enabled: boolean): Promise<void> {
+		await this.adapter.run(
+			"UPDATE accounts SET voice_enabled = ? WHERE id = ?",
 			[enabled ? 1 : 0, accountId],
 		);
 	}

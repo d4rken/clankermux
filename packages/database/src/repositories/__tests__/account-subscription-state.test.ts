@@ -49,6 +49,7 @@ function makeDb(): { db: Database; repo: AccountRepository } {
 			codex_auto_apply_reset_credits_enabled INTEGER NOT NULL DEFAULT 0,
 			codex_auto_apply_reset_on_weekly_limit_enabled INTEGER NOT NULL DEFAULT 0,
 			codex_fast_mode_enabled INTEGER NOT NULL DEFAULT 0,
+			voice_enabled INTEGER NOT NULL DEFAULT 0,
 			anthropic_auto_apply_banked_resets_enabled INTEGER NOT NULL DEFAULT 0,
 			anthropic_auto_apply_banked_reset_on_weekly_limit_enabled INTEGER NOT NULL DEFAULT 0,
 			custom_endpoint TEXT,

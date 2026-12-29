@@ -50,6 +50,7 @@ interface AccountListProps {
 	onPeakHoursPauseToggle?: (account: Account) => void;
 	onAutoApplyResetCreditsToggle?: (account: Account) => void;
 	onFastModeToggle?: (account: Account) => void;
+	onVoiceToggle?: (account: Account) => void;
 	onAutoApplyResetOnWeeklyLimitToggle?: (account: Account) => void;
 	onAutoApplyBankedResetsToggle?: (account: Account) => void;
 	onAutoApplyBankedResetOnWeeklyLimitToggle?: (account: Account) => void;
@@ -86,6 +87,7 @@ export function AccountList({
 	onPeakHoursPauseToggle,
 	onAutoApplyResetCreditsToggle,
 	onFastModeToggle,
+	onVoiceToggle,
 	onAutoApplyResetOnWeeklyLimitToggle,
 	onAutoApplyBankedResetsToggle,
 	onAutoApplyBankedResetOnWeeklyLimitToggle,
@@ -194,6 +196,7 @@ export function AccountList({
 					onPeakHoursPauseToggle={onPeakHoursPauseToggle}
 					onAutoApplyResetCreditsToggle={onAutoApplyResetCreditsToggle}
 					onFastModeToggle={onFastModeToggle}
+					onVoiceToggle={onVoiceToggle}
 					onAutoApplyResetOnWeeklyLimitToggle={
 						onAutoApplyResetOnWeeklyLimitToggle
 					}

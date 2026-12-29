@@ -28,6 +28,8 @@ interface TimeRangeSelectorProps {
 	value: TimeRange;
 	onChange: (value: TimeRange) => void;
 	ariaLabel?: string;
+	/** The ranges to offer, in display order. Omitted ⇒ all six. */
+	ranges?: ReadonlyArray<TimeRange>;
 }
 
 const RANGE_OPTIONS: ReadonlyArray<{ value: TimeRange; label: string }> = [
@@ -43,7 +45,11 @@ export function TimeRangeSelector({
 	value,
 	onChange,
 	ariaLabel,
+	ranges,
 }: TimeRangeSelectorProps) {
+	const options = ranges
+		? RANGE_OPTIONS.filter((option) => ranges.includes(option.value))
+		: RANGE_OPTIONS;
 	return (
 		<div className="flex items-center gap-item">
 			<Clock className="h-4 w-4 text-muted-foreground" />
@@ -52,7 +58,7 @@ export function TimeRangeSelector({
 					<SelectValue />
 				</SelectTrigger>
 				<SelectContent>
-					{RANGE_OPTIONS.map((range) => (
+					{options.map((range) => (
 						<SelectItem key={range.value} value={range.value}>
 							{range.label}
 						</SelectItem>

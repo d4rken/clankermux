@@ -250,6 +250,7 @@ export async function startGateway(opts: {
 				apiKeyName,
 			),
 		handleModels: async () => new Response(null, { status: 404 }),
+		handleVoice: async () => new Response(null, { status: 404 }),
 		withDashboard: false,
 		dashboardManifest: null,
 		serveDashboardFile: () => new Response(null, { status: 404 }),

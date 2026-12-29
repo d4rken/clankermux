@@ -26,6 +26,9 @@ export const CODEX_EXEC_ORIGINATOR = "codex_exec";
 /** The CLI before any client names itself: `codex login`. */
 export const CODEX_LOGIN_ORIGINATOR = "codex_cli_rs";
 
+/** The interactive TUI, the only Codex client that places voice calls. */
+export const CODEX_TUI_ORIGINATOR = "codex-tui";
+
 /** OpenAI's OAuth client id for the Codex CLI, shared by every account. */
 export const CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 
@@ -51,6 +54,9 @@ export const CODEX_USER_AGENT = `${userAgentPrefix(CODEX_EXEC_ORIGINATOR)} (${CO
 /** `codex_cli_rs/0.177.1 (Debian 13.0.0; x86_64) xterm-256color`: no client yet. */
 export const CODEX_LOGIN_USER_AGENT = userAgentPrefix(CODEX_LOGIN_ORIGINATOR);
 
+/** `codex-tui/0.177.1 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.177.1)`. */
+export const CODEX_TUI_USER_AGENT = `${userAgentPrefix(CODEX_TUI_ORIGINATOR)} (${CODEX_TUI_ORIGINATOR}; ${CODEX_VERSION})`;
+
 /**
  * Where prepareHeaders parks a Codex client's own User-Agent (already
  * version-aligned) until the body transform knows whether the attempt is a
@@ -62,9 +68,9 @@ export const CODEX_CLIENT_USER_AGENT_HEADER =
 
 /** Originators of the first-party Codex clients whose persona we may keep. */
 const CODEX_CLIENT_ORIGINATORS: ReadonlySet<string> = new Set([
-	"codex_cli_rs",
-	"codex-tui",
-	"codex_exec",
+	CODEX_LOGIN_ORIGINATOR,
+	CODEX_TUI_ORIGINATOR,
+	CODEX_EXEC_ORIGINATOR,
 	"codex_vscode",
 ]);
 
@@ -372,6 +378,47 @@ export function codexNativePingHeaders(
 	const headers = codexExecInferenceHeaders(accessToken);
 	setCodexExecStreamExclusions(headers);
 	applyChatGptAccountId(headers, chatGptBackend);
+	return headers;
+}
+
+export interface CodexRealtimeHeadersInput {
+	accessToken: string;
+	/** UUIDv7 standing in for a fresh root thread's id and session id. */
+	threadId: string;
+	/** UUIDv4, one per voice conversation. */
+	voiceSessionId: string;
+}
+
+/**
+ * A voice call in the `codex-tui` persona (openai/codex @ 3acc776,
+ * codex-rs/tui/src/realtime_call.rs and
+ * core/src/realtime_conversation.rs realtime_request_headers):
+ *
+ *   call-create  POST backend-api/codex/realtime/calls   x-session-id = threadId
+ *   sideband     GET  wss://api.openai.com/v1/live/<id>  x-session-id = callId
+ *
+ * `ChatGPT-Account-ID` comes from the token's own claims on both legs.
+ */
+export function codexRealtimeHeaders(
+	input: CodexRealtimeHeadersInput &
+		({ leg: "call-create" } | { leg: "sideband"; callId: string }),
+): Headers {
+	const headers = new Headers({
+		Version: CODEX_VERSION,
+		"session-id": input.threadId,
+		"thread-id": input.threadId,
+		"x-codex-turn-metadata": JSON.stringify({ thread_source: "user" }),
+		"x-session-id": input.leg === "sideband" ? input.callId : input.threadId,
+		"voice-session-id": input.voiceSessionId,
+		"openai-alpha": "quicksilver=v2",
+		originator: CODEX_TUI_ORIGINATOR,
+		"User-Agent": CODEX_TUI_USER_AGENT,
+		Authorization: `Bearer ${input.accessToken}`,
+	});
+	if (input.leg === "call-create") {
+		headers.set("Content-Type", "application/json");
+	}
+	applyChatGptAccountId(headers, true);
 	return headers;
 }
 

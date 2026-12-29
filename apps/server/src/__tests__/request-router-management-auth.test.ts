@@ -125,6 +125,9 @@ function makeDeps(options: Options = {}): {
 		async handleModels() {
 			return new Response("{}", { status: 200 });
 		},
+		async handleVoice() {
+			return new Response("{}", { status: 200 });
+		},
 		withDashboard,
 		dashboardManifest: withDashboard
 			? { "/assets/app.js": "/assets/app.js" }

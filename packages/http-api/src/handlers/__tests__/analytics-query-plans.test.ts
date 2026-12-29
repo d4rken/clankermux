@@ -468,6 +468,7 @@ const PRODUCTION_STAT1: ReadonlyArray<readonly [string, string, string]> = [
 	["requests", "idx_requests_timestamp", "1087289 1"],
 	["requests", "idx_requests_timestamp_account", "1087289 1 1"],
 	["requests", "idx_requests_tokens", "1066430 1 1"],
+	["requests", "idx_requests_voice_session", "0 0"],
 	["requests", "sqlite_autoindex_requests_1", "1087289 1"],
 	["request_routing", "idx_request_routing_affinity", "368419 201 1"],
 	["request_routing", "idx_request_routing_decision", "368728 401 1"],
@@ -523,6 +524,7 @@ const PRODUCTION_REQUESTS_INDEX_ORDER = [
 	"idx_requests_correlation_tag",
 	"idx_requests_sdk_bridge_turn",
 	"idx_requests_sdk_bridge_leg",
+	"idx_requests_voice_session",
 ];
 
 function loadProductionStats(): void {

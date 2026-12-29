@@ -89,6 +89,7 @@ describe("ensureSchema completeness", () => {
 			"codex_auto_apply_reset_credits_enabled",
 			"codex_auto_apply_reset_on_weekly_limit_enabled",
 			"codex_fast_mode_enabled",
+			"voice_enabled",
 			"anthropic_auto_apply_banked_resets_enabled",
 			"anthropic_auto_apply_banked_reset_on_weekly_limit_enabled",
 			"pause_reason",
@@ -264,6 +265,40 @@ describe("ensureSchema completeness", () => {
 		]) {
 			expect(indexExists(db, idx)).toBe(true);
 		}
+	});
+
+	it("creates the voice_sessions table and its indexes", () => {
+		expect(tableExists(db, "voice_sessions")).toBe(true);
+		const cols = columnNames(db, "voice_sessions");
+		for (const col of [
+			"id",
+			"api_key_id",
+			"api_key_name",
+			"account_id",
+			"account_name",
+			"backend",
+			"call_id",
+			"started_at",
+			"connected_at",
+			"ended_at",
+			"close_reason",
+			"connected_seconds",
+			"delegation_count",
+			"metadata_client_ref",
+		]) {
+			expect(cols.has(col)).toBe(true);
+		}
+		for (const idx of [
+			"idx_voice_sessions_started",
+			"idx_voice_sessions_api_key",
+		]) {
+			expect(indexExists(db, idx)).toBe(true);
+		}
+	});
+
+	it("creates requests.voice_session_id and its partial index", () => {
+		expect(columnNames(db, "requests").has("voice_session_id")).toBe(true);
+		expect(indexExists(db, "idx_requests_voice_session")).toBe(true);
 	});
 
 	it("creates the representative performance indexes", () => {

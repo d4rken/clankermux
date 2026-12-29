@@ -618,6 +618,27 @@ export const POST_FLOOR_TABLE_BASELINES: Readonly<
 		columns: ["account_id", "last_read_at", "reading", "reading_observed_at"],
 		source: "create-table-at-intro",
 	},
+	voice_sessions: {
+		shipped: "2026-12-26",
+		commit: "unreleased",
+		columns: [
+			"id",
+			"api_key_id",
+			"api_key_name",
+			"account_id",
+			"account_name",
+			"backend",
+			"call_id",
+			"started_at",
+			"connected_at",
+			"ended_at",
+			"close_reason",
+			"connected_seconds",
+			"delegation_count",
+			"metadata_client_ref",
+		],
+		source: "create-table-at-intro",
+	},
 };
 
 /**

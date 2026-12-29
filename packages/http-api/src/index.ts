@@ -108,7 +108,12 @@ export {
 } from "./services/setup-code";
 // Export SSE shutdown registry (used by server shutdown to close endless
 // dashboard streams before the HTTP drain)
-export { closeAllSseStreams, registerSseCloser } from "./sse-registry";
+export {
+	admitSseStreams,
+	closeAllSseStreams,
+	registerSseCloser,
+	stopAdmittingSseStreams,
+} from "./sse-registry";
 // Export types
 export * from "./types";
 // Export utilities

@@ -22,7 +22,8 @@
 		"@clankermux/security": "workspace:*",
 		"@clankermux/types": "workspace:*",
 		"@clankermux/openai-chat-adapter": "workspace:*",
-		"@clankermux/claude-sdk-bridge": "workspace:*"
+		"@clankermux/claude-sdk-bridge": "workspace:*",
+		"@clankermux/voice-gateway": "workspace:*"
 	},
 	"devDependencies": {
 		"@clankermux/test-support": "workspace:*"

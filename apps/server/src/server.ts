@@ -34,6 +34,7 @@ import {
 import {
 	APIRouter,
 	AuthService,
+	admitSseStreams,
 	ClientRouter,
 	closeAllSseStreams,
 	issueSetupCodeAtStartup,
@@ -42,6 +43,7 @@ import {
 	refreshOpenRouterAccountsOnStartup,
 	SessionAuthService,
 	SetupCodeService,
+	stopAdmittingSseStreams,
 	terminateAnalyticsWorker,
 } from "@clankermux/http-api";
 import { LeastUsedStrategy, SessionStrategy } from "@clankermux/load-balancer";
@@ -167,6 +169,7 @@ import {
 	runHourlyRetentionMaintenance,
 	runStartupRetentionCleanup,
 } from "./retention-maintenance";
+import { createServingStopper } from "./serving-stop";
 import { SubscriptionPaymentRecorder } from "./subscription-payment-recorder";
 import {
 	startUsagePollingFor,
@@ -175,6 +178,7 @@ import {
 import { shouldStopPollingPausedAccount } from "./usage-polling-halt";
 import { createUsagePollingTokenProvider } from "./usage-polling-token-provider";
 import { UsageSnapshotSampler } from "./usage-snapshot-sampler";
+import { VoiceGateway, type VoiceSocketData } from "./voice-gateway-wiring";
 import { WIRE_MOUNTS } from "./wire-mounts";
 
 /**
@@ -338,6 +342,25 @@ let anthropicBankedResetApplyScheduler: AnthropicBankedResetApplyScheduler | nul
 let quotaDriftScheduler: QuotaDriftScheduler | null = null;
 let affinityPinPersistence: AffinityPinPersistence | null = null;
 let sdkBridge: SdkBridgeWiring | null = null;
+let voiceGateway: VoiceGateway | null = null;
+
+/** One per `serve()`: a stop handle stops only the server it was returned with. */
+const servingStopper = createServingStopper(() => ({
+	stopAdmittingSse: stopAdmittingSseStreams,
+	closeSseStreams: closeAllSseStreams,
+	shutdownVoice: () => {
+		const voice = voiceGateway;
+		voiceGateway = null;
+		return voice ? voice.shutdown() : null;
+	},
+	beginBridgeShutdown: () => sdkBridge?.beginShutdown(),
+	drainHttp,
+	log: {
+		info: (message) => console.log(message),
+		warn: (message, error) => console.warn(message, error),
+	},
+}));
+
 let strategyGeneration = 0;
 let memoryMonitorInterval: Timer | null = null;
 // Track usage polling retry timeouts for cleanup
@@ -646,12 +669,7 @@ export default async function startServer(options?: {
 		}
 		return {
 			port: existingPort,
-			stop: () => {
-				if (serverInstance) {
-					serverInstance.stop();
-					serverInstance = null;
-				}
-			},
+			stop: servingStopper.handle(servingStopper.generation),
 		};
 	}
 
@@ -1247,6 +1265,13 @@ export default async function startServer(options?: {
 	// The graceful path disposes it explicitly after the HTTP drain; this covers
 	// every other exit that runs the disposables.
 	registerDisposable({ dispose: () => bridgeWiring.dispose() });
+	// Before serve(), and it closes the session rows a previous process left
+	// open: every call ends with the process that held it.
+	const voice = await VoiceGateway.start({
+		proxyContext,
+		store: dbOps.voiceSessions,
+	});
+	voiceGateway = voice;
 	await clients.bootstrap();
 	for (const account of await dbOps.getAllAccounts()) {
 		const evidence = await modelPermissions.permissions(account);
@@ -1561,6 +1586,8 @@ export default async function startServer(options?: {
 				apiKeyId,
 				dialect,
 			),
+		handleVoice: (req, url, route, caller, upgrade) =>
+			voice.handle(req, url, route, caller, upgrade),
 		withDashboard,
 		dashboardManifest,
 		serveDashboardFile,
@@ -1584,16 +1611,23 @@ export default async function startServer(options?: {
 						},
 					}
 				: {}),
-			async fetch(req: Request, server: Server<undefined>) {
+			async fetch(req: Request, server: Server<VoiceSocketData>) {
 				// Stash the live Bun Server so the proxy can re-arm a held/streaming
 				// connection's idle timer via server.timeout(req, N). Assigned here
 				// (not just after serve()) so it's set even on the very first request.
 				proxyContext.server = server;
-				return await routeRequest(req, routerDeps);
+				// Undefined only after the voice control route upgraded the request.
+				return await routeRequest(req, routerDeps, (data) =>
+					server.upgrade(req, { data }),
+				);
 			},
+			// The voice control channel, the only WebSocket this server accepts.
+			websocket: voice.websocket,
 		};
 
 		serverInstance = serve(serverConfig);
+		servingStopper.begin();
+		admitSseStreams();
 		// Make the live Server reachable from the proxy for idle-timer re-arming.
 		// The fetch handler also assigns this per-request (covers the type), but
 		// stashing it here too keeps non-request callers (e.g. schedulers driving
@@ -1737,9 +1771,10 @@ ${tlsEnabled ? "🔒 TLS: enabled" : ""}
 📊 Dashboard: ${dashboardStatus}
 🔗 API Base: ${protocol}://${displayHost}:${serverInstance.port}/api
 
-Agent base URLs (the mount names the wire dialect the client speaks, not the account pool):
+Client base URLs (the mount names the wire dialect the client speaks, not the account pool):
 - Anthropic Messages: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.anthropic}
 - OpenAI Responses/Chat: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.openai}
+- Realtime voice: ${protocol}://${displayHost}:${serverInstance.port}${WIRE_MOUNTS.voice}/v1
 
 Available endpoints:
 - GET    ${protocol}://localhost:${serverInstance.port}/api/accounts    → List accounts
@@ -2016,13 +2051,62 @@ Available endpoints:
 
 	return {
 		port: serverPort,
-		stop: () => {
-			if (serverInstance) {
-				serverInstance.stop();
-				serverInstance = null;
-			}
-		},
+		stop: servingStopper.handle(servingStopper.generation),
 	};
+}
+
+async function drainHttp(): Promise<void> {
+	// Stop accepting new connections and wait for in-flight HTTP requests
+	// (including streaming responses) to complete. stop() without args is
+	// Bun's graceful variant; stop(true) would force-close active conns.
+	//
+	// stop() is RACED against an idle watcher rather than awaited alone: it
+	// has been observed not resolving long after the last real request
+	// finished (see drain-idle.ts). On a normal drain stop() wins and
+	// nothing changes; the watcher only wins when the drain is stuck with
+	// no work left, and then we force-close whatever is holding it.
+	if (serverInstance) {
+		console.log("Draining in-flight HTTP requests...");
+		const server = serverInstance;
+		// `stop()` can reject OR throw synchronously. Either way the drain
+		// is over as far as this branch is concerned, but a REJECTED stop is
+		// not evidence the server actually stopped, so it force-closes too.
+		const stopped = (async () => {
+			try {
+				await server.stop();
+				return "stopped" as const;
+			} catch (err) {
+				console.warn("⚠️ serverInstance.stop() threw:", err);
+				return "stop-failed" as const;
+			}
+		})();
+		const idleWatcher = waitForDrainIdle({
+			getPendingCount: () => server.pendingRequests + server.pendingWebSockets,
+		});
+		const outcome = await Promise.race([
+			stopped,
+			idleWatcher.promise.then(() => "idle" as const),
+		]);
+		idleWatcher.cancel();
+		if (outcome !== "stopped") {
+			// The pending counts go into the log on purpose: if the idle
+			// branch keeps winning, they are the evidence for why a graceful
+			// stop() outlives the work it is supposed to be draining.
+			console.warn(
+				`⚠️ HTTP drain ended as "${outcome}" (pendingRequests=${server.pendingRequests}, pendingWebSockets=${server.pendingWebSockets}); force-closing remaining connections`,
+			);
+			try {
+				// Awaited: the disposal below must not race connections that
+				// are still being torn down. The shutdown watchdog bounds a
+				// force-close that hangs in turn.
+				await server.stop(true);
+			} catch (err) {
+				console.warn("⚠️ serverInstance.stop(true) threw:", err);
+			}
+		}
+		if (serverInstance === server) serverInstance = null;
+		console.log("HTTP drain complete");
+	}
 }
 
 // Max wall-clock time between SIGTERM and process exit. The Caddy front proxy
@@ -2189,76 +2273,8 @@ async function handleGracefulShutdown(signal: string) {
 
 		usageCache.clear(); // Stop all usage polling
 
-		// Endless dashboard SSE streams (requests/logs heartbeats) would hold
-		// the drain below until the watchdog; close them proactively —
-		// EventSource auto-reconnects through the front proxy once we're back.
-		const closedSseStreams = closeAllSseStreams();
-		if (closedSseStreams > 0) {
-			console.log(
-				`Closed ${closedSseStreams} dashboard SSE stream(s) before drain`,
-			);
-		}
-
-		// No new bridged turns from here on. Parked ones are released: their
-		// sessions wait on disk and the client's tool results resume them after
-		// the restart (one that cannot be released ends now). Turns still
-		// running finish during the drain, and any that park then are released
-		// too; their Claude Code model calls use the bridge's own loopback
-		// listener.
-		sdkBridge?.beginShutdown();
-
-		// Stop accepting new connections and wait for in-flight HTTP requests
-		// (including streaming responses) to complete. stop() without args is
-		// Bun's graceful variant; stop(true) would force-close active conns.
-		//
-		// stop() is RACED against an idle watcher rather than awaited alone: it
-		// has been observed not resolving long after the last real request
-		// finished (see drain-idle.ts). On a normal drain stop() wins and
-		// nothing changes; the watcher only wins when the drain is stuck with
-		// no work left, and then we force-close whatever is holding it.
-		if (serverInstance) {
-			console.log("Draining in-flight HTTP requests...");
-			const server = serverInstance;
-			// `stop()` can reject OR throw synchronously. Either way the drain
-			// is over as far as this branch is concerned, but a REJECTED stop is
-			// not evidence the server actually stopped, so it force-closes too.
-			const stopped = (async () => {
-				try {
-					await server.stop();
-					return "stopped" as const;
-				} catch (err) {
-					console.warn("⚠️ serverInstance.stop() threw:", err);
-					return "stop-failed" as const;
-				}
-			})();
-			const idleWatcher = waitForDrainIdle({
-				getPendingCount: () =>
-					server.pendingRequests + server.pendingWebSockets,
-			});
-			const outcome = await Promise.race([
-				stopped,
-				idleWatcher.promise.then(() => "idle" as const),
-			]);
-			idleWatcher.cancel();
-			if (outcome !== "stopped") {
-				// The pending counts go into the log on purpose: if the idle
-				// branch keeps winning, they are the evidence for why a graceful
-				// stop() outlives the work it is supposed to be draining.
-				console.warn(
-					`⚠️ HTTP drain ended as "${outcome}" (pendingRequests=${server.pendingRequests}, pendingWebSockets=${server.pendingWebSockets}); force-closing remaining connections`,
-				);
-				try {
-					// Awaited: the disposal below must not race connections that
-					// are still being torn down. The shutdown watchdog bounds a
-					// force-close that hangs in turn.
-					await server.stop(true);
-				} catch (err) {
-					console.warn("⚠️ serverInstance.stop(true) threw:", err);
-				}
-			}
-			serverInstance = null;
-			console.log("HTTP drain complete");
-		}
+		// SSE streams, voice calls, new bridged turns, then the HTTP drain.
+		await servingStopper.stop(servingStopper.generation);
 
 		// Stop dashboard analytics first; HTTP drain above guarantees no new
 		// analytics calls are being accepted.

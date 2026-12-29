@@ -1,5 +1,12 @@
-import { describe, expect, it } from "bun:test";
-import { closeAllSseStreams, registerSseCloser } from "../sse-registry";
+import { afterEach, describe, expect, it } from "bun:test";
+import {
+	admitSseStreams,
+	closeAllSseStreams,
+	registerSseCloser,
+	stopAdmittingSseStreams,
+} from "../sse-registry";
+
+afterEach(() => admitSseStreams());
 
 describe("sse-registry", () => {
 	it("invokes a registered closer and reports the count", () => {
@@ -50,5 +57,32 @@ describe("sse-registry", () => {
 		expect(() => unregister()).not.toThrow();
 		// And it must not have resurrected anything.
 		expect(closeAllSseStreams()).toBe(0);
+	});
+
+	it("closes a stream registered after admission stopped, once its registration returns", async () => {
+		closeAllSseStreams();
+		stopAdmittingSseStreams();
+		let calls = 0;
+		const unregister = registerSseCloser(() => {
+			calls++;
+		});
+		expect(calls).toBe(0);
+		await Promise.resolve();
+		expect(calls).toBe(1);
+		expect(closeAllSseStreams()).toBe(0);
+		expect(() => unregister()).not.toThrow();
+	});
+
+	it("admits streams again after admitSseStreams", async () => {
+		closeAllSseStreams();
+		stopAdmittingSseStreams();
+		admitSseStreams();
+		let calls = 0;
+		registerSseCloser(() => {
+			calls++;
+		});
+		await Promise.resolve();
+		expect(calls).toBe(0);
+		expect(closeAllSseStreams()).toBe(1);
 	});
 });

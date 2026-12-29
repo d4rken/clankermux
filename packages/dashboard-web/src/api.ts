@@ -39,6 +39,8 @@ import type {
 	UsageCeilings,
 	UsageHistoryResponse,
 	UsageScopedHistoryResponse,
+	VoiceSessionsResponse,
+	VoiceSummaryResponse,
 } from "@clankermux/types";
 import { API_LIMITS, API_TIMEOUT } from "./constants";
 import { canonicalSections } from "./lib/analytics-sections";
@@ -1306,6 +1308,42 @@ class API extends HttpClient {
 		}
 	}
 
+	/** Realtime voice sessions, newest first. `before` is a `nextBefore` cursor. */
+	async getVoiceSessions(
+		opts: { limit?: number; before?: string | null } = {},
+	): Promise<VoiceSessionsResponse> {
+		const startTime = Date.now();
+		const params = new URLSearchParams();
+		if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+		if (opts.before) params.set("before", opts.before);
+		const query = params.toString();
+		const url = `/api/voice/sessions${query ? `?${query}` : ""}`;
+		this.logger.debug(`→ GET ${url}`);
+		try {
+			const response = await this.get<VoiceSessionsResponse>(url);
+			this.logger.debug(`← GET ${url} - 200 (${Date.now() - startTime}ms)`);
+			return response;
+		} catch (error) {
+			this.logger.debug(`← GET ${url} - failed (${Date.now() - startTime}ms)`);
+			throw error;
+		}
+	}
+
+	/** Per-account voice totals over sessions started in the last `days` days. */
+	async getVoiceSummary(days: number): Promise<VoiceSummaryResponse> {
+		const startTime = Date.now();
+		const url = `/api/voice/summary?${new URLSearchParams({ days: String(days) }).toString()}`;
+		this.logger.debug(`→ GET ${url}`);
+		try {
+			const response = await this.get<VoiceSummaryResponse>(url);
+			this.logger.debug(`← GET ${url} - 200 (${Date.now() - startTime}ms)`);
+			return response;
+		} catch (error) {
+			this.logger.debug(`← GET ${url} - failed (${Date.now() - startTime}ms)`);
+			throw error;
+		}
+	}
+
 	async getSdkBridgeHealth(range: string): Promise<SdkBridgeHealthResponse> {
 		const startTime = Date.now();
 		const url = `/api/analytics/sdk-bridge-health?${new URLSearchParams({ range }).toString()}`;
@@ -2525,6 +2563,22 @@ class API extends HttpClient {
 		enabled: boolean,
 	): Promise<void> {
 		const url = `/api/accounts/${accountId}/fast-mode`;
+		this.logger.debug(`→ POST ${url}`, { enabled });
+		try {
+			await this.post(url, { enabled: enabled ? 1 : 0 });
+			this.logger.debug(`← POST ${url} - 200`);
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, { error });
+			if (error instanceof HttpError) throw new Error(error.message);
+			throw error;
+		}
+	}
+
+	async updateAccountVoiceEnabled(
+		accountId: string,
+		enabled: boolean,
+	): Promise<void> {
+		const url = `/api/accounts/${accountId}/voice`;
 		this.logger.debug(`→ POST ${url}`, { enabled });
 		try {
 			await this.post(url, { enabled: enabled ? 1 : 0 });
