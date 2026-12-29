@@ -84,16 +84,14 @@ export function callIdFromLocation(location: string | null): string | null {
 const FAILURE_MESSAGE_MAX_CHARS = 200;
 
 /**
- * A refusal body's code, type and a short message: JSON
- * `error.{code,type,message}`, `detail`, or the text.
+ * A refusal body's code and a short message, for logs and the public code
+ * allowlist: JSON `error.{code,message}`, `detail`, or the text.
  */
 export function upstreamFailure(body: string): {
 	code: string | null;
-	type: string | null;
 	message: string;
 } {
 	let code: string | null = null;
-	let type: string | null = null;
 	let message = body.trim();
 	try {
 		const parsed: unknown = JSON.parse(body);
@@ -102,9 +100,6 @@ export function upstreamFailure(body: string): {
 			const detail = isRecord(parsed.detail) ? parsed.detail : null;
 			const c = error.code ?? detail?.code;
 			code = typeof c === "string" ? c : null;
-			if (isRecord(parsed.error) && typeof parsed.error.type === "string") {
-				type = parsed.error.type;
-			}
 			const m =
 				error.message ??
 				(typeof parsed.detail === "string" ? parsed.detail : detail?.message);
@@ -114,5 +109,30 @@ export function upstreamFailure(body: string): {
 		// Plain text, as GPT-Live's own 403 is.
 	}
 	if (message.length === 0) message = "no body";
-	return { code, type, message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS) };
+	return { code, message: message.slice(0, FAILURE_MESSAGE_MAX_CHARS) };
+}
+
+/**
+ * The `error.code` and `error.type` the quota sink classifies on, under the
+ * agent path's conditions: a JSON content type and a nested `error` object.
+ * Null for anything else, a top-level or `detail.code` included.
+ */
+export function errorEvidence(
+	body: string,
+	contentType: string | null,
+): { code: string | null; type: string | null } | null {
+	if (!contentType?.includes("application/json")) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(body);
+	} catch {
+		return null;
+	}
+	if (!isRecord(parsed) || !isRecord(parsed.error)) return null;
+	const { code, type } = parsed.error;
+	const evidence = {
+		code: typeof code === "string" ? code : null,
+		type: typeof type === "string" ? type : null,
+	};
+	return evidence.code === null && evidence.type === null ? null : evidence;
 }

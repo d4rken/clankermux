@@ -42,6 +42,7 @@ import {
 	callCreateBody,
 	callCreateUrl,
 	callIdFromLocation,
+	errorEvidence,
 	GPT_LIVE_CALLS_BASE_URL,
 	GPT_LIVE_SIDEBAND_BASE_URL,
 	SIDEBAND_404_RETRY_DELAYS_MS,
@@ -186,14 +187,14 @@ export class GptLiveBackend implements VoiceBackend {
 				? callIdFromLocation(response.headers.get("location"))
 				: null;
 			const text = await settled(response.text());
-			const failure = upstreamFailure(text.ok ? text.value : "");
+			const replyText = text.ok ? text.value : "";
+			const failure = upstreamFailure(replyText);
 			this.observe(observe, {
 				status,
 				headers: response.headers,
-				error:
-					success || (failure.code === null && failure.type === null)
-						? null
-						: { code: failure.code, type: failure.type },
+				error: success
+					? null
+					: errorEvidence(replyText, response.headers.get("content-type")),
 			});
 			if (status === 401 && attempt === 0) {
 				const fresh = await untilAborted(

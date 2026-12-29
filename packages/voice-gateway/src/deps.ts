@@ -34,7 +34,7 @@ export interface VoiceQuotaSink {
 export interface VoiceCallCreateResponse {
 	status: number;
 	headers: Headers;
-	/** `error.code` / `error.type` of a JSON error body, or null for any other body. */
+	/** `error.code` / `error.type` of a JSON body's nested `error` object, or null for any other body. */
 	error: { code: string | null; type: string | null } | null;
 }
 

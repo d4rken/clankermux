@@ -491,6 +491,40 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		});
 	}
 
+	for (const [label, reply] of [
+		[
+			"a top-level code",
+			() => Response.json({ code: "usage_not_included" }, { status: 429 }),
+		],
+		[
+			"a detail.code",
+			() =>
+				Response.json(
+					{ detail: { code: "usage_not_included" } },
+					{ status: 429 },
+				),
+		],
+		[
+			"a nested code without a JSON content type",
+			() =>
+				new Response('{"error":{"code":"usage_not_included"}}', {
+					status: 429,
+					headers: { "content-type": "text/plain" },
+				}),
+		],
+	] as const) {
+		it(`hands the quota sink no error evidence for ${label}`, async () => {
+			mock.callReply.set(tokens.current.get("a") as string, reply);
+			const call = await startCall();
+			expect(call.answer.ok).toBe(true);
+			expect(quota[0]).toMatchObject({
+				accountId: "a",
+				status: 429,
+				error: null,
+			});
+		});
+	}
+
 	it("treats a 404 as unavailable: the next account, no cooldown", async () => {
 		mock.callReply.set(
 			tokens.current.get("a") as string,

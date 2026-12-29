@@ -3,6 +3,7 @@ import {
 	callCreateBody,
 	callCreateUrl,
 	callIdFromLocation,
+	errorEvidence,
 	GPT_LIVE_CALLS_BASE_URL,
 	GPT_LIVE_SIDEBAND_BASE_URL,
 	sidebandUrl,
@@ -94,31 +95,50 @@ describe("GPT-Live wire", () => {
 	it("summarises an upstream refusal", () => {
 		expect(upstreamFailure("Voice session access denied")).toEqual({
 			code: null,
-			type: null,
 			message: "Voice session access denied",
 		});
 		expect(upstreamFailure('{"detail":"Voice session access denied"}')).toEqual(
-			{
-				code: null,
-				type: null,
-				message: "Voice session access denied",
-			},
+			{ code: null, message: "Voice session access denied" },
 		);
 		expect(
 			upstreamFailure(
 				'{"error":{"code":"usage_not_included","message":"Upgrade to use voice."}}',
 			),
-		).toEqual({
-			code: "usage_not_included",
-			type: null,
-			message: "Upgrade to use voice.",
+		).toEqual({ code: "usage_not_included", message: "Upgrade to use voice." });
+		expect(upstreamFailure('{"detail":{"code":"x","message":"y"}}')).toEqual({
+			code: "x",
+			message: "y",
 		});
-		expect(
-			upstreamFailure(
-				'{"type":"error","error":{"type":"usage_not_included","message":"x"}}',
-			),
-		).toEqual({ code: null, type: "usage_not_included", message: "x" });
 		expect(upstreamFailure("").message).toBe("no body");
 		expect(upstreamFailure("x".repeat(500)).message).toHaveLength(200);
+	});
+
+	it("takes quota evidence only from a nested error object of a JSON body", () => {
+		const json = "application/json; charset=utf-8";
+		expect(
+			errorEvidence('{"error":{"code":"usage_not_included"}}', json),
+		).toEqual({ code: "usage_not_included", type: null });
+		expect(
+			errorEvidence(
+				'{"type":"error","error":{"type":"usage_not_included","message":"x"}}',
+				json,
+			),
+		).toEqual({ code: null, type: "usage_not_included" });
+		for (const body of [
+			'{"code":"usage_not_included"}',
+			'{"type":"usage_not_included"}',
+			'{"detail":{"code":"usage_not_included"}}',
+			'{"error":"usage_not_included"}',
+			'{"error":{"message":"no code"}}',
+			"usage_not_included",
+		]) {
+			expect(errorEvidence(body, json)).toBeNull();
+		}
+		expect(
+			errorEvidence('{"error":{"code":"usage_not_included"}}', "text/plain"),
+		).toBeNull();
+		expect(
+			errorEvidence('{"error":{"code":"usage_not_included"}}', null),
+		).toBeNull();
 	});
 });
