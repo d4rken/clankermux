@@ -16,6 +16,7 @@ import {
 	type Clock,
 	type ControllerAttachment,
 	type ControllerSocket,
+	GATEWAY_BOUNDS,
 	GptLiveBackend,
 	SerializedVoiceSessionRecorder,
 	selectVoiceAccount,
@@ -28,6 +29,7 @@ import {
 	type VoiceSessionStore,
 	type VoiceTokenSource,
 	type WebrtcAuth,
+	WS_CLOSE,
 } from "@clankermux/voice-gateway";
 import type { ServerWebSocket, WebSocketHandler } from "bun";
 import { type VoiceRoute, WIRE_MOUNTS } from "./wire-mounts";
@@ -109,15 +111,75 @@ function voiceBaseUrl(req: Request): string {
 	return `${new URL(req.url).origin}${WIRE_MOUNTS.voice}/v1`;
 }
 
-function controllerSocket(
-	ws: ServerWebSocket<VoiceSocketData>,
+/**
+ * Bun's `send` returns 0 for a frame it dropped (-1 is only backpressure,
+ * and the frame is queued). A dropped frame would leave a gap in `seq`, so
+ * the socket closes 1011 and sends nothing more; the client resumes with
+ * `resume_from_seq` and the frame is replayed from the buffer.
+ */
+export function controllerSocket(
+	ws: Pick<ServerWebSocket<VoiceSocketData>, "send" | "close">,
 ): ControllerSocket {
+	let dropped = false;
 	return {
 		send: (text) => {
-			ws.send(text);
+			if (dropped) return;
+			if (ws.send(text) === 0) {
+				dropped = true;
+				ws.close(WS_CLOSE.gatewayError, "send dropped");
+			}
 		},
 		close: (code, reason) => ws.close(code, reason),
 	};
+}
+
+type OfferBody =
+	| { ok: true; sdp: string }
+	| { ok: false; error: VoiceHttpError };
+
+function offerTooLarge(): OfferBody {
+	return {
+		ok: false,
+		error: new VoiceHttpError(
+			413,
+			"payload_too_large",
+			`the SDP offer exceeds ${GATEWAY_BOUNDS.offerMaxBytes} bytes`,
+		),
+	};
+}
+
+/** The offer body, counted as it streams in; reading stops at the cap. */
+export async function readOfferBody(req: Request): Promise<OfferBody> {
+	const max = GATEWAY_BOUNDS.offerMaxBytes;
+	const declared = Number(req.headers.get("content-length"));
+	if (Number.isFinite(declared) && declared > max) return offerTooLarge();
+	const reader = req.body?.getReader();
+	if (!reader) return { ok: true, sdp: "" };
+	const decoder = new TextDecoder();
+	let sdp = "";
+	let bytes = 0;
+	try {
+		for (;;) {
+			const next = await reader.read();
+			if (next.done) break;
+			bytes += next.value.byteLength;
+			if (bytes > max) {
+				void reader.cancel().catch(() => {});
+				return offerTooLarge();
+			}
+			sdp += decoder.decode(next.value, { stream: true });
+		}
+	} catch {
+		return {
+			ok: false,
+			error: new VoiceHttpError(
+				400,
+				"invalid_request",
+				"the SDP offer could not be read",
+			),
+		};
+	}
+	return { ok: true, sdp: sdp + decoder.decode() };
 }
 
 export class VoiceGateway {
@@ -218,11 +280,12 @@ export class VoiceGateway {
 				caller.kind === "device_secret"
 					? { kind: "device_secret", secret: caller.secret }
 					: { kind: "api_key", apiKeyId: caller.apiKeyId };
-			const result = await this.registry.offer(
-				route.sessionId,
-				auth,
-				await req.text(),
-			);
+			// The body is read only for a caller allowed to post it.
+			const allowed = this.registry.authorizeOffer(route.sessionId, auth);
+			if (!allowed.ok) return voiceError(allowed.error);
+			const body = await readOfferBody(req);
+			if (!body.ok) return voiceError(body.error);
+			const result = await this.registry.offer(route.sessionId, auth, body.sdp);
 			if (!result.ok) return voiceError(result.error);
 			return new Response(result.value.sdp, {
 				status: 201,

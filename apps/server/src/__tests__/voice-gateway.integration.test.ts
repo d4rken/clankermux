@@ -512,6 +512,61 @@ describe("a voice call through the server", () => {
 		expect(h.mock.calls).toHaveLength(1);
 	});
 
+	it("refuses a bad device secret without reading the offer body", async () => {
+		const session = await created();
+		let pulls = 0;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (++pulls > 5) controller.close();
+				else controller.enqueue(new TextEncoder().encode(SDP));
+			},
+		});
+		const req = new Request(session.webrtc_url, {
+			method: "POST",
+			body,
+			duplex: "half",
+		} as RequestInit);
+		const res = await h.gateway.handle(
+			req,
+			new URL(session.webrtc_url),
+			{ kind: "webrtc", sessionId: session.session_id },
+			{ kind: "device_secret", secret: "vds_wrong" },
+		);
+		expect(res?.status).toBe(401);
+		// The stream's own start may pull once; nothing reads past that.
+		expect(pulls).toBeLessThanOrEqual(1);
+		expect(req.bodyUsed).toBe(false);
+	});
+
+	it("answers 413 to a chunked SDP offer over 64 KiB and leaves the session usable", async () => {
+		const session = await created();
+		const chunk = new TextEncoder().encode(`a=${"x".repeat(8_190)}\r\n`);
+		let sent = 0;
+		const big = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				if (sent++ < 12) controller.enqueue(chunk);
+				else controller.close();
+			},
+		});
+		const res = await fetch(session.webrtc_url, {
+			method: "POST",
+			headers: { ...bearer(h.key), "Content-Type": "application/sdp" },
+			body: big,
+			duplex: "half",
+		} as RequestInit);
+		expect(res.status).toBe(413);
+		expect(await res.json()).toEqual({
+			type: "error",
+			error: {
+				type: "payload_too_large",
+				message: "the SDP offer exceeds 65536 bytes",
+			},
+		});
+		expect(h.mock.calls).toHaveLength(0);
+		const answer = await postSdp(session, h.key);
+		expect(answer.status).toBe(201);
+	});
+
 	it("refuses another key with 403 session_scope_mismatch", async () => {
 		const session = await created();
 		for (const res of [
