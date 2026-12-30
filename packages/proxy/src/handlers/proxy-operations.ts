@@ -3063,7 +3063,10 @@ export async function proxyWithAccount(
 		// enforces API-key account/provider pins.
 		const orgPermissionDenied =
 			isClaudeProvider &&
-			(await isAnthropicOrgPermissionDenied(rawResponse, req.signal));
+			(await isAnthropicOrgPermissionDenied(rawResponse, {
+				signal: req.signal,
+				requireErrorCode: url.pathname !== "/v1/messages",
+			}));
 		if (orgPermissionDenied) {
 			const reason: RateLimitReason = "org_permission_denied";
 			// Share the existing escalating cooldown counter deliberately (30s to

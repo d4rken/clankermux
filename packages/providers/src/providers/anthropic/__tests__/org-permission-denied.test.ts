@@ -44,6 +44,21 @@ describe("Anthropic organization permission denial", () => {
 			expect(await res.json()).toEqual(body);
 		}
 	});
+	it("requires the machine code when asked to", async () => {
+		const coded = denied("any wording", "oauth_not_allowed_for_organization");
+		expect(
+			await isAnthropicOrgPermissionDenied(response(coded), {
+				requireErrorCode: true,
+			}),
+		).toBe(true);
+		for (const body of [denied(), denied("Permission denied")]) {
+			const res = response(body);
+			expect(
+				await isAnthropicOrgPermissionDenied(res, { requireErrorCode: true }),
+			).toBe(false);
+			expect(await res.json()).toEqual(body);
+		}
+	});
 	it("leaves scoped, malformed and unrelated errors alone", async () => {
 		for (const body of [
 			denied(undefined, "model_not_allowed"),
@@ -85,7 +100,7 @@ describe("Anthropic organization permission denial", () => {
 			}),
 			{ status: 403, headers: { "content-type": "application/json" } },
 		);
-		expect(await isAnthropicOrgPermissionDenied(res, undefined, 10)).toBe(
+		expect(await isAnthropicOrgPermissionDenied(res, { timeoutMs: 10 })).toBe(
 			false,
 		);
 		controller.enqueue(new TextEncoder().encode(JSON.stringify(denied())));
@@ -98,7 +113,9 @@ describe("Anthropic organization permission denial", () => {
 			status: 403,
 			headers: { "content-type": "application/json" },
 		});
-		const result = isAnthropicOrgPermissionDenied(res, abort.signal);
+		const result = isAnthropicOrgPermissionDenied(res, {
+			signal: abort.signal,
+		});
 		abort.abort();
 		await expect(result).rejects.toThrow();
 		void res.body?.cancel();
