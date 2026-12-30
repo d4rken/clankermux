@@ -1248,13 +1248,13 @@ describe("Anthropic organization access denial", () => {
 		expect(outcomes).toEqual([{ kind: "org_permission_denied" }]);
 		expect(isAccountWideFailure(outcomes[0])).toBe(true);
 	});
-	// Off `/v1/messages` a 403 with no error_code may close only that endpoint,
-	// identically for every account, so only the machine code benches there.
 	const codeless = { error: { type: "permission_error", message: "nope" } };
 	for (const [path, denial, benched] of [
 		["/v1/messages", codeless, true],
 		["/v1/messages/batches", body, true],
 		["/v1/messages/batches", codeless, false],
+		["/v1/messages/count_tokens", body, true],
+		["/v1/messages/count_tokens", codeless, false],
 	] as const) {
 		it(`${benched ? "benches" : "passes through"} a ${denial === body ? "coded" : "code-less"} 403 on ${path}`, async () => {
 			globalThis.fetch = mock(async () =>
