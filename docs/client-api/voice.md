@@ -224,7 +224,7 @@ Controller to gateway:
 | `input.speech_started` / `input.speech_stopped` | `{turn_id}` | capability `speech_events` |
 | `transcript.delta` | `{role, turn_id, segment_id, text}` | `role` is `user` or `assistant` |
 | `transcript.done` | `{role, turn_id, segment_id, text, heard}` | `heard` is `unknown` unless `heard_tracking` |
-| `turn.done` | `{turn_id, role, text, interrupted}` | |
+| `turn.done` | `{turn_id, role, text, interrupted}` | `interrupted` means the user cut the assistant turn off; always `false` for a user turn. An assistant `turn.done` and its `transcript.done` can arrive up to 300 ms after the turn ends. |
 | `delegation.requested` | `{delegation_id, turn_id, task, context, transcript_complete, deadline_at}` | see Delegations |
 | `delegation.closed` | `{delegation_id, outcome}` | exactly once per delegation |
 | `session.expiring` | `{time_left_s, reason}` | at least 60 s before `expires_at` |
@@ -324,6 +324,11 @@ Values are fixed for the life of the session.
   device at once, and keep it muted until a new assistant `turn_id` appears.
   Then send a silent `context.append` such as "Stop speaking and wait for the
   user": it takes effect within 3 to 5 s, and the old answer doesn't resume.
+- **Barge-in:** GPT-Live sends no interruption flag, so `interrupted` is
+  derived. It is `true` when the user's next turn started before the assistant
+  turn ended on the provider's audio timeline. That timeline has 200 ms steps,
+  so a reply within 200 ms of the end can also count. An interrupted turn's
+  `text` ends where its speech stopped.
 - **Context:** older context may be summarised away on long calls. Re-send the
   state that matters.
 - **Silence:** minutes of silence don't end the session.

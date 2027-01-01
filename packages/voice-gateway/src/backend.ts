@@ -80,9 +80,27 @@ export interface UsageLimitSignal {
 export type BackendSignal =
 	/** The backend session is live. `expiresAt` is epoch ms. */
 	| { kind: "started"; expiresAt: number | null; model: string | null }
-	| { kind: "turn.started"; turnId: string; role: VoiceRole; text: string }
+	/**
+	 * `startMs` and `endMs` place the turn on the call's audio timeline, one
+	 * clock for both roles, or are null when the backend has none.
+	 */
+	| {
+			kind: "turn.started";
+			turnId: string;
+			role: VoiceRole;
+			text: string;
+			startMs: number | null;
+			endMs: number | null;
+	  }
 	| { kind: "turn.delta"; turnId: string; text: string }
-	| { kind: "turn.done"; turnId: string; role: VoiceRole; text: string }
+	| {
+			kind: "turn.done";
+			turnId: string;
+			role: VoiceRole;
+			text: string;
+			startMs: number | null;
+			endMs: number | null;
+	  }
 	/** Transcript traffic that carries no turn structure; counts as activity only. */
 	| { kind: "transcript.activity" }
 	| {

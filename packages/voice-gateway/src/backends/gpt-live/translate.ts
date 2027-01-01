@@ -62,14 +62,24 @@ function closeReason(
 	return "other";
 }
 
-function turn(
-	msg: Record<string, unknown>,
-): { id: string; role: VoiceRole; text: string } | null {
+function turn(msg: Record<string, unknown>): {
+	turnId: string;
+	role: VoiceRole;
+	text: string;
+	startMs: number | null;
+	endMs: number | null;
+} | null {
 	if (!isRecord(msg.turn)) return null;
 	const id = str(msg.turn.id);
 	const r = role(msg.turn.role);
 	if (id === null || r === null) return null;
-	return { id, role: r, text: str(msg.turn.transcript) ?? "" };
+	return {
+		turnId: id,
+		role: r,
+		text: str(msg.turn.transcript) ?? "",
+		startMs: num(msg.turn.start_ms),
+		endMs: num(msg.turn.end_ms),
+	};
 }
 
 /**
@@ -92,9 +102,7 @@ export function translateGptLiveEvent(msg: unknown): BackendSignal | null {
 		}
 		case "turn.created": {
 			const t = turn(msg);
-			return t
-				? { kind: "turn.started", turnId: t.id, role: t.role, text: t.text }
-				: null;
+			return t ? { kind: "turn.started", ...t } : null;
 		}
 		case "turn.delta": {
 			const turnId = str(msg.turn_id);
@@ -105,9 +113,7 @@ export function translateGptLiveEvent(msg: unknown): BackendSignal | null {
 		}
 		case "turn.done": {
 			const t = turn(msg);
-			return t
-				? { kind: "turn.done", turnId: t.id, role: t.role, text: t.text }
-				: null;
+			return t ? { kind: "turn.done", ...t } : null;
 		}
 		case "input_transcript.added":
 		case "output_transcript.added":

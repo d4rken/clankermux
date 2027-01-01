@@ -30,6 +30,7 @@ import {
 	type VoiceEventMap,
 	type VoiceEventType,
 	type VoiceLimits,
+	type VoiceRole,
 	type VoiceSessionConfig,
 	type VoiceSessionSnapshot,
 	type VoiceSessionStatus,
@@ -132,6 +133,9 @@ export class VoiceSession {
 	private closePromise: Promise<void> | null = null;
 	private finalUsageWaiter: (() => void) | null = null;
 	private readonly timers = new Map<string, TimerHandle>();
+	/** An assistant turn that ended, its events held until the next turn starts. */
+	private heldTurn: { turnId: string; text: string; endMs: number } | null =
+		null;
 
 	constructor(
 		private readonly deps: SessionDeps,
@@ -515,6 +519,7 @@ export class VoiceSession {
 
 	private onSignal(signal: BackendSignal): void {
 		if (this.closedEmitted) return;
+		this.settleHeldTurn(signal);
 		switch (signal.kind) {
 			case "started":
 				this.onStarted(signal.expiresAt, signal.model);
@@ -553,19 +558,22 @@ export class VoiceSession {
 			case "turn.done":
 				this.activity();
 				this.transcripts.done(signal.turnId, signal.role, signal.text);
-				this.emit("transcript.done", {
-					role: signal.role,
-					turn_id: signal.turnId,
-					segment_id: signal.turnId,
-					text: signal.text,
-					heard: "unknown",
-				});
-				this.emit("turn.done", {
-					turn_id: signal.turnId,
-					role: signal.role,
-					text: signal.text,
-					interrupted: false,
-				});
+				if (
+					signal.role === "assistant" &&
+					signal.endMs !== null &&
+					!this.isClosing
+				) {
+					this.heldTurn = {
+						turnId: signal.turnId,
+						text: signal.text,
+						endMs: signal.endMs,
+					};
+					this.arm("barge_in", GATEWAY_BOUNDS.bargeInWaitMs, () =>
+						this.releaseHeldTurn(false),
+					);
+				} else {
+					this.emitTurnDone(signal.turnId, signal.role, signal.text, false);
+				}
 				this.delegations.onTurnDone(signal.turnId);
 				if (signal.role === "user") this.speakQueue.userTurnDone(signal.turnId);
 				return;
@@ -596,6 +604,62 @@ export class VoiceSession {
 				});
 				return;
 		}
+	}
+
+	/**
+	 * GPT-Live flags no interruption. On a barge-in it ends the assistant turn
+	 * where its speech stopped, on the audio timeline the user's turn shares,
+	 * and sends that turn.done just before the user's turn.created
+	 * (`__tests__/fixtures/gpt-live-run3.jsonl`):
+	 *
+	 *   assistant turn.done  end_ms 25000
+	 *   user turn.created    start_ms 24800   -> interrupted
+	 *
+	 * The next turn to start decides a held turn. Usage, activity and mute
+	 * reports leave it held; any other signal releases it first, uninterrupted.
+	 */
+	private settleHeldTurn(signal: BackendSignal): void {
+		const held = this.heldTurn;
+		if (!held) return;
+		switch (signal.kind) {
+			case "transcript.activity":
+			case "usage":
+			case "input.muted":
+				return;
+			case "turn.started":
+				this.releaseHeldTurn(
+					signal.role === "user" &&
+						signal.startMs !== null &&
+						signal.startMs < held.endMs,
+				);
+				return;
+			default:
+				this.releaseHeldTurn(false);
+		}
+	}
+
+	private releaseHeldTurn(interrupted: boolean): void {
+		const held = this.heldTurn;
+		if (!held) return;
+		this.heldTurn = null;
+		this.disarm("barge_in");
+		this.emitTurnDone(held.turnId, "assistant", held.text, interrupted);
+	}
+
+	private emitTurnDone(
+		turnId: string,
+		role: VoiceRole,
+		text: string,
+		interrupted: boolean,
+	): void {
+		this.emit("transcript.done", {
+			role,
+			turn_id: turnId,
+			segment_id: turnId,
+			text,
+			heard: "unknown",
+		});
+		this.emit("turn.done", { turn_id: turnId, role, text, interrupted });
 	}
 
 	private onStarted(
@@ -777,6 +841,7 @@ export class VoiceSession {
 	}
 
 	private async runClose(reason: VoiceCloseReason): Promise<void> {
+		this.releaseHeldTurn(false);
 		this.status = "closing";
 		for (const name of [...this.timers.keys()]) this.disarm(name);
 		this.speakQueue.clear();
