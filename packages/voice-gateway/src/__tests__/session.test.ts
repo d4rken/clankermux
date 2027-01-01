@@ -1,14 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { GATEWAY_BOUNDS } from "../protocol";
+import { translateGptLiveEvent } from "../backends/gpt-live/translate";
+import { GATEWAY_BOUNDS, type VoiceRole } from "../protocol";
 import { SPEAK_HOLD_INACTIVITY_MS } from "../speak-queue";
 import {
 	BASE_URL,
 	createBody,
 	FakeSocket,
 	harness,
+	type LiveSession,
 	liveSession,
 	settle,
 } from "./helpers";
+import { fixtureEvents } from "./mock-gpt-live";
 
 describe("control channel", () => {
 	it("starts a fresh attach with session.state and numbers events from 1 without gaps", async () => {
@@ -154,12 +157,16 @@ describe("control channel", () => {
 		const lastSeen = s.socket.events.at(-1)?.seq ?? 0;
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "t1",
 			role: "user",
 			text: " Hi",
 		});
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "t1",
 			role: "user",
 			text: " Hi",
@@ -179,6 +186,8 @@ describe("control channel", () => {
 		s.clock.advance(121_000);
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "t2",
 			role: "user",
 			text: " Again",
@@ -270,6 +279,8 @@ describe("transcripts and delegations", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "t1",
 			role: "user",
 			text: " Hello",
@@ -277,6 +288,8 @@ describe("transcripts and delegations", () => {
 		s.upstream.signal({ kind: "turn.delta", turnId: "t1", text: ", there" });
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "t1",
 			role: "user",
 			text: " Hello, there",
@@ -316,6 +329,8 @@ describe("transcripts and delegations", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Please",
@@ -329,6 +344,8 @@ describe("transcripts and delegations", () => {
 		s.clock.advance(600);
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Please check the build logs.",
@@ -455,6 +472,8 @@ describe("speak queue and commands", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Wait",
@@ -480,6 +499,8 @@ describe("speak queue and commands", () => {
 		]);
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Wait",
@@ -494,6 +515,8 @@ describe("speak queue and commands", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Wait",
@@ -511,6 +534,8 @@ describe("speak queue and commands", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " So",
@@ -524,6 +549,8 @@ describe("speak queue and commands", () => {
 		expect(s.upstream.ops).toEqual([]);
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " So and",
@@ -537,6 +564,8 @@ describe("speak queue and commands", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Hey",
@@ -570,6 +599,8 @@ describe("speak queue and commands", () => {
 		// A late turn.done for the stale turn changes nothing.
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Hey there",
@@ -582,12 +613,16 @@ describe("speak queue and commands", () => {
 		const s = await liveSession();
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " A",
 		});
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u2",
 			role: "user",
 			text: " B",
@@ -595,6 +630,8 @@ describe("speak queue and commands", () => {
 		s.send("context.append", { text: "Held.", mode: "speak" });
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " A",
@@ -602,6 +639,8 @@ describe("speak queue and commands", () => {
 		expect(s.upstream.ops).toEqual([]);
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u2",
 			role: "user",
 			text: " B",
@@ -616,6 +655,8 @@ describe("speak queue and commands", () => {
 		for (const turnId of ["u1", "u2"]) {
 			s.upstream.signal({
 				kind: "turn.started",
+				startMs: null,
+				endMs: null,
 				turnId,
 				role: "user",
 				text: " A",
@@ -625,6 +666,8 @@ describe("speak queue and commands", () => {
 		s.upstream.signal({ kind: "turn.delta", turnId: "u1", text: " late" });
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " A late",
@@ -633,6 +676,8 @@ describe("speak queue and commands", () => {
 		expect(s.upstream.ops).toEqual([]);
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u2",
 			role: "user",
 			text: " A",
@@ -839,6 +884,8 @@ describe("timers, usage and close mapping", () => {
 		const count = s.socket.frames.length;
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "t",
 			role: "user",
 			text: "late",
@@ -978,6 +1025,8 @@ describe("spoken delegation updates", () => {
 		// The user is speaking from here on, so spoken items wait.
 		s.upstream.signal({
 			kind: "turn.started",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Hm",
@@ -988,6 +1037,8 @@ describe("spoken delegation updates", () => {
 	function endUserTurn(s: Live) {
 		s.upstream.signal({
 			kind: "turn.done",
+			startMs: null,
+			endMs: null,
 			turnId: "u1",
 			role: "user",
 			text: " Hm",
@@ -1162,6 +1213,268 @@ describe("max_open_delegations", () => {
 			op: "delegation",
 			id: "item_3",
 			mode: "silent",
+		});
+	});
+});
+
+describe("barge-in", () => {
+	const WAIT = GATEWAY_BOUNDS.bargeInWaitMs;
+
+	function start(
+		s: LiveSession,
+		turnId: string,
+		role: VoiceRole,
+		startMs: number | null,
+	) {
+		s.upstream.signal({
+			kind: "turn.started",
+			turnId,
+			role,
+			text: ` ${turnId}`,
+			startMs,
+			endMs: startMs === null ? null : startMs + 200,
+		});
+	}
+
+	function done(
+		s: LiveSession,
+		turnId: string,
+		role: VoiceRole,
+		startMs: number | null,
+		endMs: number | null,
+	) {
+		s.upstream.signal({
+			kind: "turn.done",
+			turnId,
+			role,
+			text: ` ${turnId}`,
+			startMs,
+			endMs,
+		});
+	}
+
+	const turnDone = (s: LiveSession) =>
+		s.socket.of("turn.done").map((t) => [t.turn_id, t.interrupted]);
+
+	/** Timers a session closed without a held turn leaves behind. */
+	async function pendingAfterPlainClose(): Promise<number> {
+		const twin = await liveSession();
+		await twin.registry.closeSession(twin.id, "key-1");
+		return twin.clock.pending;
+	}
+
+	it("marks the assistant turn interrupted when the user's next turn started before it ended", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", 8_800);
+		done(s, "a1", "assistant", 8_800, 25_000);
+		expect(s.socket.of("turn.done")).toEqual([]);
+		expect(s.socket.of("transcript.done")).toEqual([]);
+		start(s, "u1", "user", 24_800);
+		expect(turnDone(s)).toEqual([["a1", true]]);
+	});
+
+	it("emits the held turn before any event of the next turn", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", 8_800);
+		const before = s.socket.events.length;
+		done(s, "a1", "assistant", 8_800, 25_000);
+		start(s, "u1", "user", 24_800);
+		expect(
+			s.socket.events
+				.slice(before)
+				.map((e) => [e.type, (e.data as { turn_id?: string }).turn_id]),
+		).toEqual([
+			["transcript.done", "a1"],
+			["turn.done", "a1"],
+			["transcript.delta", "u1"],
+		]);
+	});
+
+	it("emits a natural end, not interrupted, 300 ms after the assistant turn ended", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", 7_600);
+		done(s, "a1", "assistant", 7_600, 10_000);
+		s.clock.advance(WAIT - 1);
+		expect(turnDone(s)).toEqual([]);
+		s.clock.advance(1);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+		expect(s.socket.of("transcript.done")).toHaveLength(1);
+		start(s, "u1", "user", 9_000);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+	});
+
+	it("bounds the wait by elapsed time when the timer has not run yet", async () => {
+		const late = await liveSession();
+		done(late, "a1", "assistant", 8_800, 25_000);
+		late.clock.jump(WAIT + 1);
+		start(late, "u1", "user", 24_800);
+		expect(turnDone(late)).toEqual([["a1", false]]);
+
+		const inTime = await liveSession();
+		done(inTime, "a1", "assistant", 8_800, 25_000);
+		inTime.clock.jump(WAIT - 1);
+		start(inTime, "u1", "user", 24_800);
+		expect(turnDone(inTime)).toEqual([["a1", true]]);
+	});
+
+	for (const order of ["while detached", "after the resume"] as const) {
+		it(`delivers a held turn once to a controller that resumed over it, the user turn arriving ${order}`, async () => {
+			const s = await liveSession();
+			done(s, "a1", "assistant", 8_800, 25_000);
+			const lastSeen = s.socket.events.at(-1)?.seq ?? 0;
+			s.attachment.closed();
+			const resumed = new FakeSocket();
+			if (order === "while detached") start(s, "u1", "user", 24_800);
+			expect(
+				s.registry.attachController(s.id, "key-1", resumed, lastSeen),
+			).not.toBeNull();
+			if (order === "after the resume") start(s, "u1", "user", 24_800);
+			s.clock.advance(WAIT);
+			const events = resumed.events.filter((e) => e.type !== "session.state");
+			expect(
+				events.map((e) => [e.type, (e.data as { turn_id?: string }).turn_id]),
+			).toEqual([
+				["transcript.done", "a1"],
+				["turn.done", "a1"],
+				["transcript.delta", "u1"],
+			]);
+			expect(resumed.of("turn.done")).toMatchObject([{ interrupted: true }]);
+			expect(events.map((e) => e.seq)).toEqual(
+				events.map((_, i) => lastSeen + 1 + i),
+			);
+		});
+	}
+
+	it("does not count a user turn that starts exactly when the assistant turn ended", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", 8_800);
+		done(s, "a1", "assistant", 8_800, 25_000);
+		start(s, "u1", "user", 25_000);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+	});
+
+	it("releases the held turn, not interrupted, when another assistant turn starts", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", 600_000);
+		done(s, "a1", "assistant", 600_000, 756_600);
+		start(s, "a2", "assistant", 756_000);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+		expect(s.socket.types().slice(-3)).toEqual([
+			"transcript.done",
+			"turn.done",
+			"transcript.delta",
+		]);
+	});
+
+	it("holds one assistant turn at a time: a second turn.done releases the first", async () => {
+		const s = await liveSession();
+		done(s, "a1", "assistant", 1_000, 2_000);
+		done(s, "a2", "assistant", 3_000, 4_000);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+		start(s, "u1", "user", 3_800);
+		expect(turnDone(s)).toEqual([
+			["a1", false],
+			["a2", true],
+		]);
+	});
+
+	it("never holds a user turn.done", async () => {
+		const s = await liveSession();
+		start(s, "u1", "user", 2_800);
+		done(s, "u1", "user", 2_800, 7_800);
+		expect(turnDone(s)).toEqual([["u1", false]]);
+	});
+
+	it("does not hold a turn the backend put on no timeline", async () => {
+		const s = await liveSession();
+		start(s, "a1", "assistant", null);
+		done(s, "a1", "assistant", null, null);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+	});
+
+	it("keeps the hold across usage and transcript activity", async () => {
+		const s = await liveSession();
+		done(s, "a1", "assistant", 8_800, 25_000);
+		s.upstream.signal({ kind: "transcript.activity" });
+		s.upstream.signal({ kind: "usage", totalSeconds: 14, usageLimit: null });
+		expect(turnDone(s)).toEqual([]);
+		start(s, "u1", "user", 24_800);
+		expect(turnDone(s)).toEqual([["a1", true]]);
+	});
+
+	it("releases a held turn, not interrupted, before session.closed and leaves no timer", async () => {
+		const s = await liveSession();
+		done(s, "a1", "assistant", 28_400, 30_200);
+		await s.registry.closeSession(s.id, "key-1");
+		expect(turnDone(s)).toEqual([["a1", false]]);
+		expect(s.socket.types().slice(-3)).toEqual([
+			"transcript.done",
+			"turn.done",
+			"session.closed",
+		]);
+		expect(s.clock.pending).toBe(await pendingAfterPlainClose());
+	});
+
+	it("does not hold a turn that ends while the session is closing", async () => {
+		const s = await liveSession();
+		s.upstream.autoCloseSeconds = null;
+		const closing = s.registry.closeSession(s.id, "key-1");
+		await settle();
+		done(s, "a1", "assistant", 28_400, 30_200);
+		expect(turnDone(s)).toEqual([["a1", false]]);
+		s.clock.advance(5_000);
+		await closing;
+		expect(s.socket.types().at(-1)).toBe("session.closed");
+		expect(s.clock.pending).toBe(await pendingAfterPlainClose());
+	});
+
+	describe("on the recorded calls", () => {
+		async function replay(name: string) {
+			const s = await liveSession();
+			for (const event of fixtureEvents(name)) {
+				const signal = translateGptLiveEvent(event);
+				if (signal && signal.kind !== "started") s.upstream.signal(signal);
+			}
+			await settle();
+			expect(s.socket.types().at(-1)).toBe("session.closed");
+			return s.socket.of("turn.done");
+		}
+
+		const marks = (turns: Array<{ role: string; interrupted: boolean }>) =>
+			turns.map((t) => [t.role, t.interrupted]);
+
+		it("gpt-live-run1.jsonl has only natural ends", async () => {
+			expect(marks(await replay("gpt-live-run1.jsonl"))).toEqual([
+				["user", false],
+				["assistant", false],
+				["assistant", false],
+				["user", false],
+				["assistant", false],
+			]);
+		});
+
+		it("gpt-live-run2.jsonl marks both barge-ins", async () => {
+			const turns = await replay("gpt-live-run2.jsonl");
+			expect(marks(turns)).toEqual([
+				["user", false],
+				["assistant", true],
+				["user", false],
+				["assistant", true],
+				["user", false],
+			]);
+			expect(turns[1]?.text).toBe(" All right,");
+			expect(turns[3]?.text).toBe(" You’re welcome.");
+		});
+
+		it("gpt-live-run3.jsonl marks the story the user cut off, not the answer after it", async () => {
+			const turns = await replay("gpt-live-run3.jsonl");
+			expect(marks(turns)).toEqual([
+				["user", false],
+				["assistant", true],
+				["user", false],
+				["assistant", false],
+			]);
+			expect(turns[1]?.text).toEndWith("sailors—");
 		});
 	});
 });

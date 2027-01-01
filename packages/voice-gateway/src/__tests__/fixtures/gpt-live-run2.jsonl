@@ -53,4 +53,33 @@
 {"type":"delegation.context.appended","delegation_item_id":"item_EwRWf2Y1QgwWXnK0pwQxR","end_ms":69400,"start_ms":69200}
 {"type":"input_audio.paused"}
 {"type":"input_audio.resumed"}
+{"type":"output_transcript.added","end_ms":760800,"item":{"id":"item_EwRhqpWKbYMNmWJOz1vVP","type":"output_transcript","text":" You’re"},"start_ms":760600}
+{"type":"turn.created","turn":{"id":"turn_EwRhqCsMfPGdIhVZDvHes","end_ms":760800,"role":"assistant","start_ms":760600,"transcript":" You’re"}}
+{"type":"input_transcript.added","end_ms":761000,"item":{"id":"item_EwRhqH0CpPvKsczxg1C7V","type":"input_transcript","text":" Thanks"},"start_ms":760800}
+{"type":"output_transcript.added","end_ms":761000,"item":{"id":"item_EwRhqINTTLWTlcwxuvOxe","type":"output_transcript","text":" welcome."},"start_ms":760800}
+{"type":"turn.delta","delta":" welcome.","end_ms":761000,"start_ms":760800,"turn_id":"turn_EwRhqCsMfPGdIhVZDvHes"}
+{"type":"turn.done","turn":{"id":"turn_EwRhqCsMfPGdIhVZDvHes","end_ms":761000,"role":"assistant","start_ms":760600,"transcript":" You’re welcome."}}
+{"type":"turn.created","turn":{"id":"turn_EwRhqeWH8skmVEgjUvlu7","end_ms":761000,"role":"user","start_ms":760800,"transcript":" Thanks"}}
+{"type":"input_transcript.added","end_ms":761200,"item":{"id":"item_EwRhqqj20o339Ez6WvYIo","type":"input_transcript","text":"."},"start_ms":761000}
+{"type":"turn.delta","delta":".","end_ms":761200,"start_ms":761000,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":761600,"item":{"id":"item_EwRhrIGLyAYYFWrErNfE4","type":"input_transcript","text":" Now"},"start_ms":761400}
+{"type":"turn.delta","delta":" Now","end_ms":761600,"start_ms":761400,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":762200,"item":{"id":"item_EwRhr835IdBA2hGnhKTMh","type":"input_transcript","text":" summarize"},"start_ms":762000}
+{"type":"turn.delta","delta":" summarize","end_ms":762200,"start_ms":762000,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":762400,"item":{"id":"item_EwRhsiA3e0twpcZF31WoP","type":"input_transcript","text":" that"},"start_ms":762200}
+{"type":"turn.delta","delta":" that","end_ms":762400,"start_ms":762200,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":762600,"item":{"id":"item_EwRhshANnTusZ52oBC3d9","type":"input_transcript","text":" in"},"start_ms":762400}
+{"type":"turn.delta","delta":" in","end_ms":762600,"start_ms":762400,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":762800,"item":{"id":"item_EwRhsdPTMgZktFOsupt7o","type":"input_transcript","text":" one"},"start_ms":762600}
+{"type":"turn.delta","delta":" one","end_ms":762800,"start_ms":762600,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":763400,"item":{"id":"item_EwRhtLBl47pMDIJlHG3Vv","type":"input_transcript","text":" sentence"},"start_ms":763200}
+{"type":"output_transcript.added","end_ms":763400,"item":{"id":"item_EwRhtpC2bFUa3QWnucBV8","type":"output_transcript","text":" Bicy"},"start_ms":763200}
+{"type":"turn.delta","delta":" sentence","end_ms":763400,"start_ms":763200,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"input_transcript.added","end_ms":763600,"item":{"id":"item_EwRhtOb6HCwslTB1asRdi","type":"input_transcript","text":"."},"start_ms":763400}
+{"type":"output_transcript.added","end_ms":763600,"item":{"id":"item_EwRhtEBYXwID69liyZ1BR","type":"output_transcript","text":"cles"},"start_ms":763400}
+{"type":"turn.delta","delta":".","end_ms":763600,"start_ms":763400,"turn_id":"turn_EwRhqeWH8skmVEgjUvlu7"}
+{"type":"output_transcript.added","end_ms":763800,"item":{"id":"item_EwRhtmzkaqZhzJcPHg6So","type":"output_transcript","text":" evolved"},"start_ms":763600}
+{"type":"session.usage.updated","usage":{"audio_duration_ms":764400,"backend_model_usage":[]},"usage_limit":{"status":null,"reset_seconds":null}}
+{"type":"output_transcript.added","end_ms":764400,"item":{"id":"item_EwRhugCUqJPzlQYewefGJ","type":"output_transcript","text":" from"},"start_ms":764200}
+{"type":"turn.done","turn":{"id":"turn_EwRhqeWH8skmVEgjUvlu7","end_ms":764400,"role":"user","start_ms":760800,"transcript":" Thanks. Now summarize that in one sentence."}}
 {"type":"session.closed","reason":"client_request","usage":{"audio_duration_ms":776200,"backend_model_usage":[]}}

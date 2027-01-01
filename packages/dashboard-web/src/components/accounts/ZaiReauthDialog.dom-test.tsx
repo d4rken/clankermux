@@ -15,7 +15,7 @@ const account: Account = {
 	identityEmail: "person@example.test",
 	identityExternalId: "provider-account-a",
 	identityPlanTier: "coding-plan",
-	tokenExpiresAt: "2027-01-01T00:00:00Z",
+	tokenExpiresAt: "2099-01-01T00:00:00Z",
 	tokenStatus: "valid",
 	rateLimitStatus: "OK",
 	rateLimitCause: "ok",

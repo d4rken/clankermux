@@ -20,6 +20,7 @@ function fixture(name: string): unknown[] {
 
 const run1 = fixture("gpt-live-run1.jsonl");
 const run2 = fixture("gpt-live-run2.jsonl");
+const run3 = fixture("gpt-live-run3.jsonl");
 
 function signals(events: unknown[]): BackendSignal[] {
 	return events
@@ -32,6 +33,7 @@ describe("the recorded calls' turn ordering", () => {
 	for (const [name, events] of [
 		["gpt-live-run1.jsonl", run1],
 		["gpt-live-run2.jsonl", run2],
+		["gpt-live-run3.jsonl", run3],
 	] as const) {
 		it(`${name}: every turn.delta follows the turn.created of its turn`, () => {
 			const roles = new Map<string, string>();
@@ -96,6 +98,28 @@ describe("translateGptLiveEvent on the recorded first call", () => {
 			"user",
 			"assistant",
 		]);
+	});
+
+	it("places turns on the audio timeline, and leaves it null when absent", () => {
+		const [created] = out.filter((s) => s.kind === "turn.started");
+		expect(created).toEqual({
+			kind: "turn.started",
+			turnId: "turn_EwNEQcIQxmFHuUQDxZ5cD",
+			role: "user",
+			text: " Hello",
+			startMs: 2800,
+			endMs: 3000,
+		});
+		const done = out.find(
+			(s) => s.kind === "turn.done" && s.turnId === created?.turnId,
+		);
+		expect(done).toMatchObject({ startMs: 2800, endMs: 7800 });
+		expect(
+			translateGptLiveEvent({
+				type: "turn.done",
+				turn: { id: "t", role: "assistant", transcript: "Hi", end_ms: "9" },
+			}),
+		).toMatchObject({ startMs: null, endMs: null });
 	});
 
 	it("turns the raw transcript mirrors into activity only", () => {
@@ -213,6 +237,26 @@ describe("translateGptLiveEvent on the recorded second call", () => {
 			{ kind: "input.muted", muted: true },
 			{ kind: "input.muted", muted: false },
 		]);
+	});
+});
+
+describe("translateGptLiveEvent on the recorded barge-in call", () => {
+	const out = signals(run3);
+
+	it("ends the cut-off assistant turn after the user's interruption began", () => {
+		const turns = out.filter(
+			(s) => s.kind === "turn.started" || s.kind === "turn.done",
+		);
+		const doneAt = turns.findIndex(
+			(s) => s.kind === "turn.done" && s.role === "assistant",
+		);
+		expect(turns[doneAt]).toMatchObject({ startMs: 8800, endMs: 25000 });
+		expect((turns[doneAt] as { text: string }).text).toEndWith("sailors—");
+		expect(turns[doneAt + 1]).toMatchObject({
+			kind: "turn.started",
+			role: "user",
+			startMs: 24800,
+		});
 	});
 });
 

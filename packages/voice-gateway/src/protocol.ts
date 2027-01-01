@@ -65,6 +65,11 @@ export const GATEWAY_BOUNDS = Object.freeze({
 	expiringLeadS: 60,
 	/** How long a delegation waits for its user turn's final transcript. */
 	transcriptWaitMs: 1_500,
+	/**
+	 * How long an assistant `turn.done` waits for the next turn to start, to
+	 * tell whether the user interrupted it.
+	 */
+	bargeInWaitMs: 300,
 	/** Delegation context: segments of both roles since the previous one. */
 	contextMaxSegments: 8,
 	contextMaxChars: 2_000,

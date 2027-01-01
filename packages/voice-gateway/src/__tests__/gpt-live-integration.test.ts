@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { GptLiveBackend } from "../backends/gpt-live/upstream";
 import { FakeClock } from "../clock";
 import type { VoiceTokenSource } from "../deps";
+import { GATEWAY_BOUNDS } from "../protocol";
 import { VoiceRegistry } from "../registry";
 import {
 	BASE_URL,
@@ -203,9 +204,15 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		);
 		mock.play("rtc_test", run1.slice(0, firstAssistantDone + 1));
 		await waitFor(
-			() => call.socket.of("turn.done").length === 2,
-			"greeting turns",
+			() => call.socket.of("turn.done").length === 1,
+			"greeting user turn",
 		);
+		const connectedAt = clock.now();
+		// Nothing follows the greeting, so its turn.done waits out the barge-in check.
+		await waitFor(() => {
+			clock.advance(GATEWAY_BOUNDS.bargeInWaitMs);
+			return call.socket.of("turn.done").length === 2;
+		}, "greeting turns");
 		const [started] = call.socket.of("session.started");
 		expect(started?.expires_at).toBe(new Date(1797588230 * 1000).toISOString());
 		expect(call.socket.of("turn.done").map((t) => t.text)).toEqual([
@@ -216,7 +223,7 @@ describe("GPT-Live backend against a loopback upstream", () => {
 		expect(recorder.log.connected).toEqual([
 			[
 				call.id,
-				clock.now(),
+				connectedAt,
 				"rtc_test",
 				{ accountId: "a", accountName: "acct-a" },
 			],
