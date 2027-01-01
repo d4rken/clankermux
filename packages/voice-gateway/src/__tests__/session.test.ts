@@ -1303,6 +1303,48 @@ describe("barge-in", () => {
 		expect(turnDone(s)).toEqual([["a1", false]]);
 	});
 
+	it("bounds the wait by elapsed time when the timer has not run yet", async () => {
+		const late = await liveSession();
+		done(late, "a1", "assistant", 8_800, 25_000);
+		late.clock.jump(WAIT + 1);
+		start(late, "u1", "user", 24_800);
+		expect(turnDone(late)).toEqual([["a1", false]]);
+
+		const inTime = await liveSession();
+		done(inTime, "a1", "assistant", 8_800, 25_000);
+		inTime.clock.jump(WAIT - 1);
+		start(inTime, "u1", "user", 24_800);
+		expect(turnDone(inTime)).toEqual([["a1", true]]);
+	});
+
+	for (const order of ["while detached", "after the resume"] as const) {
+		it(`delivers a held turn once to a controller that resumed over it, the user turn arriving ${order}`, async () => {
+			const s = await liveSession();
+			done(s, "a1", "assistant", 8_800, 25_000);
+			const lastSeen = s.socket.events.at(-1)?.seq ?? 0;
+			s.attachment.closed();
+			const resumed = new FakeSocket();
+			if (order === "while detached") start(s, "u1", "user", 24_800);
+			expect(
+				s.registry.attachController(s.id, "key-1", resumed, lastSeen),
+			).not.toBeNull();
+			if (order === "after the resume") start(s, "u1", "user", 24_800);
+			s.clock.advance(WAIT);
+			const events = resumed.events.filter((e) => e.type !== "session.state");
+			expect(
+				events.map((e) => [e.type, (e.data as { turn_id?: string }).turn_id]),
+			).toEqual([
+				["transcript.done", "a1"],
+				["turn.done", "a1"],
+				["transcript.delta", "u1"],
+			]);
+			expect(resumed.of("turn.done")).toMatchObject([{ interrupted: true }]);
+			expect(events.map((e) => e.seq)).toEqual(
+				events.map((_, i) => lastSeen + 1 + i),
+			);
+		});
+	}
+
 	it("does not count a user turn that starts exactly when the assistant turn ended", async () => {
 		const s = await liveSession();
 		start(s, "a1", "assistant", 8_800);

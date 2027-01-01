@@ -134,8 +134,12 @@ export class VoiceSession {
 	private finalUsageWaiter: (() => void) | null = null;
 	private readonly timers = new Map<string, TimerHandle>();
 	/** An assistant turn that ended, its events held until the next turn starts. */
-	private heldTurn: { turnId: string; text: string; endMs: number } | null =
-		null;
+	private heldTurn: {
+		turnId: string;
+		text: string;
+		endMs: number;
+		expiresAt: number;
+	} | null = null;
 
 	constructor(
 		private readonly deps: SessionDeps,
@@ -567,6 +571,7 @@ export class VoiceSession {
 						turnId: signal.turnId,
 						text: signal.text,
 						endMs: signal.endMs,
+						expiresAt: this.deps.clock.now() + GATEWAY_BOUNDS.bargeInWaitMs,
 					};
 					this.arm("barge_in", GATEWAY_BOUNDS.bargeInWaitMs, () =>
 						this.releaseHeldTurn(false),
@@ -615,12 +620,18 @@ export class VoiceSession {
 	 *   assistant turn.done  end_ms 25000
 	 *   user turn.created    start_ms 24800   -> interrupted
 	 *
-	 * The next turn to start decides a held turn. Usage, activity and mute
-	 * reports leave it held; any other signal releases it first, uninterrupted.
+	 * The next turn to start within the wait decides a held turn. Usage,
+	 * activity and mute reports leave it held; any other signal, or one that
+	 * arrives after the wait even though the timer has not run yet, releases
+	 * it first, uninterrupted.
 	 */
 	private settleHeldTurn(signal: BackendSignal): void {
 		const held = this.heldTurn;
 		if (!held) return;
+		if (this.deps.clock.now() >= held.expiresAt) {
+			this.releaseHeldTurn(false);
+			return;
+		}
 		switch (signal.kind) {
 			case "transcript.activity":
 			case "usage":
